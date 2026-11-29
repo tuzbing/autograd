@@ -27,7 +27,7 @@ elif command -v nvcc > /dev/null 2>&1; then
 
 	rm -rf build cuda_ext*.so
 	nvcc -O3 -std=c++17 --use_fast_math -arch="${CUDA_ARCH}" \
-	    --shared -Xcompiler "-fPIC -Wall" \
+	    --shared -Xcompiler "-fPIC -Wall" -Xptxas -v \
 	    ${PYBIND_INC} \
 	    cuda_ext.cu -lcudart \
 	    -o "cuda_ext${EXT_SUFFIX}"

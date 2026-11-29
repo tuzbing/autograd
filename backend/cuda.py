@@ -94,15 +94,16 @@ class CudaBackend(Backend):
 		self.ctx.end_pass()
 
 	def _dispatch_gemm(self, conf, a_id, a_off, b_id, b_off, c_id, c_off, M, N, K, accum=0, out_bf16=None, ws_id=0, ws_off=0):
-		gx = (N + conf["bn"] - 1) // conf["bn"]
-		gy = (M + conf["bm"] - 1) // conf["bm"]
+		gx = conf["grid_x"]
+		gy = conf["grid_y"]
+		gz = conf["grid_z"]
 		sk = conf["split_k"]
 		if conf["use_ws"]:
 			flags = (1 << 1) | (conf["swizzle_cfg"] << 2)
 			self.ctx.dispatch(conf["kernel"],
 				[a_id, b_id, ws_id], [a_off, b_off, ws_off],
 				[M, N, K, flags, 0],
-				gx, gy, sk, conf["block_x"], conf["smem_bytes"])
+				gx, gy, gz, conf["block_x"], conf["smem_bytes"])
 			count = M * N
 			self.ctx.dispatch("splitk_reduce_accum_kernel",
 				[ws_id, c_id], [ws_off, c_off],
@@ -115,7 +116,7 @@ class CudaBackend(Backend):
 		u32 = [M, N, K, flags] if out_bf16 is None else [M, N, K, flags, int(out_bf16)]
 		self.ctx.dispatch(conf["kernel"],
 			[a_id, b_id, c_id], [a_off, b_off, c_off],
-			u32, gx, gy, sk, conf["block_x"], conf["smem_bytes"])
+			u32, gx, gy, gz, conf["block_x"], conf["smem_bytes"])
 
 	def cuda_gather_forward(self, inputs, outputs, scratch=None):
 		indices, weight = inputs[0], inputs[1]
@@ -265,8 +266,7 @@ class CudaBackend(Backend):
 			[x.storage.ptr.buffer_id, act.storage.ptr.buffer_id, w.storage.ptr.buffer_id, b_id, out.storage.ptr.buffer_id],
 			[x.storage.ptr.offset, act.storage.ptr.offset, w.storage.ptr.offset, b_off, out.storage.ptr.offset],
 			[M, N, K, fwd_conf["swizzle_cfg"] << 2] if fwd_conf["smem_bytes"] > 0 else [M, N, K],
-			(N + fwd_conf["bn"] - 1) // fwd_conf["bn"], (M + fwd_conf["bm"] - 1) // fwd_conf["bm"],
-			1, fwd_conf["block_x"], fwd_conf["smem_bytes"])
+			fwd_conf["grid_x"], fwd_conf["grid_y"], fwd_conf["grid_z"], fwd_conf["block_x"], fwd_conf["smem_bytes"])
 
 	def cuda_fused_linear_add_backward(self, inputs, outputs, scratch=None):
 		x, act, w, b = inputs
@@ -435,8 +435,8 @@ class CudaBackend(Backend):
 				[x_in.storage.ptr.buffer_id, fa_out_id, proj_w.storage.ptr.buffer_id, b_id, x_id],
 				[x_in.storage.ptr.offset, fa_out_off, proj_w.storage.ptr.offset, b_off, x_off],
 				[N, C, C, rfla_conf["swizzle_cfg"] << 2] if rfla_conf["smem_bytes"] > 0 else [N, C, C],
-				(C + rfla_conf["bn"] - 1) // rfla_conf["bn"], (N + rfla_conf["bm"] - 1) // rfla_conf["bm"],
-				1, rfla_conf["block_x"], rfla_conf["smem_bytes"])
+				rfla_conf["grid_x"], rfla_conf["grid_y"], rfla_conf["grid_z"],
+				rfla_conf["block_x"], rfla_conf["smem_bytes"])
 		else:
 			x_id, x_off = x.storage.ptr.buffer_id, x.storage.ptr.offset
 			work_id, work_off = hidden.ptr.buffer_id, hidden.ptr.offset

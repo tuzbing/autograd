@@ -33,6 +33,7 @@ class CudaContext {
 		size_t smem_per_sm_ = 65536;
 		int arch_ = 80;
 		std::unordered_map<std::string, const void*> kernels_;
+		std::unordered_map<const void*, size_t> max_dyn_smem_;
 
 	public:
 		CudaContext() {
@@ -43,8 +44,11 @@ class CudaContext {
 			max_buf_len_ = props.totalGlobalMem;
 			num_sms_ = std::max(1, props.multiProcessorCount);
 			l2_cache_bytes_ = props.l2CacheSize > 0 ? static_cast<size_t>(props.l2CacheSize) : (4u << 20);
-            smem_per_sm_ = std::max<size_t>(49152, props.sharedMemPerMultiprocessor);
-            arch_ = props.major * 10 + props.minor;
+			arch_ = props.major * 10 + props.minor;
+			const size_t optin_cap = props.sharedMemPerBlockOptin > 0
+				? (static_cast<size_t>(props.sharedMemPerBlockOptin) + (arch_ >= 80 ? 1024u : 0u))
+				: props.sharedMemPerMultiprocessor;
+			smem_per_sm_ = std::max<size_t>(49152, std::min<size_t>(props.sharedMemPerMultiprocessor, optin_cap));
 			CUDA_CHECK(cudaStreamCreate(&stream_));
 
 			kernels_ = {
@@ -95,16 +99,6 @@ class CudaContext {
                 {"fused_linear_add_64x128_kernel",            (const void*)&fused_linear_add_64x128_kernel},
                 {"splitk_reduce_accum_kernel",                (const void*)&splitk_reduce_accum_kernel},
 	        };
-
-	        if (props.sharedMemPerBlockOptin >= 49152) {
-				const char* smem48k_kernels[] = {
-					"cuda_sgemm_nn_128_kernel", "cuda_sgemm_nt_128_kernel",
-					"cuda_sgemm_tn_128_kernel", "fused_linear_add_128_kernel",
-				};
-				for (const char* kname : smem48k_kernels) {
-					CUDA_CHECK(cudaFuncSetAttribute(kernels_[kname], cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
-				}
-            }
 	    }
 
         size_t max_buffer_length() const {
@@ -166,6 +160,17 @@ class CudaContext {
 	        for (size_t j = 0; j < u32_args.size(); ++j) {
 	            kargs.push_back(const_cast<uint32_t*>(&u32_args[j]));
 	        }
+
+	        if (smem_bytes > 49152) {
+				auto& cur_max = max_dyn_smem_[it->second];
+				if (smem_bytes > cur_max) {
+					CUDA_CHECK(cudaFuncSetAttribute(
+						it->second,
+						cudaFuncAttributeMaxDynamicSharedMemorySize,
+						static_cast<int>(smem_bytes)));
+					cur_max = smem_bytes;
+				}
+			}
 
 	        CUDA_CHECK(cudaLaunchKernel(it->second, dim3(grid_x, grid_y, grid_z), dim3(block_x, 1, 1), kargs.data(), smem_bytes, stream_));
         }
