@@ -29,6 +29,9 @@ class CudaContext {
 		cudaStream_t stream_ = nullptr;
 		size_t max_buf_len_ = 0;
 		int num_sms_ = 1;
+		size_t l2_cache_bytes_ = 4*1024*1024;
+		size_t smem_per_sm_ = 65536;
+		int arch_ = 80;
 		std::unordered_map<std::string, const void*> kernels_;
 
 	public:
@@ -39,6 +42,9 @@ class CudaContext {
 			CUDA_CHECK(cudaGetDeviceProperties(&props, dev));
 			max_buf_len_ = props.totalGlobalMem;
 			num_sms_ = std::max(1, props.multiProcessorCount);
+			l2_cache_bytes_ = props.l2CacheSize > 0 ? static_cast<size_t>(props.l2CacheSize) : (4u << 20);
+            smem_per_sm_ = std::max<size_t>(49152, props.sharedMemPerMultiprocessor);
+            arch_ = props.major * 10 + props.minor;
 			CUDA_CHECK(cudaStreamCreate(&stream_));
 
 			kernels_ = {
@@ -79,7 +85,26 @@ class CudaContext {
 	            {"fused_linear_add_128_kernel",               (const void*)&fused_linear_add_128_kernel},
 	            {"fused_wgu_swiglu_128_kernel",               (const void*)&fused_wgu_swiglu_128_kernel},
 	            {"fused_rms_fa_qkv_128_kernel",               (const void*)&fused_rms_fa_qkv_128_kernel},
+	            {"cuda_sgemm_nn_128x64_kernel",               (const void*)&cuda_sgemm_nn_128x64_kernel},
+                {"cuda_sgemm_nt_128x64_kernel",               (const void*)&cuda_sgemm_nt_128x64_kernel},
+                {"cuda_sgemm_tn_128x64_kernel",               (const void*)&cuda_sgemm_tn_128x64_kernel},
+                {"cuda_sgemm_nn_64x128_kernel",               (const void*)&cuda_sgemm_nn_64x128_kernel},
+                {"cuda_sgemm_nt_64x128_kernel",               (const void*)&cuda_sgemm_nt_64x128_kernel},
+                {"cuda_sgemm_tn_64x128_kernel",               (const void*)&cuda_sgemm_tn_64x128_kernel},
+                {"fused_linear_add_128x64_kernel",            (const void*)&fused_linear_add_128x64_kernel},
+                {"fused_linear_add_64x128_kernel",            (const void*)&fused_linear_add_64x128_kernel},
+                {"splitk_reduce_accum_kernel",                (const void*)&splitk_reduce_accum_kernel},
 	        };
+
+	        if (props.sharedMemPerBlockOptin >= 49152) {
+				const char* smem48k_kernels[] = {
+					"cuda_sgemm_nn_128_kernel", "cuda_sgemm_nt_128_kernel",
+					"cuda_sgemm_tn_128_kernel", "fused_linear_add_128_kernel",
+				};
+				for (const char* kname : smem48k_kernels) {
+					CUDA_CHECK(cudaFuncSetAttribute(kernels_[kname], cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+				}
+            }
 	    }
 
         size_t max_buffer_length() const {
@@ -88,6 +113,10 @@ class CudaContext {
 
         int num_sms() const {
         	return num_sms_;
+        }
+
+        py::tuple device_info() const {
+            return py::make_tuple(num_sms_, l2_cache_bytes_, smem_per_sm_, arch_);
         }
 
         uintptr_t alloc(size_t nbytes) {
@@ -190,6 +219,7 @@ PYBIND11_MODULE(cuda_ext, m) {
     py::class_<CudaContext>(m, "CudaContext")
         .def("max_buffer_length", &CudaContext::max_buffer_length)
         .def("num_sms", &CudaContext::num_sms)
+        .def("device_info", &CudaContext::device_info)
         .def("alloc", &CudaContext::alloc)
         .def("free", &CudaContext::free)
         .def("memset_zero", &CudaContext::memset_zero)

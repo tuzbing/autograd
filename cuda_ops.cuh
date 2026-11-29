@@ -1453,6 +1453,27 @@ __global__ void fp32_to_bf16_accum_kernel(
     dst[id] = float_to_bf16_rne(val);
 }
 
+__global__ void splitk_reduce_accum_kernel(
+    const float* __restrict__ partials,
+    void* __restrict__ dst,
+    uint32_t count, uint32_t splits, uint32_t accumulate, uint32_t out_bf16
+) {
+    uint32_t id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= count) return;
+    float sum = 0.0f;
+    for (uint32_t s = 0u; s < splits; ++s) {
+        sum += partials[size_t(s) * count + id];
+    }
+    if (out_bf16) {
+        uint16_t* out = static_cast<uint16_t*>(dst);
+        if (accumulate) sum += bf16_to_float(out[id]);
+        out[id] = float_to_bf16_rne(sum);
+    } else {
+        float* out = static_cast<float*>(dst);
+        out[id] = accumulate ? (out[id] + sum) : sum;
+    }
+}
+
 __global__ void grad_norm_sq_kernel(
     const void* g,
     float* __restrict__ partial,
@@ -1915,11 +1936,25 @@ __global__ void adamw_mini8bit_step_kernel(
     }
 }
 
-__global__ __launch_bounds__(256, 2) void fused_linear_add_128_kernel(
+__global__ __launch_bounds__(256) void fused_linear_add_128_kernel(
     const float* x, const float* __restrict__ act, const float* __restrict__ w,
-    const float* __restrict__ b, float* out, uint32_t M, uint32_t N, uint32_t K
+    const float* __restrict__ b, float* out, uint32_t M, uint32_t N, uint32_t K, uint32_t flags
 ) {
-    cuda_sgemm_128x128x8_impl<false, false, true>(act, w, x, b, out, M, N, K, 0u, 0u);
+    cuda_sgemm_pipe_impl<128u, 128u, 16u, 3u, false, false, true>(act, w, x, b, out, M, N, K, flags, 0u);
+}
+
+__global__ __launch_bounds__(128, 2) void fused_linear_add_128x64_kernel(
+    const float* x, const float* __restrict__ act, const float* __restrict__ w,
+    const float* __restrict__ b, float* out, uint32_t M, uint32_t N, uint32_t K, uint32_t flags
+) {
+    cuda_sgemm_pipe_impl<128u, 64u, 16u, 3u, false, false, true>(act, w, x, b, out, M, N, K, flags, 0u);
+}
+
+__global__ __launch_bounds__(128, 2) void fused_linear_add_64x128_kernel(
+    const float* x, const float* __restrict__ act, const float* __restrict__ w,
+    const float* __restrict__ b, float* out, uint32_t M, uint32_t N, uint32_t K, uint32_t flags
+) {
+    cuda_sgemm_pipe_impl<64u, 128u, 16u, 3u, false, false, true>(act, w, x, b, out, M, N, K, flags, 0u);
 }
 
 __global__ __launch_bounds__(256, 3) void fused_linear_add_forward_kernel(

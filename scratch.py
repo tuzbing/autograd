@@ -91,7 +91,7 @@ def fp16_gemm_quant_size(*tiled_cfgs, reuse_bytes=0):
 def fp16_quant_bytes(rows, cols, scale_len):
 	return align_up(rows * cols * 2, 16) + align_up(scale_len * 4, 16)
 
-def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
+def plan_node_scratch(node, use_f16_gemm=False, device_info=1):
 	op = node.op 
 	inputs, outputs = node.inputs, node.outputs
 	fwd, bwd = None, None 
@@ -248,11 +248,11 @@ def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
 			configs = {}
 			row_sizes = [logits_rows] + ([N % logits_rows] if N % logits_rows else [])
 			for rows in row_sizes:
-				configs[("logits", rows)] = get_cuda_gemm_config(M=rows, N=V, K=C, b_transpose=True, num_sms=num_sms)
+				configs[("logits", rows)] = get_cuda_gemm_config(M=rows, N=V, K=C, b_transpose=True, device_info=device_info)
 				if x.requires_grad:
-					configs[("dx", rows)] = get_cuda_gemm_config(M=rows, N=C, K=V, b_transpose=False, num_sms=num_sms)
+					configs[("dx", rows)] = get_cuda_gemm_config(M=rows, N=C, K=V, b_transpose=False, device_info=device_info)
 				if w.requires_grad:
-					configs[("dw", rows)] = get_cuda_gemm_config(M=V, N=C, K=rows, a_transpose=True, num_sms=num_sms)
+					configs[("dw", rows)] = get_cuda_gemm_config(M=V, N=C, K=rows, a_transpose=True, device_info=device_info)
 
 			if w.requires_grad and N > logits_rows:
 				capacity = logits_rows * V
@@ -264,8 +264,8 @@ def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
 				tile_col_sizes = [tile_v] + ([V % tile_v] if V % tile_v else [])
 				for rows in tile_row_sizes:
 					for cols in tile_col_sizes:
-						configs[("logits_tile", rows, cols)] = get_cuda_gemm_config(M=rows, N=cols, K=C, b_transpose=True, num_sms=num_sms)
-						configs[("dw_tile", cols, rows)] = get_cuda_gemm_config(M=cols, N=C, K=rows, a_transpose=True, num_sms=num_sms)
+						configs[("logits_tile", rows, cols)] = get_cuda_gemm_config(M=rows, N=cols, K=C, b_transpose=True, device_info=device_info)
+						configs[("dw_tile", cols, rows)] = get_cuda_gemm_config(M=cols, N=C, K=rows, a_transpose=True, device_info=device_info)
 
 			fwd = pack_slots(slots)
 			fwd.gemm_configs = configs
@@ -477,7 +477,7 @@ def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
 				('hidden', hidden_shape, x.dtype),
 			])
 			fwd.gemm_configs = {
-				"out": get_cuda_gemm_config(M=N, N=C, K=H, num_sms=num_sms),
+				"out": get_cuda_gemm_config(M=N, N=C, K=H, device_info=device_info),
 			}
 
 			bwd = pack_slots([
@@ -485,11 +485,13 @@ def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
 				('hidden', hidden_shape, x.dtype),
 			])
 			bwd_configs = {
-				"gu": get_cuda_gemm_config(M=N, N=H2, K=C, num_sms=num_sms),
+				"gu": get_cuda_gemm_config(M=N, N=H2, K=C, device_info=device_info),
 			}
 			fla_node = x.op
 			recompute_fla = (fla_node is not None and fla_node.op.op_name == "FusedLinearAdd" and len(fla_node.inputs) == 4                                               # <--- 新增
-				and fla_node.inputs[1].op is not None and fla_node.inputs[1].op.op.op_name == "FusedRMSNormFlashAttention")                                                                               # <--- 新增
+				and fla_node.inputs[1].op is not None and fla_node.inputs[1].op.op.op_name == "FusedRMSNormFlashAttention") 
+			if recompute_fla:
+				bwd_configs["recompute_fla"] = get_cuda_gemm_config(M=N, N=C, K=C, device_info=device_info, fused_linear_add=True)                                                                              # <--- 新增
 			work_floats = N * (H - C) if recompute_fla else N * H
 			h_tile = min(H, work_floats // N)
 			chunk_rows = max(1, work_floats // H)
@@ -497,13 +499,16 @@ def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
 			r_sizes = sorted({min(chunk_rows, N - r0) for r0 in range(0, N, chunk_rows)})
 			if wdown.requires_grad:
 				for h_sub in h_sizes:
-					bwd_configs[("dwdown", h_sub)] = get_cuda_gemm_config(M=h_sub, N=C, K=N, a_transpose=True, num_sms=num_sms)
+					# 复用 work_id 尾部空闲区 (work_floats - N * h_sub) 存放 tn Split-K 分片，零额外显存
+					ws_dwdown = max(1, (work_floats - N * h_sub) // max(1, h_sub * C))
+					bwd_configs[("dwdown", h_sub)] = get_cuda_gemm_config(M=h_sub, N=C, K=N, a_transpose=True, device_info=device_info, max_ws_splits=ws_dwdown)
 			for rows in r_sizes:
-				bwd_configs[("dhidden", rows)] = get_cuda_gemm_config(M=rows, N=H, K=C, b_transpose=True, num_sms=num_sms)
+				bwd_configs[("dhidden", rows)] = get_cuda_gemm_config(M=rows, N=H, K=C, b_transpose=True, device_info=device_info)
 			if wgu.requires_grad:
-				bwd_configs["dwgu"] = get_cuda_gemm_config(M=C, N=H2, K=N, a_transpose=True, num_sms=num_sms)
+				ws_dwgu = max(1, (work_floats - N * C) // max(1, C * H2))
+				bwd_configs["dwgu"] = get_cuda_gemm_config(M=C, N=H2, K=N, a_transpose=True, device_info=device_info, max_ws_splits=ws_dwgu)
 			if x.requires_grad or (len(inputs) == 4 and inputs[1].requires_grad):
-				bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N, N=C, K=H2, b_transpose=True, num_sms=num_sms)
+				bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N, N=C, K=H2, b_transpose=True, device_info=device_info)
 			bwd.gemm_configs = bwd_configs
 		else:
 			fwd = pack_slots([
@@ -598,9 +603,9 @@ def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
 				N_tok = B * T
 				bwd_configs = {}
 				if inputs[1].requires_grad or inputs[3].requires_grad or inputs[5].requires_grad:
-					bwd_configs["dw"] = get_cuda_gemm_config(M=C, N=C, K=N_tok, a_transpose=True, num_sms=num_sms)
+					bwd_configs["dw"] = get_cuda_gemm_config(M=C, N=C, K=N_tok, a_transpose=True, device_info=device_info, max_ws_splits=max(1, N_tok//C))
 				if x.requires_grad:
-					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N_tok, N=C, K=C, b_transpose=True, num_sms=num_sms)
+					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N_tok, N=C, K=C, b_transpose=True, device_info=device_info)
 				bwd.gemm_configs = bwd_configs
 		else:
 			fwd = pack_slots([
@@ -715,11 +720,19 @@ def plan_node_scratch(node, use_f16_gemm=False, num_sms=1):
 				M_fla = prod(x.shape[:-1])
 				K_fla = act.shape[-1]
 				N_fla = w.shape[-1]
+				fwd = ScratchLayout({}, 64, {
+					"fwd": get_cuda_gemm_config(M=M_fla, N=N_fla, K=K_fla, device_info=device_info, fused_linear_add=True),
+				})
 				bwd_configs = {}
+				has_fa_scratch = (act.op is not None and type(act.op.op).__name__ == "FusedRMSNormFlashAttentionOp")
 				if w.requires_grad:
-					bwd_configs["dw"] = get_cuda_gemm_config(M=K_fla, N=N_fla, K=M_fla, a_transpose=True, num_sms=num_sms)
+					ws_fla = max(1, (M_fla * K_fla) // max(1, K_fla * N_fla)) if has_fa_scratch else (8 if bwd is None else 1)
+					dw_conf = get_cuda_gemm_config(M=K_fla, N=N_fla, K=M_fla, a_transpose=True, device_info=device_info, max_ws_splits=ws_fla)
+					bwd_configs["dw"] = dw_conf
+					if dw_conf["use_ws"] and not has_fa_scratch:
+						bwd = pack_slots([('dw_split', (dw_conf["split_k"] * K_fla * N_fla,), np.float32)])
 				if act.requires_grad:
-					bwd_configs["dact"] = get_cuda_gemm_config(M=M_fla, N=K_fla, K=N_fla, b_transpose=True, num_sms=num_sms)
+					bwd_configs["dact"] = get_cuda_gemm_config(M=M_fla, N=K_fla, K=N_fla, b_transpose=True, device_info=device_info)
 				if bwd is None:
 					bwd = ScratchLayout({}, 64)
 				bwd.gemm_configs = bwd_configs

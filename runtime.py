@@ -83,6 +83,7 @@ class Runtime:
 		self.use_fp16_gemm = use_fp16_gemm
 		self.backend.use_fp16_gemm = self.use_fp16_gemm
 		self.num_sms = getattr(self.backend, "_num_sms", 1)
+		self.device_info = getattr(self.backend, "_device_info", (self.num_sms, 4 * 1024 * 1024, 65536, 80))
 
 		self.memory_plan = None
 		self.arena_bytes = 0
@@ -243,7 +244,7 @@ class Runtime:
 		for node in self.topo:
 			node.forward = self.backend.get_forward_kernel(node.op)
 			node.backward = self.backend.get_backward_kernel(node.op)
-			fwd, bwd = plan_node_scratch(node, self.use_fp16_gemm, self.num_sms)
+			fwd, bwd = plan_node_scratch(node, self.use_fp16_gemm, self.device_info)
 			if fwd is not None: node.scratch_fwd_layout = fwd
 			if bwd is not None: node.scratch_bwd_layout = bwd
 

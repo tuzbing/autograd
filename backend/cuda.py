@@ -13,6 +13,7 @@ class CudaBackend(Backend):
 		super().__init__()
 		import cuda_ext
 		self.ctx = cuda_ext.get_ctx()
+		self._device_info = tuple(int(x) for x in self.ctx.device_info())
 		self._num_sms = int(self.ctx.num_sms())
 		self._rollout_cache = None
 		self._rollout_cache_dirty = True
@@ -91,6 +92,30 @@ class CudaBackend(Backend):
 
 	def end_pass(self):
 		self.ctx.end_pass()
+
+	def _dispatch_gemm(self, conf, a_id, a_off, b_id, b_off, c_id, c_off, M, N, K, accum=0, out_bf16=None, ws_id=0, ws_off=0):
+		gx = (N + conf["bn"] - 1) // conf["bn"]
+		gy = (M + conf["bm"] - 1) // conf["bm"]
+		sk = conf["split_k"]
+		if conf["use_ws"]:
+			flags = (1 << 1) | (conf["swizzle_cfg"] << 2)
+			self.ctx.dispatch(conf["kernel"],
+				[a_id, b_id, ws_id], [a_off, b_off, ws_off],
+				[M, N, K, flags, 0],
+				gx, gy, sk, conf["block_x"], conf["smem_bytes"])
+			count = M * N
+			self.ctx.dispatch("splitk_reduce_accum_kernel",
+				[ws_id, c_id], [ws_off, c_off],
+				[count, sk, int(bool(accum)), int(out_bf16 or 0)],
+				(count + 255) // 256, 1, 1, 256)
+			return
+		if sk > 1 and not accum:
+			self.ctx.memset_zero(c_id, c_off, M * N * 4)
+		flags = int(bool(accum)) | (conf["swizzle_cfg"] << 2)
+		u32 = [M, N, K, flags] if out_bf16 is None else [M, N, K, flags, int(out_bf16)]
+		self.ctx.dispatch(conf["kernel"],
+			[a_id, b_id, c_id], [a_off, b_off, c_off],
+			u32, gx, gy, sk, conf["block_x"], conf["smem_bytes"])
 
 	def cuda_gather_forward(self, inputs, outputs, scratch=None):
 		indices, weight = inputs[0], inputs[1]
@@ -235,10 +260,13 @@ class CudaBackend(Backend):
 		N = w.shape[-1]
 		b_id = b.storage.ptr.buffer_id if b is not None else 0
 		b_off = b.storage.ptr.offset if b is not None else 0
-		self.ctx.dispatch("fused_linear_add_128_kernel",
+		fwd_conf = scratch.gemm_configs["fwd"]
+		self.ctx.dispatch(fwd_conf["kernel"],
 			[x.storage.ptr.buffer_id, act.storage.ptr.buffer_id, w.storage.ptr.buffer_id, b_id, out.storage.ptr.buffer_id],
 			[x.storage.ptr.offset, act.storage.ptr.offset, w.storage.ptr.offset, b_off, out.storage.ptr.offset],
-			[M, N, K], (N+127)//128, (M+127)//128, 1, 256)
+			[M, N, K, fwd_conf["swizzle_cfg"] << 2] if fwd_conf["smem_bytes"] > 0 else [M, N, K],
+			(N + fwd_conf["bn"] - 1) // fwd_conf["bn"], (M + fwd_conf["bm"] - 1) // fwd_conf["bm"],
+			1, fwd_conf["block_x"], fwd_conf["smem_bytes"])
 
 	def cuda_fused_linear_add_backward(self, inputs, outputs, scratch=None):
 		x, act, w, b = inputs
@@ -264,11 +292,16 @@ class CudaBackend(Backend):
 		if w.requires_grad:
 			dw_bf16 = int(np.dtype(w.grad.storage.dtype) == np.dtype(np.uint16))
 			dw_conf = scratch.gemm_configs["dw"]
-			self.ctx.dispatch(dw_conf["kernel"],
-				[act_storage.ptr.buffer_id, out.grad.storage.ptr.buffer_id, w.grad.storage.ptr.buffer_id],
-				[act_storage.ptr.offset, out.grad.storage.ptr.offset, w.grad.storage.ptr.offset],
-				[K, N, M, accumulate, dw_bf16],
-				(N + dw_conf["bn"] - 1) // dw_conf["bn"], (K + dw_conf["bm"] - 1) // dw_conf["bm"], dw_conf["split_k"], 256)
+			if dw_conf["use_ws"]:
+				ws_buf = scratch["fa_v"] if (act.op is not None and act.op.op.op_name == "FusedRMSNormFlashAttention") else scratch["dw_split"]
+				ws_id, ws_off = ws_buf.ptr.buffer_id, ws_buf.ptr.offset
+			else:
+				ws_id, ws_off = 0, 0
+			self._dispatch_gemm(dw_conf,
+				act_storage.ptr.buffer_id, act_storage.ptr.offset,
+				out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset,
+				w.grad.storage.ptr.buffer_id, w.grad.storage.ptr.offset,
+				K, N, M, accum=accumulate, out_bf16=dw_bf16, ws_id=ws_id, ws_off=ws_off)
 
 		# 2. dx = dO
 		if x.requires_grad:
@@ -292,13 +325,11 @@ class CudaBackend(Backend):
 		if act.requires_grad:
 			accum_act = int(act.op is None and bool(accumulate))
 			dact_conf = scratch.gemm_configs["dact"]
-			if dact_conf["split_k"] > 1 and not accum_act:
-				self.ctx.memset_zero(act.grad.storage.ptr.buffer_id, act.grad.storage.ptr.offset, M * K * 4)
-			self.ctx.dispatch(dact_conf["kernel"],
-				[out.grad.storage.ptr.buffer_id, w.storage.ptr.buffer_id, act.grad.storage.ptr.buffer_id],
-				[out.grad.storage.ptr.offset, w.storage.ptr.offset, act.grad.storage.ptr.offset],
-				[M, K, N, accum_act],
-				(K + dact_conf["bn"] - 1) // dact_conf["bn"], (M + dact_conf["bm"] - 1) // dact_conf["bm"], dact_conf["split_k"], 256) 
+			self._dispatch_gemm(dact_conf,
+				out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset,
+				w.storage.ptr.buffer_id, w.storage.ptr.offset,
+				act.grad.storage.ptr.buffer_id, act.grad.storage.ptr.offset,
+				M, K, N, accum=accum_act)
 
 		# 4. db = sum(dO, axis=0)
 		if b is not None and b.requires_grad:
@@ -340,13 +371,11 @@ class CudaBackend(Backend):
 
 		# 3. OUT = HIDDEN @ Wdown -> out.storage
 		out_conf = scratch.gemm_configs["out"]
-		if out_conf["split_k"] > 1:
-			self.ctx.memset_zero(out.storage.ptr.buffer_id, out.storage.ptr.offset, N * C * 4)
-		self.ctx.dispatch(out_conf["kernel"],
-			[hidden.ptr.buffer_id, wdown.storage.ptr.buffer_id, out.storage.ptr.buffer_id],
-			[hidden.ptr.offset, wdown.storage.ptr.offset, out.storage.ptr.offset],
-			[N, C, H, 0],
-			(C + out_conf["bn"] - 1) // out_conf["bn"], (N + out_conf["bm"] - 1) // out_conf["bm"], out_conf["split_k"], 256)
+		self._dispatch_gemm(out_conf,
+			hidden.ptr.buffer_id, hidden.ptr.offset,
+			wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
+			out.storage.ptr.buffer_id, out.storage.ptr.offset,
+			N, C, H, accum=0)
 
 	def cuda_fused_rmsnorm_mlp_backward(self, inputs, outputs, scratch=None):
 		if len(inputs) == 3:
@@ -401,10 +430,13 @@ class CudaBackend(Backend):
 			x_id, x_off = hidden.ptr.buffer_id, hidden.ptr.offset
 			work_id, work_off = hidden.ptr.buffer_id, hidden.ptr.offset + x_nbytes
 			work_floats = N * (H - C)
-			self.ctx.dispatch("fused_linear_add_128_kernel",
+			rfla_conf = scratch.gemm_configs["recompute_fla"]
+			self.ctx.dispatch(rfla_conf["kernel"],
 				[x_in.storage.ptr.buffer_id, fa_out_id, proj_w.storage.ptr.buffer_id, b_id, x_id],
 				[x_in.storage.ptr.offset, fa_out_off, proj_w.storage.ptr.offset, b_off, x_off],
-				[N, C, C], (C + 127) // 128, (N + 127) // 128, 1, 256)
+				[N, C, C, rfla_conf["swizzle_cfg"] << 2] if rfla_conf["smem_bytes"] > 0 else [N, C, C],
+				(C + rfla_conf["bn"] - 1) // rfla_conf["bn"], (N + rfla_conf["bm"] - 1) // rfla_conf["bm"],
+				1, rfla_conf["block_x"], rfla_conf["smem_bytes"])
 		else:
 			x_id, x_off = x.storage.ptr.buffer_id, x.storage.ptr.offset
 			work_id, work_off = hidden.ptr.buffer_id, hidden.ptr.offset
@@ -418,13 +450,11 @@ class CudaBackend(Backend):
 
 		# 2. 重算 GU = X_norm @ Wgu -> gu [N, 2H]
 		gu_conf = scratch.gemm_configs["gu"]
-		if gu_conf["split_k"] > 1:
-			self.ctx.memset_zero(gu.ptr.buffer_id, gu.ptr.offset, N * H2 * 4) 
-		self.ctx.dispatch(gu_conf["kernel"],
-			[work_id, wgu.storage.ptr.buffer_id, gu.ptr.buffer_id],
-			[work_off, wgu.storage.ptr.offset, gu.ptr.offset],
-			[N, H2, C, 0],
-			(H2 + gu_conf["bn"] - 1) // gu_conf["bn"], (N + gu_conf["bm"] - 1) // gu_conf["bm"], gu_conf["split_k"], 256)
+		self._dispatch_gemm(gu_conf,
+			work_id, work_off,
+			wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset,
+			gu.ptr.buffer_id, gu.ptr.offset,
+			N, H2, C, accum=0)
 
 		# 3. dWdown = HIDDEN^T @ dOUT（支持 FP32/BF16 直接累加写出）
 		if wdown.requires_grad:
@@ -438,11 +468,12 @@ class CudaBackend(Backend):
 					[gu.ptr.offset + h0 * 4, work_off],
 					[N, H, h_sub], (h_sub + 255) // 256, min(N, 65535), 1, 256)
 				dw_conf = scratch.gemm_configs[("dwdown", h_sub)]
-				self.ctx.dispatch(dw_conf["kernel"],
-					[work_id, out.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.buffer_id],
-					[work_off, out.grad.storage.ptr.offset, wdown.grad.storage.ptr.offset + h0 * C * dwdown_itemsize],
-					[h_sub, C, N, accumulate, dwdown_bf16],
-					(C + dw_conf["bn"] - 1) // dw_conf["bn"], (h_sub + dw_conf["bm"] - 1) // dw_conf["bm"], dw_conf["split_k"], 256)
+				self._dispatch_gemm(dw_conf,
+					work_id, work_off,
+					out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset,
+					wdown.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.offset + h0 * C * dwdown_itemsize,
+					h_sub, C, N, accum=accumulate, out_bf16=dwdown_bf16,
+					ws_id=work_id, ws_off=work_off + N * h_sub * 4)
 
 		if not (wgu.requires_grad or x.requires_grad or need_dgamma):
 			return
@@ -452,13 +483,11 @@ class CudaBackend(Backend):
 		for r0 in range(0, N, chunk_rows):
 			rows = min(chunk_rows, N - r0)
 			dh_conf = scratch.gemm_configs[("dhidden", rows)]
-			if dh_conf["split_k"] > 1:
-				self.ctx.memset_zero(work_id, work_off, rows * H * 4)
-			self.ctx.dispatch(dh_conf["kernel"],
-				[out.grad.storage.ptr.buffer_id, wdown.storage.ptr.buffer_id, work_id],
-				[out.grad.storage.ptr.offset + r0 * C * 4, wdown.storage.ptr.offset, work_off],
-				[rows, H, C, 0],
-				(H + dh_conf["bn"] - 1) // dh_conf["bn"], (rows + dh_conf["bm"] - 1) // dh_conf["bm"], dh_conf["split_k"], 256)
+			self._dispatch_gemm(dh_conf,
+				out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset + r0 * C * 4,
+				wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
+				work_id, work_off,
+				rows, H, C, accum=0)
 			self.ctx.dispatch("swiglu_backward_inplace_kernel",
 				[gu.ptr.buffer_id, work_id],
 				[gu.ptr.offset + r0 * H2 * 4, work_off],
@@ -472,22 +501,21 @@ class CudaBackend(Backend):
 				[N, C, eps_bits], (N + 3) // 4, 1, 1, 128)
 			dwgu_bf16 = int(np.dtype(wgu.grad.storage.dtype) == np.dtype(np.uint16))
 			dwgu_conf = scratch.gemm_configs["dwgu"]
-			self.ctx.dispatch(dwgu_conf["kernel"],
-				[work_id, gu.ptr.buffer_id, wgu.grad.storage.ptr.buffer_id],
-				[work_off, gu.ptr.offset, wgu.grad.storage.ptr.offset],
-				[C, H2, N, accumulate, dwgu_bf16],
-				(H2 + dwgu_conf["bn"] - 1) // dwgu_conf["bn"], (C + dwgu_conf["bm"] - 1) // dwgu_conf["bm"], dwgu_conf["split_k"], 256)
+			self._dispatch_gemm(dwgu_conf,
+				work_id, work_off,
+				gu.ptr.buffer_id, gu.ptr.offset,
+				wgu.grad.storage.ptr.buffer_id, wgu.grad.storage.ptr.offset,
+				C, H2, N, accum=accumulate, out_bf16=dwgu_bf16,
+				ws_id=work_id, ws_off=work_off + N * C * 4)
 
 		# 7. dX_norm = dGU @ Wgu^T -> work_buf [N, C]，随后执行 RMSNorm 反向累加至 x.grad
 		if x.requires_grad or need_dgamma:
 			dx_conf = scratch.gemm_configs["dx_norm"]
-			if dx_conf["split_k"] > 1:
-				self.ctx.memset_zero(work_id, work_off, N * C * 4)
-			self.ctx.dispatch(dx_conf["kernel"],
-				[gu.ptr.buffer_id, wgu.storage.ptr.buffer_id, work_id],
-				[gu.ptr.offset, wgu.storage.ptr.offset, work_off],
-				[N, C, H2, 0],
-				(C + dx_conf["bn"] - 1) // dx_conf["bn"], (N + dx_conf["bm"] - 1) // dx_conf["bm"], dx_conf["split_k"], 256)
+			self._dispatch_gemm(dx_conf,
+				gu.ptr.buffer_id, gu.ptr.offset,
+				wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset,
+				work_id, work_off,
+				N, C, H2, accum=0)
 
 			dx_id = x.grad.storage.ptr.buffer_id if x.requires_grad else 0
 			dx_off = x.grad.storage.ptr.offset if x.requires_grad else 0
@@ -641,11 +669,12 @@ class CudaBackend(Backend):
 			for weight, dproj in ((wq, dq), (wk, dk), (wv, dv)):
 				if weight.requires_grad:
 					dw_bf16 = int(np.dtype(weight.grad.storage.dtype) == np.dtype(np.uint16))
-					self.ctx.dispatch(dw_conf["kernel"],
-						[q.ptr.buffer_id, dproj.ptr.buffer_id, weight.grad.storage.ptr.buffer_id],
-						[q.ptr.offset, dproj.ptr.offset, weight.grad.storage.ptr.offset],
-						[C, C, N, accumulate, dw_bf16],
-						(C + dw_conf["bn"] - 1) // dw_conf["bn"], (C + dw_conf["bm"] - 1) // dw_conf["bm"], dw_conf["split_k"], 256)
+					self._dispatch_gemm(dw_conf,
+						q.ptr.buffer_id, q.ptr.offset,
+						dproj.ptr.buffer_id, dproj.ptr.offset,
+						weight.grad.storage.ptr.buffer_id, weight.grad.storage.ptr.offset,
+						C, C, N, accum=accumulate, out_bf16=dw_bf16,
+						ws_id=k.ptr.buffer_id, ws_off=k.ptr.offset)
 
 		# 5. 直接复用 bias_grad_reduce_kernel 计算 FP32/BF16 dbq, dbk, dbv
 		for bias, dproj in ((bq, dq), (bk, dk), (bv, dv)):
@@ -660,14 +689,12 @@ class CudaBackend(Backend):
 		# 6. 复用 k 累加 dX_norm = dQ@Wq^T + dK@Wk^T + dV@Wv^T，并经 rmsnorm_backward_kernel 写入 x.grad
 		if x.requires_grad:
 			dx_conf = scratch.gemm_configs["dx_norm"]
-			if dx_conf["split_k"] > 1:
-				self.ctx.memset_zero(k.ptr.buffer_id, k.ptr.offset, N * C * 4)
 			for accum_flag, (dproj, weight) in enumerate(((dq, wq), (dk, wk), (dv, wv))):
-				self.ctx.dispatch(dx_conf["kernel"],
-					[dproj.ptr.buffer_id, weight.storage.ptr.buffer_id, k.ptr.buffer_id],
-					[dproj.ptr.offset, weight.storage.ptr.offset, k.ptr.offset],
-					[N, C, C, int(accum_flag > 0)], 
-					(C + dx_conf["bn"] - 1) // dx_conf["bn"], (N + dx_conf["bm"] - 1) // dx_conf["bm"], dx_conf["split_k"], 256)
+				self._dispatch_gemm(dx_conf,
+					dproj.ptr.buffer_id, dproj.ptr.offset,
+					weight.storage.ptr.buffer_id, weight.storage.ptr.offset,
+					k.ptr.buffer_id, k.ptr.offset,
+					N, C, C, accum=int(accum_flag > 0))
 			accum_x = int(x.op is not None or bool(accumulate))
 			self.ctx.dispatch("rmsnorm_backward_kernel",
 				[x.storage.ptr.buffer_id, k.ptr.buffer_id, 0, x.grad.storage.ptr.buffer_id, 0],
@@ -708,10 +735,11 @@ class CudaBackend(Backend):
 
 			# 1. logits = X_chunk [rows, C] @ W^T [V, C]
 			logits_conf = scratch.gemm_configs[("logits", rows)]
-			self.ctx.dispatch(logits_conf["kernel"],
-				[x.storage.ptr.buffer_id, w.storage.ptr.buffer_id, logits.ptr.buffer_id],
-				[x_off, w.storage.ptr.offset, logits.ptr.offset],
-				[rows, V, C, 0], (V+logits_conf["bn"]-1)//logits_conf["bn"], (rows+logits_conf["bm"]-1)//logits_conf["bm"], logits_conf["split_k"], 256)
+			self._dispatch_gemm(logits_conf,
+				x.storage.ptr.buffer_id, x_off,
+				w.storage.ptr.buffer_id, w.storage.ptr.offset,
+				logits.ptr.buffer_id, logits.ptr.offset,
+				rows, V, C, accum=0)
 
 			# 2. 单趟在线归约 row_loss / lse，并在需要梯度时原地覆写 dlogits
 			self.ctx.dispatch("fused_linear_ce_logits_to_dlogits_kernel",
@@ -728,24 +756,22 @@ class CudaBackend(Backend):
 				dx_off = x.grad.storage.ptr.offset + row_base * C * itemsize
 				accum_x = int(x.op is None and accumulate)
 				dx_conf = scratch.gemm_configs[("dx", rows)]
-				if dx_conf["split_k"] > 1 and not accum_x:
-					self.ctx.memset_zero(x.grad.storage.ptr.buffer_id, dx_off, rows * C * 4)
-				self.ctx.dispatch(dx_conf["kernel"],
-					[logits.ptr.buffer_id, w.storage.ptr.buffer_id, x.grad.storage.ptr.buffer_id],
-					[logits.ptr.offset, w.storage.ptr.offset, dx_off],
-					[rows, C, V, accum_x],
-					(C + dx_conf["bn"] - 1) // dx_conf["bn"], (rows + dx_conf["bm"] - 1) // dx_conf["bm"], dx_conf["split_k"], 256)
+				self._dispatch_gemm(dx_conf,
+					logits.ptr.buffer_id, logits.ptr.offset,
+					w.storage.ptr.buffer_id, w.storage.ptr.offset,
+					x.grad.storage.ptr.buffer_id, dx_off,
+					rows, C, V, accum=accum_x)
 
 			# 4. dW += dlogits^T [V, rows] @ X_chunk [rows, C]
 			# FP32 或单分块 BF16 直接寄存器级一次写出；仅多分块 BF16 延迟至二阶段保证全 N 行 FP32 累加精度
 			if w.requires_grad and not defer_dw_bf16:
 				accum_w = int(accumulate or row_base != 0)
 				dw_conf = scratch.gemm_configs[("dw", rows)]
-				self.ctx.dispatch(dw_conf["kernel"],
-					[logits.ptr.buffer_id, x.storage.ptr.buffer_id, w.grad.storage.ptr.buffer_id],
-					[logits.ptr.offset, x_off, w.grad.storage.ptr.offset],
-					[V, C, rows, accum_w, int(dw_bf16)],
-					(C + dw_conf["bn"] - 1) // dw_conf["bn"], (V + dw_conf["bm"] - 1) // dw_conf["bm"], dw_conf["split_k"], 256)
+				self._dispatch_gemm(dw_conf,
+					logits.ptr.buffer_id, logits.ptr.offset,
+					x.storage.ptr.buffer_id, x_off,
+					w.grad.storage.ptr.buffer_id, w.grad.storage.ptr.offset,
+					V, C, rows, accum=accum_w, out_bf16=int(dw_bf16))
 
 		# 5. 归约所有 token 的 row_loss 输出标量 loss
 		self.ctx.dispatch("fused_linear_ce_reduce_kernel",
@@ -768,13 +794,11 @@ class CudaBackend(Backend):
 				x_off = x.storage.ptr.offset + row_base * C * 4
 
 				lt_conf = scratch.gemm_configs[("logits_tile", rows, cols)]
-				if lt_conf["split_k"] > 1:
-					self.ctx.memset_zero(logits.ptr.buffer_id, logits.ptr.offset, rows * cols * 4)
-				self.ctx.dispatch(lt_conf["kernel"],
-					[x.storage.ptr.buffer_id, w.storage.ptr.buffer_id, logits.ptr.buffer_id],
-					[x_off, w_off, logits.ptr.offset],
-					[rows, cols, C, 0],
-					(cols + lt_conf["bn"] - 1) // lt_conf["bn"], (rows + lt_conf["bm"] - 1) // lt_conf["bm"], lt_conf["split_k"], 256)
+				self._dispatch_gemm(lt_conf,
+					x.storage.ptr.buffer_id, x_off,
+					w.storage.ptr.buffer_id, w_off,
+					logits.ptr.buffer_id, logits.ptr.offset,
+					rows, cols, C, accum=0)
 
 				count = rows * cols
 				self.ctx.dispatch("ce_tile_logits_to_dlogits_kernel",
@@ -784,11 +808,11 @@ class CudaBackend(Backend):
 					(count + 255) // 256, 1, 1, 256)
 
 				dt_conf = scratch.gemm_configs[("dw_tile", cols, rows)]
-				self.ctx.dispatch(dt_conf["kernel"],
-					[logits.ptr.buffer_id, x.storage.ptr.buffer_id, logits.ptr.buffer_id],
-					[logits.ptr.offset, x_off, dw_off],
-					[cols, C, rows, int(row_base != 0), 0],
-					(C + dt_conf["bn"] - 1) // dt_conf["bn"], (cols + dt_conf["bm"] - 1) // dt_conf["bm"], dt_conf["split_k"], 256)
+				self._dispatch_gemm(dt_conf,
+					logits.ptr.buffer_id, logits.ptr.offset,
+					x.storage.ptr.buffer_id, x_off,
+					logits.ptr.buffer_id, dw_off,
+					cols, C, rows, accum=int(row_base != 0), out_bf16=0)
 
 			dw_count = cols * C
 			self.ctx.dispatch("fp32_to_bf16_accum_kernel",

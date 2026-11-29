@@ -182,32 +182,116 @@ def fp16_gemm_kernel_name(cfg, with_accum, prefix=None):
 
 
 
-def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, num_sms=1):
+def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes):
+	grid_m = (M + bm - 1) // bm
+	grid_n = (N + bn - 1) // bn
+	l2_budget = max(262144, int(l2_bytes * 0.75))
+	best_cost = None
+	best_cfg = 8
+
+	for group_on_n in (0, 1):
+		for g in (4, 8, 16):
+			if group_on_n == 0:
+				g_eff = min(g, grid_m)
+				a_grp = g_eff * bm * K_sub * 4
+				b_tot = N * K_sub * 4
+				sweeps = 1 if (a_grp + b_tot <= l2_budget) else ((grid_m + g_eff - 1) // g_eff)
+				spill = 2.0 if a_grp > l2_budget else 1.0
+				hbm_bytes = spill * M * K_sub * 4 + sweeps * b_tot
+			else:
+				g_eff = min(g, grid_n)
+				b_grp = g_eff * bn * K_sub * 4
+				a_tot = M * K_sub * 4
+				sweeps = 1 if (b_grp + a_tot <= l2_budget) else ((grid_n + g_eff - 1) // g_eff)
+				spill = 2.0 if b_grp > l2_budget else 1.0
+				hbm_bytes = spill * N * K_sub * 4 + sweeps * a_tot
+			if best_cost is None or hbm_bytes < best_cost:
+				best_cost = hbm_bytes
+				best_cfg = g | (group_on_n << 5)
+	return best_cfg, best_cost
+
+def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_info=1,
+						 *, max_ws_splits=1, fused_linear_add=False):
 	if a_transpose and b_transpose:
 		raise ValueError("cuda_sgemm does not support TT layout")
+	if isinstance(device_info, tuple):
+		num_sms, l2_bytes, smem_per_sm, arch = device_info
+	else:
+		num_sms, l2_bytes, smem_per_sm, arch = int(device_info), 4*1024*1024, 65536, 80
+	num_sms = max(1, int(num_sms))
+	max_thds_sm = 1024 if arch == 75 else (1536 if arch in (86, 87, 89) else 2048)
+	drv_smem = 1024 if arch >= 80 else 0
 	mode = "tn" if a_transpose else ("nt" if b_transpose else "nn")
-	use_128 = (M >= 128 and N >= 128)
-	ctas_128 = ((N + 127) // 128) * ((M + 127) // 128)
 
-	split_k = 1
-	if not a_transpose and K >= 2048:
-		target_ctas = num_sms * 4
-		base_ctas = ctas_128 if use_128 else ((N + 63) // 64) * ((M + 63) // 64)
-		if base_ctas < target_ctas:
-			max_splits = 1 << (min(8, K // 512).bit_length() - 1)
-			need = (target_ctas + base_ctas - 1) // base_ctas
-			split_k = min(next_power_of_2(max(2, need)), max_splits)
+	# (suffix, bm, bn, bk, threads, smem_bytes, regs_est, tile_factor)
+	candidates = [
+		("128_",    128, 128, 16, 256, 49152, 124, 1.00),
+		("128x64_", 128,  64, 16, 128, 36864, 124, 1.04),
+		("64x128_",  64, 128, 16, 128, 36864, 124, 1.04),
+		("",         64,  64,  8, 256,     0,  72, 1.38),
+	]
 
-	if use_128 and split_k == 1 and ctas_128 * 4 < num_sms * 3:
-		use_128 = False
+	if fused_linear_add:
+		split_candidates = (1,)
+	elif a_transpose:
+		max_sp = min(8, int(max_ws_splits), K // 512) if K >= 1024 else 1
+		split_candidates = tuple(s for s in (1, 2, 4, 8) if s <= max(1, max_sp))
+	else:
+		max_sp = min(8, K // 512) if K >= 2048 else 1
+		split_candidates = tuple(s for s in (1, 2, 4, 8) if s <= max(1, max_sp))
 
-	bm = 128 if use_128 else 64
-	bn = 128 if use_128 else 64
-	kernel = f"cuda_sgemm_{mode}_{'128_' if use_128 else ''}kernel"
-	return dict(
-		kernel=kernel,
-		bm=bm,
-		bn=bn,
-		bk=8,
-		split_k=split_k,
-	)
+	best = None
+	for suffix, bm, bn, bk, threads, smem_bytes, regs_est, tile_factor in candidates:
+		if suffix and (M < 32 or N < 32) and (M < bm and N < bn):
+			continue
+		smem_eff = (smem_bytes + drv_smem) if smem_bytes > 0 else (12288 + drv_smem)
+		if smem_eff > smem_per_sm:
+			continue
+		ctas_per_sm = max(1, min(
+			smem_per_sm // smem_eff,
+			65536 // (threads * regs_est),
+			max_thds_sm // threads,
+		))
+		wave_cap = num_sms * ctas_per_sm
+		grid_m = (M + bm - 1) // bm
+		grid_n = (N + bn - 1) // bn
+		pad_ratio = (grid_m * bm * grid_n * bn) / float(max(1, M * N))
+
+		for split_k in split_candidates:
+			if not suffix and a_transpose and split_k > 1:
+				continue
+			total_kt = (K + bk - 1) // bk
+			if split_k > 1 and total_kt < split_k * 8:
+				continue
+			total_ctas = grid_m * grid_n * split_k
+			waves = (total_ctas + wave_cap - 1) // wave_cap
+			wave_eff = total_ctas / float(waves * wave_cap)
+
+			k_sub = (K + split_k - 1) // split_k
+			swz_cfg, hbm_bytes = _select_l2_swizzle(M, N, k_sub, bm, bn, l2_bytes)
+
+			compute_score = (pad_ratio * tile_factor) / wave_eff
+			red_penalty = 0.0
+			if split_k > 1:
+				red_ratio = (split_k * M * N * 2.0) / float(max(1, M * N * K))
+				red_penalty = red_ratio * (16.0 if a_transpose else 28.0)
+			mem_tiebreak = hbm_bytes / float(max(1, 2 * M * N * K)) * 0.15
+			score = compute_score + red_penalty + mem_tiebreak
+
+			if best is None or score < best[0]:
+				if fused_linear_add:
+					kname = f"fused_linear_add_{suffix}kernel" if suffix else "fused_linear_add_forward_kernel"
+				else:
+					kname = f"cuda_sgemm_{mode}_{suffix}kernel"
+				best = (score, dict(
+					kernel=kname,
+					bm=bm,
+					bn=bn,
+					bk=bk,
+					block_x=threads,
+					smem_bytes=smem_bytes if suffix else 0,
+					split_k=split_k,
+					use_ws=bool(a_transpose and split_k > 1),
+					swizzle_cfg=swz_cfg if suffix else 0,
+				))
+	return best[1]
