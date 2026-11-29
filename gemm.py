@@ -198,7 +198,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, num_sms=
 			need = (target_ctas + base_ctas - 1) // base_ctas
 			split_k = min(next_power_of_2(max(2, need)), max_splits)
 
-	if use_128 and split_k == 1 and ctas_128 < num_sms * 2:
+	if use_128 and split_k == 1 and ctas_128 * 4 < num_sms * 3:
 		use_128 = False
 
 	bm = 128 if use_128 else 64

@@ -16,6 +16,7 @@ class CudaBackend(Backend):
 		self._num_sms = int(self.ctx.num_sms())
 		self._rollout_cache = None
 		self._rollout_cache_dirty = True
+		self._recomputed_attention_cache = set()
 		self.forward_kernels = {
 			GatherOp: self.cuda_gather_forward,
 			FusedLinearAddOp: self.cuda_fused_linear_add_forward,
@@ -250,12 +251,17 @@ class CudaBackend(Backend):
 		accumulate = int(bool(getattr(self, "accumulate_parameter_grads", False)))
 
 		# 1. dW = act^T [K, M] @ dO [M, N]
-		if w.requires_grad:
-			if act.op is not None and act.op.op.op_name == "FusedRMSNormFlashAttention":
+		if act.op is not None and act.op.op.op_name == "FusedRMSNormFlashAttention":
+			if id(act) in self._recomputed_attention_cache:
+				self._recomputed_attention_cache.remove(id(act))
+				act_storage = act.grad.storage
+			elif w.requires_grad:
 				act_storage = act.grad.storage
 				self.cuda_recompute_fused_rms_fa(act, scratch["fa_k"], scratch["fa_v"], act_storage)
-			else:
-				act_storage = act.storage
+		else:
+			act_storage = act.storage
+
+		if w.requires_grad:
 			dw_bf16 = int(np.dtype(w.grad.storage.dtype) == np.dtype(np.uint16))
 			dw_conf = scratch.gemm_configs["dw"]
 			self.ctx.dispatch(dw_conf["kernel"],
@@ -376,24 +382,28 @@ class CudaBackend(Backend):
 			and fla_node.inputs[1].op.op.op_name == "FusedRMSNormFlashAttention"
 		)
 		if recompute_fla:
-			if H2 < 3 * C or H < 2 * C:
+			if H < 2*C:
 				raise RuntimeError(f"MLP scratch too small for FA recompute: C={C}, H={H}")
 			x_in, attn_out, proj_w, proj_b = fla_node.inputs
 			x_nbytes = N * C * 4
+			if attn_out.grad is not None and attn_out.grad.storage is not None:
+				fa_out_id, fa_out_off = attn_out.grad.storage.ptr.buffer_id, attn_out.grad.storage.ptr.offset
+				self._recomputed_attention_cache.add(id(attn_out))
+			else:
+				fa_out_id, fa_out_off = gu.ptr.buffer_id, gu.ptr.offset + 2 * x_nbytes
 			self.cuda_recompute_fused_rms_fa(
 				attn_out,
-				(gu.ptr.buffer_id, gu.ptr.offset + x_nbytes),
-				(gu.ptr.buffer_id, gu.ptr.offset + 2 * x_nbytes),
 				(gu.ptr.buffer_id, gu.ptr.offset),
-			)
+				(gu.ptr.buffer_id, gu.ptr.offset + x_nbytes),
+				(fa_out_id, fa_out_off))
 			b_id = proj_b.storage.ptr.buffer_id if proj_b is not None else 0
 			b_off = proj_b.storage.ptr.offset if proj_b is not None else 0
 			x_id, x_off = hidden.ptr.buffer_id, hidden.ptr.offset
 			work_id, work_off = hidden.ptr.buffer_id, hidden.ptr.offset + x_nbytes
 			work_floats = N * (H - C)
 			self.ctx.dispatch("fused_linear_add_128_kernel",
-				[x_in.storage.ptr.buffer_id, gu.ptr.buffer_id, proj_w.storage.ptr.buffer_id, b_id, x_id],
-				[x_in.storage.ptr.offset, gu.ptr.offset, proj_w.storage.ptr.offset, b_off, x_off],
+				[x_in.storage.ptr.buffer_id, fa_out_id, proj_w.storage.ptr.buffer_id, b_id, x_id],
+				[x_in.storage.ptr.offset, fa_out_off, proj_w.storage.ptr.offset, b_off, x_off],
 				[N, C, C], (C + 127) // 128, (N + 127) // 128, 1, 256)
 		else:
 			x_id, x_off = x.storage.ptr.buffer_id, x.storage.ptr.offset
@@ -532,6 +542,7 @@ class CudaBackend(Backend):
 	def cuda_fused_rms_fa_forward(self, inputs, outputs, scratch=None):
 		x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin = inputs
 		out = outputs[0]
+		self._recomputed_attention_cache.discard(id(out))
 		B, T, C = x.shape
 		H = out.op.op.n_head
 		D = C // H
@@ -613,7 +624,7 @@ class CudaBackend(Backend):
 			 dq.ptr.buffer_id, dk.ptr.buffer_id, dv.ptr.buffer_id, lse.ptr.buffer_id, d_val.ptr.buffer_id],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.grad.storage.ptr.offset,
 			 dq.ptr.offset, dk.ptr.offset, dv.ptr.offset, lse.ptr.offset, d_val.ptr.offset],
-			[B, H, T, C, is_causal], (T + 15) // 16, B * H, 2, 256)
+			[B, H, T, C, is_causal], (T + 31) // 32, B * H, 2, 256)
 
 		self.ctx.dispatch("rope_qk_inplace_kernel",
 			[dq.ptr.buffer_id, dk.ptr.buffer_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],

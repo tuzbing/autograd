@@ -185,23 +185,13 @@ __device__ __forceinline__ void cuda_sgemm_128x128x8_impl(
             ldg_b = load_b(next_kt * BK);
         }
 
-        float4 fa0[2], fa1[2], fb0[2], fb1[2];
-        fa0[0] = *reinterpret_cast<const float4*>(&As[read_stage][0][m0]);
-        fa1[0] = *reinterpret_cast<const float4*>(&As[read_stage][0][m1]);
-        fb0[0] = *reinterpret_cast<const float4*>(&Bs[read_stage][0][n0]);
-        fb1[0] = *reinterpret_cast<const float4*>(&Bs[read_stage][0][n1]);
-
         #pragma unroll
         for (int kk = 0; kk < int(BK); ++kk) {
-            if (kk + 1 < int(BK)) {
-                const int rn = (kk + 1) & 1;
-                fa0[rn] = *reinterpret_cast<const float4*>(&As[read_stage][kk + 1][m0]);
-                fa1[rn] = *reinterpret_cast<const float4*>(&As[read_stage][kk + 1][m1]);
-                fb0[rn] = *reinterpret_cast<const float4*>(&Bs[read_stage][kk + 1][n0]);
-                fb1[rn] = *reinterpret_cast<const float4*>(&Bs[read_stage][kk + 1][n1]);
-            }
-            const int rc = kk & 1;
-            gemm_fma_8x8(acc, fa0[rc], fa1[rc], fb0[rc], fb1[rc]);
+            const float4 fa0 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m0]);
+            const float4 fa1 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m0 + 32u]);
+            const float4 fb0 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n0]);
+            const float4 fb1 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n0 + 16u]);
+            gemm_fma_8x8(acc, fa0, fa1, fb0, fb1);
         }
 
         if (next_kt < kt_end) {
