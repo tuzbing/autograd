@@ -654,7 +654,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
             }
         }
     }
-#else
+#elif defined(__CUDA_ARCH__)
 // ==================== __CUDA_ARCH__ < 800 (如 Tesla T4) 双层寄存器+SMEM 双缓冲并存实现 ====================
     static_assert((BM == 128u || BM == 64u) && (BN == 128u || BN == 64u) && BK == 16u, "T4 tile spec");
     if (M == 0u || N == 0u || K == 0u) return;
@@ -711,7 +711,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
     const uint32_t n_vec1 = n_vec0 | 8u;
 
     auto next_tile = [&](uint32_t& iter, uint32_t& block_m, uint32_t& block_n,
-                         uint32_t& split_id, uint32_t& k_start, uint32_t& k_end) __device__ __forceinline__ -> bool {
+                         uint32_t& split_id, uint32_t& k_start, uint32_t& k_end) -> bool {
         uint32_t pid_m, pid_n;
         if (persistent) {
             const uint32_t tile_id = blockIdx.x + (iter++) * gridDim.x;
@@ -733,7 +733,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
     float4 ldg_a[A_LDG], ldg_b[B_LDG];
     uint32_t block_m, block_n, split_id, k_start, k_end;
 
-    auto load_ab_regs = [&](uint32_t kt) __device__ __forceinline__ {
+    auto load_ab_regs = [&](uint32_t kt) {
         #pragma unroll
         for (uint32_t it = 0u; it < A_LDG; ++it) {
             const uint32_t lin = tid + it * MATH_THREADS;
@@ -802,7 +802,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
         }
     };
 
-    auto store_ab_smem = [&](uint32_t stg) __device__ __forceinline__ {
+    auto store_ab_smem = [&](uint32_t stg) {
         float4* As_stg = smem_f4 + stg * STAGE_AB_F4;
         float4* Bs_stg = As_stg + STAGE_A_F4;
         #pragma unroll
@@ -819,7 +819,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
         }
     };
 
-    auto fma_8x8_rn = [](float (&acc)[8][8], const float av[8], const float bv[8]) __device__ __forceinline__ {
+    auto fma_8x8_rn = [](float (&acc)[8][8], const float av[8], const float bv[8]) {
         #pragma unroll
         for (int i = 0; i < 8; ++i)
             #pragma unroll
@@ -926,7 +926,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                     }
                 }
             } else { // !A_TRANS && B_TRANS (NT)
-                auto fma_4x8 = [&](int ib, const float av[4], const float bv[8]) __device__ __forceinline__ {
+                auto fma_4x8 = [&](int ib, const float av[4], const float bv[8]) {
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
@@ -1108,6 +1108,9 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
             }
         }
     }
+#else
+    (void)A; (void)B; (void)res; (void)bias; (void)C_out;
+    (void)M; (void)N; (void)K; (void)flags; (void)out_bf16;
 #endif
 }
 
