@@ -722,7 +722,8 @@ class CudaBackend(Backend):
 		grad_scale = float(getattr(self, "grad_scale", 1.0))
 		need_grad = (out_loss.grad is not None) and (x.requires_grad or w.requires_grad)
 		dw_bf16 = need_grad and w.requires_grad and np.dtype(w.grad.storage.dtype) == np.dtype(np.uint16)
-		defer_dw_bf16 = dw_bf16 and (N > chunk_rows)
+		dw_fp32 = scratch["dw_fp32"] if (dw_bf16 and N > chunk_rows and scratch.gemm_configs.get("has_dw_fp32")) else None
+		defer_dw_bf16 = dw_bf16 and (N > chunk_rows) and (dw_fp32 is None)
 
 		if row_scale is None:
 			scale_bits = f32_bits(grad_scale / float(N))
@@ -768,19 +769,27 @@ class CudaBackend(Backend):
 			# 4. dW += dlogits^T [V, rows] @ X_chunk [rows, C]
 			# FP32 或单分块 BF16 直接寄存器级一次写出；仅多分块 BF16 延迟至二阶段保证全 N 行 FP32 累加精度
 			if w.requires_grad and not defer_dw_bf16:
-				accum_w = int(accumulate or row_base != 0)
+				dw_dst = dw_fp32 if dw_fp32 is not None else w.grad.storage
+				accum_w = int((row_base != 0) if dw_fp32 is not None else (accumulate or row_base != 0))
 				dw_conf = scratch.gemm_configs[("dw", rows)]
 				self._dispatch_gemm(dw_conf,
 					logits.ptr.buffer_id, logits.ptr.offset,
 					x.storage.ptr.buffer_id, x_off,
-					w.grad.storage.ptr.buffer_id, w.grad.storage.ptr.offset,
-					V, C, rows, accum=accum_w, out_bf16=int(dw_bf16))
+					dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
+					V, C, rows, accum=accum_w, out_bf16=int(dw_bf16 and dw_fp32 is None))
 
 		# 5. 归约所有 token 的 row_loss 输出标量 loss
 		self.ctx.dispatch("fused_linear_ce_reduce_kernel",
 			[row_loss.ptr.buffer_id, out_loss.storage.ptr.buffer_id],
 			[row_loss.ptr.offset, out_loss.storage.ptr.offset],
 			[N], 1, 1, 1, 256)
+
+		if dw_fp32 is not None:
+			dw_count = V * C
+			self.ctx.dispatch("fp32_to_bf16_accum_kernel",
+				[dw_fp32.ptr.buffer_id, w.grad.storage.ptr.buffer_id],
+				[dw_fp32.ptr.offset, w.grad.storage.ptr.offset],
+				[dw_count, int(accumulate)], (dw_count + 255) // 256, 1, 1, 256)
 
 		if not defer_dw_bf16:
 			return
