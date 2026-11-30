@@ -647,12 +647,15 @@ class CudaBackend(Backend):
 			[B, H, T, C], (N * H + 3) // 4, 1, 1, 128)
 
 		# 3. 注意力反向写出紧凑 [B, T, C] 布局的 dQ_rot, dK_rot, dV，并原地执行反向 RoPE
+		bwd_gz = 1 if D == 64 else 2
+		if bwd_gz == 1:
+			self.ctx.memset_zero(dq.ptr.buffer_id, dq.ptr.offset, N * C * 4)
 		self.ctx.dispatch("flash_attn_bwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.grad.storage.ptr.buffer_id,
 			 dq.ptr.buffer_id, dk.ptr.buffer_id, dv.ptr.buffer_id, lse.ptr.buffer_id, d_val.ptr.buffer_id],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.grad.storage.ptr.offset,
 			 dq.ptr.offset, dk.ptr.offset, dv.ptr.offset, lse.ptr.offset, d_val.ptr.offset],
-			[B, H, T, C, is_causal], (T + 31) // 32, B * H, 2, 256)
+			[B, H, T, C, is_causal], (T + 31) // 32, B * H, bwd_gz, 256)
 
 		self.ctx.dispatch("rope_qk_inplace_kernel",
 			[dq.ptr.buffer_id, dk.ptr.buffer_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
