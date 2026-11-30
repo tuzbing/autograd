@@ -173,7 +173,7 @@ __device__ __forceinline__ void mbar_wait_parity(uint64_t* bar, uint32_t phase) 
 }
 
 __device__ __forceinline__ void st_cs_float4(float* ptr, const float4& v) {
-#if __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};\n"
                  :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
 #else
@@ -187,7 +187,7 @@ __device__ __forceinline__ uint32_t swz_mnmajor_f4(uint32_t k_loc, uint32_t vec_
 }
 
 __device__ __forceinline__ uint32_t swz_kmajor_f4(uint32_t idx, uint32_t c4) {
-    return (idx << 2) | (c4 ^ (((idx >> 1) ^ (idx >> 2)) & 3u));
+    return ((idx << 2) ^ ((idx >> 2) & 4u)) | (c4 ^ (((idx >> 1) ^ (idx >> 2)) & 3u));
 }
 
 template <uint32_t BM, uint32_t BN, uint32_t BK, bool A_TRANS, bool B_TRANS, bool FUSED_ADD>
@@ -926,65 +926,53 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                     }
                 }
             } else { // !A_TRANS && B_TRANS (NT)
-                auto fma_4x8 = [&](int ib, const float av[4], const float bv[8]) {
+                auto fma_4x4 = [&](int ib, int jb, const float4 af[4], const float4 bf[4]) {
                     #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         #pragma unroll
-                        for (int j = 0; j < 8; ++j)
-                            acc[ib + i][j] = __fmaf_rn(av[i], bv[j], acc[ib + i][j]);
+                        for (int j = 0; j < 4; ++j)
+                            acc[ib + i][jb + j] = __fmaf_rn(af[i].x, bf[j].x, acc[ib + i][jb + j]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            acc[ib + i][jb + j] = __fmaf_rn(af[i].y, bf[j].y, acc[ib + i][jb + j]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            acc[ib + i][jb + j] = __fmaf_rn(af[i].z, bf[j].z, acc[ib + i][jb + j]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            acc[ib + i][jb + j] = __fmaf_rn(af[i].w, bf[j].w, acc[ib + i][jb + j]);
                 };
 
-                float4 b0[4], b1[4], ah[4];
-                #pragma unroll
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    b0[r] = Bs_stg[swz_kmajor_f4((n_vec0 << 2) + r, 0u)];
-                    b1[r] = Bs_stg[swz_kmajor_f4((n_vec1 << 2) + r, 0u)];
-                    ah[r] = As_stg[swz_kmajor_f4((m_vec0 << 2) + r, 0u)];
-                }
+                float4 af[4], bf[4];
                 #pragma unroll
                 for (uint32_t c4 = 0u; c4 < 4u; ++c4) {
-                    {
-                        const float ax[4] = {ah[0].x, ah[1].x, ah[2].x, ah[3].x};
-                        const float bx[8] = {b0[0].x, b0[1].x, b0[2].x, b0[3].x, b1[0].x, b1[1].x, b1[2].x, b1[3].x};
-                        fma_4x8(0, ax, bx);
-                        const float ay[4] = {ah[0].y, ah[1].y, ah[2].y, ah[3].y};
-                        const float by[8] = {b0[0].y, b0[1].y, b0[2].y, b0[3].y, b1[0].y, b1[1].y, b1[2].y, b1[3].y};
-                        fma_4x8(0, ay, by);
-                        const float az[4] = {ah[0].z, ah[1].z, ah[2].z, ah[3].z};
-                        const float bz[8] = {b0[0].z, b0[1].z, b0[2].z, b0[3].z, b1[0].z, b1[1].z, b1[2].z, b1[3].z};
-                        fma_4x8(0, az, bz);
-
-                        const float aw0[4] = {ah[0].w, ah[1].w, ah[2].w, ah[3].w};
-                        const float bw0[8] = {b0[0].w, b0[1].w, b0[2].w, b0[3].w, b1[0].w, b1[1].w, b1[2].w, b1[3].w};
-                        #pragma unroll
-                        for (uint32_t r = 0u; r < 4u; ++r)
-                            ah[r] = As_stg[swz_kmajor_f4((m_vec1 << 2) + r, c4)];
-                        fma_4x8(0, aw0, bw0);
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 4u; ++r) {
+                        af[r] = As_stg[swz_kmajor_f4((m_vec0 << 2) + r, c4)];
+                        bf[r] = Bs_stg[swz_kmajor_f4((n_vec0 << 2) + r, c4)];
                     }
-                    {
-                        const float ax[4] = {ah[0].x, ah[1].x, ah[2].x, ah[3].x};
-                        const float bx[8] = {b0[0].x, b0[1].x, b0[2].x, b0[3].x, b1[0].x, b1[1].x, b1[2].x, b1[3].x};
-                        fma_4x8(4, ax, bx);
-                        const float ay[4] = {ah[0].y, ah[1].y, ah[2].y, ah[3].y};
-                        const float by[8] = {b0[0].y, b0[1].y, b0[2].y, b0[3].y, b1[0].y, b1[1].y, b1[2].y, b1[3].y};
-                        fma_4x8(4, ay, by);
-                        const float az[4] = {ah[0].z, ah[1].z, ah[2].z, ah[3].z};
-                        const float bz[8] = {b0[0].z, b0[1].z, b0[2].z, b0[3].z, b1[0].z, b1[1].z, b1[2].z, b1[3].z};
-                        fma_4x8(4, az, bz);
+                    fma_4x4(0, 0, af, bf);
 
-                        const float aw1[4] = {ah[0].w, ah[1].w, ah[2].w, ah[3].w};
-                        const float bw1[8] = {b0[0].w, b0[1].w, b0[2].w, b0[3].w, b1[0].w, b1[1].w, b1[2].w, b1[3].w};
-                        if (c4 < 3u) {
-                            const uint32_t nc4 = c4 + 1u;
-                            #pragma unroll
-                            for (uint32_t r = 0u; r < 4u; ++r) {
-                                b0[r] = Bs_stg[swz_kmajor_f4((n_vec0 << 2) + r, nc4)];
-                                b1[r] = Bs_stg[swz_kmajor_f4((n_vec1 << 2) + r, nc4)];
-                                ah[r] = As_stg[swz_kmajor_f4((m_vec0 << 2) + r, nc4)];
-                            }
-                        }
-                        fma_4x8(4, aw1, bw1);
-                    }
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 4u; ++r)
+                        bf[r] = Bs_stg[swz_kmajor_f4((n_vec1 << 2) + r, c4)];
+                    fma_4x4(0, 4, af, bf);
+
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 4u; ++r)
+                        af[r] = As_stg[swz_kmajor_f4((m_vec1 << 2) + r, c4)];
+                    fma_4x4(4, 4, af, bf);
+
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < 4u; ++r)
+                        bf[r] = Bs_stg[swz_kmajor_f4((n_vec0 << 2) + r, c4)];
+                    fma_4x4(4, 0, af, bf);
                 }
             }
 
@@ -1038,9 +1026,9 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                     if (n_div4 && c_align16 && res_align16 && full_col4) {
                         const float4 r4 = *reinterpret_cast<const float4*>(res + row_off);
                         const float4 b4 = bias_pair[q];
-                        *reinterpret_cast<float4*>(static_cast<float*>(C_out) + row_off) = make_float4(
+                        st_cs_float4(static_cast<float*>(C_out) + row_off, make_float4(
                             v4.x + r4.x + b4.x, v4.y + r4.y + b4.y,
-                            v4.z + r4.z + b4.z, v4.w + r4.w + b4.w);
+                            v4.z + r4.z + b4.z, v4.w + r4.w + b4.w));
                     } else {
                         const float vs[4] = {v4.x, v4.y, v4.z, v4.w};
                         const float bs[4] = {bias_pair[q].x, bias_pair[q].y, bias_pair[q].z, bias_pair[q].w};
@@ -1051,7 +1039,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                 } else if (use_ws) {
                     float* dst = static_cast<float*>(C_out) + ws_base + row_off;
                     if (n_div4 && c_align16 && full_col4) {
-                        *reinterpret_cast<float4*>(dst) = v4;
+                        st_cs_float4(dst, v4);
                     } else {
                         const float vs[4] = {v4.x, v4.y, v4.z, v4.w};
                         #pragma unroll
@@ -1096,7 +1084,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                             const float4 p4 = *reinterpret_cast<const float4*>(dst);
                             *reinterpret_cast<float4*>(dst) = make_float4(v4.x + p4.x, v4.y + p4.y, v4.z + p4.z, v4.w + p4.w);
                         } else {
-                            *reinterpret_cast<float4*>(dst) = v4;
+                            st_cs_float4(dst, v4);
                         }
                     } else {
                         const float vs[4] = {v4.x, v4.y, v4.z, v4.w};

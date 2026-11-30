@@ -299,7 +299,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 		for ctas_per_sm, num_stages, half_cs, smem_bytes in residency_plans:
 			wave_slots = num_sms * ctas_per_sm
-			stage_eff = ((1.0 if num_stages >= 4 else 0.94) if arch >= 80 else 0.90) if suffix else 0.76
+			stage_eff = ((1.0 if num_stages >= 4 else 0.94) if arch >= 80 else (0.94 if ctas_per_sm >= 2 else 0.82)) if suffix else 0.76
 			eff_full = 1.0 if (ctas_per_sm * math_warps >= 8) else 0.86
 
 			for split_k in split_candidates:
