@@ -245,7 +245,17 @@ def plan_node_scratch(node, use_f16_gemm=False, device_info=1):
 				('lse',      (N, 1), x.dtype),
 				('logits',   (logits_rows, V), x.dtype),
 			]
-			configs = {}
+			dw_bf16 = w.requires_grad and str(getattr(w, "grad_dtype", "")).lower() in ("bf16", "bfloat16")
+			mlp_node = x.op.inputs[1].op if (x.op is not None and x.op.op.op_name == "Add" and len(x.op.inputs) == 2) else None
+			has_dw_fp32 = False
+			if dw_bf16 and N > logits_rows and mlp_node is not None and mlp_node.op.op_name == "FusedRMSNormMLP":
+				H = mlp_node.inputs[-2].shape[1] // 2
+				mlp_bwd_bytes = align_up(N * 2 * H * 4, 64) + align_up(N * H * 4, 64)
+				ce_base_bytes = 2 * align_up(N * 4, 64) + align_up(logits_rows * V * 4, 64)
+				if ce_base_bytes + align_up(V * C * 4, 64) <= mlp_bwd_bytes:
+					slots.append(('dw_fp32', (V, C), np.float32))
+					has_dw_fp32 = True
+			configs = {"has_dw_fp32": has_dw_fp32}
 			row_sizes = [logits_rows] + ([N % logits_rows] if N % logits_rows else [])
 			for rows in row_sizes:
 				configs[("logits", rows)] = get_cuda_gemm_config(M=rows, N=V, K=C, b_transpose=True, device_info=device_info)
@@ -254,7 +264,7 @@ def plan_node_scratch(node, use_f16_gemm=False, device_info=1):
 				if w.requires_grad:
 					configs[("dw", rows)] = get_cuda_gemm_config(M=V, N=C, K=rows, a_transpose=True, device_info=device_info)
 
-			if w.requires_grad and N > logits_rows:
+			if w.requires_grad and N > logits_rows and not has_dw_fp32:
 				capacity = logits_rows * V
 				tile_rows = min(logits_rows, max(1, capacity - C))
 				raw_tv = max(1, min(V, capacity // (tile_rows + C)))
