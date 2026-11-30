@@ -159,7 +159,8 @@ def approximate_allocated_bytes(runtime, model, optimizer, input_ids, labels):
         if storage is None or isinstance(storage, tuple):
             return
         if hasattr(storage.ptr, "buffer_id"):
-            key = ("mps", storage.ptr.buffer_id)
+            # key = ("mps", storage.ptr.buffer_id)
+            key = (storage.device, storage.ptr.buffer_id)
             extent = storage.ptr.offset + storage.nbytes
         else:
             key = ("cpu", id(storage.ptr))
@@ -195,9 +196,10 @@ def main():
     np.random.seed(42)
 
     device = args.device_type
+    use_fp16_gemm = bool(args.use_fp16_gemm) and device == "mps"
     Runtime._default_runtime = Runtime(
         device=device,
-        use_fp16_gemm=bool(args.use_fp16_gemm),
+        use_fp16_gemm=use_fp16_gemm,
     )
     runtime = Runtime.get_default()
     backend = runtime.backend
@@ -243,8 +245,8 @@ def main():
             f"total_batch_size {args.total_batch_size} must be divisible by B*T={tokens_per_microbatch}"
         )
     grad_accum_steps = args.total_batch_size // tokens_per_microbatch
-    if grad_accum_steps > 1 and device != "mps":
-        raise ValueError("gradient accumulation > 1 is supported only on MPS")
+    if grad_accum_steps > 1 and device not in ("mps", "cuda"):
+        raise ValueError("gradient accumulation > 1 is supported only on MPS/CUDA")
 
     model = GPT2(
         vocab_size,
@@ -282,7 +284,7 @@ def main():
         print(f"Planned training tokens : {total_tokens:,} ({total_tokens / matrix_params:.2f} tok/matrix_param)")
     else:
         print(f"Planned training        : {args.epochs} full epoch(s) over dataset")
-    print(f"Optimizer & precision   : state={args.optimizer_state}, grad={args.grad_dtype}, fp16_gemm={bool(args.use_fp16_gemm)}")
+    print(f"Optimizer & precision   : state={args.optimizer_state}, grad={args.grad_dtype}, fp16_gemm={use_fp16_gemm}")
 
     input_ids = Tensor((B, T), np.int32, device=device, requires_grad=False, init_val=None)
     labels = Tensor((B, T), np.int32, device=device, requires_grad=False, init_val=None)
@@ -307,6 +309,8 @@ def main():
             for w in (blk.attn.proj.weight, blk.mlp.fc2.weight):
                 if device == "mps":
                     backend.numpy_view(w)[:] *= resid_scale
+                elif device == "cuda":
+                    backend.copy_from_host(w, backend.copy_to_host(w) * resid_scale)
                 else:
                     w.storage.data[:] *= resid_scale
 

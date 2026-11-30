@@ -5,8 +5,8 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 
-from storage import CPUAllocator, MetalAllocator
-from backend import CPUBackend, MetalBackend
+# from storage import CPUAllocator, MetalAllocator, MetalBackend
+# from backend import CPUBackend, MetalBackend, MetalBackend
 from op import MatMulOp
 from tensor import Tensor
 from scratch import ScratchViews, plan_node_scratch
@@ -82,6 +82,8 @@ class Runtime:
 		self.accumulate_parameter_grads = False
 		self.use_fp16_gemm = use_fp16_gemm
 		self.backend.use_fp16_gemm = self.use_fp16_gemm
+		self.num_sms = getattr(self.backend, "_num_sms", 1)
+		self.device_info = getattr(self.backend, "_device_info", (self.num_sms, 4 * 1024 * 1024, 65536, 80))
 
 		self.memory_plan = None
 		self.arena_bytes = 0
@@ -93,6 +95,7 @@ class Runtime:
 		self.backend.accumulate_parameter_grads = self.accumulate_parameter_grads
 		self.backend.grad_scale = self.grad_scale
 		self.backend.use_fp16_gemm = self.use_fp16_gemm
+		self.backend.num_sms = self.num_sms
 		if not self.is_compiled:
 			self.build_topo(loss)
 			self.bind_memory()
@@ -241,7 +244,7 @@ class Runtime:
 		for node in self.topo:
 			node.forward = self.backend.get_forward_kernel(node.op)
 			node.backward = self.backend.get_backward_kernel(node.op)
-			fwd, bwd = plan_node_scratch(node, self.use_fp16_gemm)
+			fwd, bwd = plan_node_scratch(node, self.use_fp16_gemm, self.device_info)
 			if fwd is not None: node.scratch_fwd_layout = fwd
 			if bwd is not None: node.scratch_bwd_layout = bwd
 
@@ -318,7 +321,7 @@ class Runtime:
 					if t in tensor_lifetimes:
 						tensor_lifetimes[t][1] = max(tensor_lifetimes[t][1], step)
 
-				if node.op.op_name == "FusedRMSNormMLP" and node.inputs:
+				if self.allocator.device in ("mps", "cuda") and node.op.op_name == "FusedRMSNormMLP" and node.inputs:
 					x_after_attn = node.inputs[0]
 					fla_node = x_after_attn.op 
 					if fla_node is not None and fla_node.op.op_name == "FusedLinearAdd" and len(fla_node.inputs) == 4:
@@ -353,7 +356,7 @@ class Runtime:
 			self.unified_arena = None
 			return
 
-		if self.allocator.device == "mps":
+		if self.allocator.device in ("mps", "cuda"):
 			for mlp_node in self.topo:
 				if mlp_node.op.op_name != "FusedRMSNormMLP":
 					continue
@@ -544,7 +547,8 @@ class Runtime:
 					if x in tensor_lifetimes:
 						tensor_lifetimes[x][1] = max(tensor_lifetimes[x][1], step)
 
-				if node.op.op_name == "FusedLinearCrossEntropy":
+				# if node.op.op_name == "FusedLinearCrossEntropy":
+				if node.op.op_name in ("FusedLinearCrossEntropy", "FusedRMSNormLinearCrossEntropy"):
 					xg = node.inputs[0].grad
 					if xg is not None and node.inputs[0].op is not None:
 						if xg not in tensor_lifetimes:
@@ -564,7 +568,7 @@ class Runtime:
 					if t in tensor_lifetimes:
 						tensor_lifetimes[t][1] = max(tensor_lifetimes[t][1], step)
 
-				if node.op.op_name == "FusedRMSNormMLP" and node.inputs:
+				if self.allocator.device in ("mps", "cuda") and node.op.op_name == "FusedRMSNormMLP" and node.inputs:
 					x_after_attn = node.inputs[0]
 					fla_node = x_after_attn.op 
 					if fla_node is not None and fla_node.op.op_name == "FusedLinearAdd" and len(fla_node.inputs) == 4:
@@ -599,7 +603,7 @@ class Runtime:
 			self.unified_arena = None
 			return
 
-		if self.allocator.device == "mps":
+		if self.allocator.device in ("mps", "cuda"):
 			for mlp_node in self.topo:
 				if mlp_node.op.op_name != "FusedRMSNormMLP":
 					continue
@@ -813,7 +817,7 @@ class Runtime:
 			self.backend.end_pass()
 			return
 
-		if self.allocator.device != "mps":
+		if self.allocator.device not in ("mps", "cuda"):
 			if not self.accumulate_parameter_grads:
 				self.zero_grad()
 			self.forward()
