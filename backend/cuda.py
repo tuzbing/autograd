@@ -548,7 +548,8 @@ class CudaBackend(Backend):
 		k_id, k_off = k_buf if isinstance(k_buf, tuple) else (k_buf.ptr.buffer_id, k_buf.ptr.offset)
 		v_id, v_off = v_buf if isinstance(v_buf, tuple) else (v_buf.ptr.buffer_id, v_buf.ptr.offset)
 
-		self.ctx.dispatch("fused_rms_fa_qkv_128_kernel",
+		qkv_kernel = "fused_rms_fa_qkv_tc_128_kernel" if getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 else "fused_rms_fa_qkv_128_kernel"
+		self.ctx.dispatch(qkv_kernel,
 			[x.storage.ptr.buffer_id, wq.storage.ptr.buffer_id, bq.storage.ptr.buffer_id,
 			 wk.storage.ptr.buffer_id, bk.storage.ptr.buffer_id, wv.storage.ptr.buffer_id, bv.storage.ptr.buffer_id,
 			 out_id, k_id, v_id],
@@ -580,7 +581,8 @@ class CudaBackend(Backend):
 		total_pairs = N*H*(D//2)
 		q, k, v = scratch["q"], scratch["k"], scratch["v"]
 
-		self.ctx.dispatch("fused_rms_fa_qkv_128_kernel",
+		qkv_kernel = "fused_rms_fa_qkv_tc_128_kernel" if getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 else "fused_rms_fa_qkv_128_kernel"
+		self.ctx.dispatch(qkv_kernel,
 			[x.storage.ptr.buffer_id, wq.storage.ptr.buffer_id, bq.storage.ptr.buffer_id,
 			 wk.storage.ptr.buffer_id, bk.storage.ptr.buffer_id, wv.storage.ptr.buffer_id, bv.storage.ptr.buffer_id,
 			 q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id],
@@ -621,7 +623,8 @@ class CudaBackend(Backend):
 		lse, d_val = scratch["lse"], scratch["d_val"]
 
 		# 1. 重算 Q, K, V 及前向 RoPE
-		self.ctx.dispatch("fused_rms_fa_qkv_128_kernel",
+		qkv_kernel = "fused_rms_fa_qkv_tc_128_kernel" if getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 else "fused_rms_fa_qkv_128_kernel"
+		self.ctx.dispatch(qkv_kernel,
 			[x.storage.ptr.buffer_id, wq.storage.ptr.buffer_id, bq.storage.ptr.buffer_id,
 			 wk.storage.ptr.buffer_id, bk.storage.ptr.buffer_id, wv.storage.ptr.buffer_id, bv.storage.ptr.buffer_id,
 			 q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id],
