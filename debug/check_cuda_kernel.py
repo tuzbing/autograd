@@ -119,6 +119,7 @@ def parse_args():
     parser.add_argument("--skip-optimizer", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--grad-dtype", choices=("fp32", "bf16"), default="fp32")
+    parser.add_argument("--use-fp16-gemm", action="store_true")
     args = parser.parse_args()
 
     if min(args.depth, args.aspect_ratio, args.head_dim, args.max_seq_len, args.device_batch_size, args.vocab_size) <= 0:
@@ -143,10 +144,10 @@ def parse_args():
     return args, cfg
 
 
-def reset_runtime(device):
+def reset_runtime(device, use_fp16_gemm=False):
     Runtime._default_runtime = None
     gc.collect()
-    rt = Runtime(device=device, use_fp16_gemm=False)
+    rt = Runtime(device=device, use_fp16_gemm=(bool(use_fp16_gemm) if device == "cuda" else False))
     rt.backend.accumulate_parameter_grads = False
     rt.backend.grad_scale = 1.0
     Runtime._default_runtime = rt
@@ -184,18 +185,22 @@ def check(name, got, ref, *, fail_fast=False, atol=ATOL, rtol=RTOL):
     return ok
 
 
-def tolerances_for_grad_dtype(grad_dtype, value_kind):
-    if value_kind in ("loss", "activation", "activation_grad"):
-        return 1e-6, 1e-6
+def tolerances_for_grad_dtype(grad_dtype, value_kind, use_fp16_gemm=False):
+    if value_kind == "loss":
+        return (2e-5, 2e-5) if use_fp16_gemm else (1e-6, 1e-6)
+    if value_kind == "activation":
+        return (3e-4, 5e-4) if use_fp16_gemm else (1e-6, 1e-6)
+    if value_kind == "activation_grad":
+        return (3e-5, 5e-4) if use_fp16_gemm else (1e-6, 1e-6)
     if value_kind == "parameter_grad":
         if str(grad_dtype).lower() in ("bf16", "bfloat16"):
-            return 2e-5, 4e-3
-        return 1e-6, 1e-6
+            return (3e-5 if use_fp16_gemm else 2e-5), 4e-3
+        return (3e-5, 5e-4) if use_fp16_gemm else (1e-6, 1e-6)
     raise ValueError(f"unknown value_kind={value_kind!r}")
 
 
-def check_parameter_gradient(name, got, reference, grad_dtype, fail_fast=False):
-    atol, rtol = tolerances_for_grad_dtype(grad_dtype, "parameter_grad")
+def check_parameter_gradient(name, got, reference, grad_dtype, fail_fast=False, use_fp16_gemm=False):
+    atol, rtol = tolerances_for_grad_dtype(grad_dtype, "parameter_grad", use_fp16_gemm=use_fp16_gemm)
     return check(name, got, reference, fail_fast=fail_fast, atol=atol, rtol=rtol)
 
 
@@ -310,8 +315,8 @@ class GraphState:
     labels_by_node: dict
 
 
-def build_gpt2_graph(device, cfg, arrays, input_ids, labels, grad_dtype=np.float32):
-    rt = reset_runtime(device)
+def build_gpt2_graph(device, cfg, arrays, input_ids, labels, grad_dtype=np.float32, use_fp16_gemm=False):
+    rt = reset_runtime(device, use_fp16_gemm=use_fp16_gemm)
     model = GPT2(cfg.V, cfg.C, cfg.T, cfg.H, cfg.B, cfg.L, cfg.dtype, device)
     for parameter in model.parameters():
         parameter.grad_dtype = grad_dtype if device == "cuda" else np.float32
@@ -356,9 +361,9 @@ def run_exact_training_graph(state, repeats=2):
     return results
 
 
-def compare_exact_graph(cpu, cuda, cuda_grad_dtype=np.float32):
+def compare_exact_graph(cpu, cuda, cuda_grad_dtype=np.float32, use_fp16_gemm=False):
     print("\n=== Exact Runtime.execute() training path (Full Multi-Layer GPT2) ===")
-    loss_atol, loss_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "loss")
+    loss_atol, loss_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "loss", use_fp16_gemm=use_fp16_gemm)
     for repeat, (cpu_result, cuda_result) in enumerate(zip(cpu, cuda), 1):
         print(f"  [training execution {repeat}]")
         check(f"repeat[{repeat}]/loss", cuda_result["loss"], cpu_result["loss"], atol=loss_atol, rtol=loss_rtol)
@@ -368,6 +373,7 @@ def compare_exact_graph(cpu, cuda, cuda_grad_dtype=np.float32):
                 cuda_result["parameter_grads"][name],
                 cpu_result["parameter_grads"][name],
                 cuda_grad_dtype,
+                use_fp16_gemm=use_fp16_gemm,
             )
 
 def run_staged_graph(state, reference_inputs=None):
@@ -426,14 +432,14 @@ def run_staged_graph(state, reference_inputs=None):
 def run_staged_cpu_graph(state):
     return run_staged_graph(state)
 
-def compare_staged_graph(cpu, cuda, cuda_grad_dtype=np.float32):
+def compare_staged_graph(cpu, cuda, cuda_grad_dtype=np.float32, use_fp16_gemm=False):
     print("\n=== Per-operator exact training path (Full Multi-Layer GPT2) ===")
     if list(cpu["forward"]) != list(cuda["forward"]):
         raise AssertionError("CPU/CUDA forward topology labels differ")
 
-    act_atol, act_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "activation")
-    loss_atol, loss_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "loss")
-    act_grad_atol, act_grad_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "activation_grad")
+    act_atol, act_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "activation", use_fp16_gemm=use_fp16_gemm)
+    loss_atol, loss_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "loss", use_fp16_gemm=use_fp16_gemm)
+    act_grad_atol, act_grad_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "activation_grad", use_fp16_gemm=use_fp16_gemm)
 
     for label in cpu["forward"]:
         fwd_atol, fwd_rtol = (loss_atol, loss_rtol) if label.startswith("FusedLinearCrossEntropy") else (act_atol, act_rtol)
@@ -449,12 +455,12 @@ def compare_staged_graph(cpu, cuda, cuda_grad_dtype=np.float32):
         for cpu_item, cuda_item in zip(cpu_bwd["inputs"], cuda_bwd["inputs"]):
             pname = cpu_item["parameter"]
             if pname is not None:
-                check_parameter_gradient(f"{label}/backward/{pname}.grad", cuda_item["grad"], cpu_item["grad"], cuda_grad_dtype)
+                check_parameter_gradient(f"{label}/backward/{pname}.grad", cuda_item["grad"], cpu_item["grad"], cuda_grad_dtype, use_fp16_gemm=use_fp16_gemm)
             else:
                 check(f"{label}/backward/input[{cpu_item['index']}].grad", cuda_item["grad"], cpu_item["grad"], atol=act_grad_atol, rtol=act_grad_rtol)
 
-def _run_op_graph(device, build_fn, upstream_np, grad_dtype=np.float32, accum_steps=1, seed=0):
-    rt = reset_runtime(device)
+def _run_op_graph(device, build_fn, upstream_np, grad_dtype=np.float32, accum_steps=1, seed=0, use_fp16_gemm=False):
+    rt = reset_runtime(device, use_fp16_gemm=use_fp16_gemm)
     out, tracked = build_fn(device, grad_dtype if device == "cuda" else np.float32)
     rt.loss = out
     rt.build_topo(out)
@@ -1093,17 +1099,18 @@ def probe_add_and_mlp_recompute(cfg, x_in_np, arrays, block, upstream, grad_dtyp
     check_parameter_gradient("GPT2Block/recompute_fla/wgu.grad", copy_to_host(rt, wgu.grad), oracle["dw1"], grad_dtype, fail_fast=True)
     check_parameter_gradient("GPT2Block/recompute_fla/wdown.grad", copy_to_host(rt, wdown.grad), oracle["dw2"], grad_dtype, fail_fast=True)
 
-def probe_gpt2_grad_accumulation(cfg, arrays, seed, grad_dtype=np.float32):
+def probe_gpt2_grad_accumulation(cfg, arrays, seed, grad_dtype=np.float32, use_fp16_gemm=False):
     print("\n=== Full Multi-Layer GPT2 no-extra-buffer gradient accumulation ===")
+    loss_atol, loss_rtol = tolerances_for_grad_dtype(grad_dtype, "loss", use_fp16_gemm=use_fp16_gemm)
     for k_steps in (1, 2, 4):
-        atol_g, rtol_g = tolerances_for_grad_dtype(grad_dtype, "parameter_grad")
+        atol_g, rtol_g = tolerances_for_grad_dtype(grad_dtype, "parameter_grad", use_fp16_gemm=use_fp16_gemm)
         if str(grad_dtype).lower() in ("bf16", "bfloat16"):
             atol_g *= k_steps
             rtol_g *= k_steps
 
         micro_batches = [build_inputs(cfg, seed + 2000 + k_steps * 31 + s) for s in range(k_steps)]
         cpu_state = build_gpt2_graph("cpu", cfg, arrays, *micro_batches[0])
-        cuda_state = build_gpt2_graph("cuda", cfg, arrays, *micro_batches[0], grad_dtype=grad_dtype)
+        cuda_state = build_gpt2_graph("cuda", cfg, arrays, *micro_batches[0], grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm)
         initial_layout = {
             n: (t.grad.storage.ptr.buffer_id, t.grad.storage.ptr.offset, t.grad.storage.nbytes)
             for n, t in cuda_state.param_by_name.items()
@@ -1123,7 +1130,7 @@ def probe_gpt2_grad_accumulation(cfg, arrays, seed, grad_dtype=np.float32):
         if after_layout != initial_layout:
             raise AssertionError("CUDA GPT2 gradient accumulation reallocated parameter gradient storage")
 
-        check(f"GPT2_grad_accum[{k_steps}]/last_loss", copy_to_host(cuda_state.rt, cuda_state.loss), copy_to_host(cpu_state.rt, cpu_state.loss))
+        check(f"GPT2_grad_accum[{k_steps}]/last_loss", copy_to_host(cuda_state.rt, cuda_state.loss), copy_to_host(cpu_state.rt, cpu_state.loss), atol=loss_atol, rtol=loss_rtol)
         for name in sorted(cpu_state.param_by_name):
             check(
                 f"GPT2_grad_accum[{k_steps}]/{name}.grad",
@@ -1288,7 +1295,7 @@ def _make_optimizer_leaf(rt, array, grad_dtype=np.float32):
     rt.backend.fill_storage2(t.grad.storage, 0.0)
     return t
 
-def probe_grad_clip_and_adamw(cfg, arrays, seed, grad_dtype=np.float32):
+def probe_grad_clip_and_adamw(cfg, arrays, seed, grad_dtype=np.float32, use_fp16_gemm=False):
     # 1. 内核级校验：覆盖 fp32 / 8bit / mini 三种模式、非对齐尾部尺寸、grad_norm_sq 裁剪与多步状态延续
     opt_cfg = Config(B=1, T=8, V=128, C=128, H=2, D=64, L=1)
     opt_arrays = build_parameter_arrays(opt_cfg, seed + 701)
@@ -1377,8 +1384,9 @@ def probe_grad_clip_and_adamw(cfg, arrays, seed, grad_dtype=np.float32):
     batch_ids, batch_labels = build_inputs(cfg, seed + 901)
     cpu_eval = build_gpt2_graph("cpu", cfg, arrays, batch_ids, batch_labels)
 
+    loss_atol, loss_rtol = tolerances_for_grad_dtype(grad_dtype, "loss", use_fp16_gemm=use_fp16_gemm)
     for state_mode in ("fp32", "8bit", "mini"):
-        cuda_state = build_gpt2_graph("cuda", cfg, arrays, batch_ids, batch_labels, grad_dtype=grad_dtype)
+        cuda_state = build_gpt2_graph("cuda", cfg, arrays, batch_ids, batch_labels, grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm)
         rt = cuda_state.rt
         optimizer = AdamW(cuda_state.model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.1, state_mode=state_mode)
         clip_fn = optimizer.build_grad_clip()
@@ -1431,7 +1439,7 @@ def probe_grad_clip_and_adamw(cfg, arrays, seed, grad_dtype=np.float32):
         cpu_eval.rt.forward()
         loss_after_cuda = copy_to_host(rt, cuda_state.loss)
         loss_after_cpu = copy_to_host(cpu_eval.rt, cpu_eval.loss)
-        check(f"GPT2_step/{state_mode}/post_step_loss_vs_cpu_ref", loss_after_cuda, loss_after_cpu, atol=1e-5, rtol=1e-5, fail_fast=True)
+        check(f"GPT2_step/{state_mode}/post_step_loss_vs_cpu_ref", loss_after_cuda, loss_after_cpu, atol=max(1e-5, loss_atol), rtol=max(1e-5, loss_rtol), fail_fast=True)
         loss_after_val = float(loss_after_cuda.reshape(-1)[0])
         print(f"  PASS GPT2_step/{state_mode}: loss {loss_before:.6f} -> {loss_after_val:.6f} (max_dp={max_delta:.4e})")
         if not (loss_after_val < loss_before):
@@ -1866,10 +1874,10 @@ def probe_ce_internal(cfg, x_np, w_np, labels_np, grad_dtype=np.float32):
         check("fused_ce/multichunk_bf16_v129/x.grad", copy_to_host(mc_rt, mc_x.grad), mc_ref["dx"])
         check_parameter_gradient("fused_ce/multichunk_bf16_v129/w.grad", copy_to_host(mc_rt, mc_w.grad), mc_ref["dw"], grad_dtype)
 
-def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.float32, check_accum=True):
-    act_atol, act_rtol = tolerances_for_grad_dtype(grad_dtype, "activation")
-    loss_atol, loss_rtol = tolerances_for_grad_dtype(grad_dtype, "loss")
-    act_grad_atol, act_grad_rtol = tolerances_for_grad_dtype(grad_dtype, "activation_grad")
+def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.float32, check_accum=True, use_fp16_gemm=False):
+    act_atol, act_rtol = tolerances_for_grad_dtype(grad_dtype, "activation", use_fp16_gemm=use_fp16_gemm)
+    loss_atol, loss_rtol = tolerances_for_grad_dtype(grad_dtype, "loss", use_fp16_gemm=use_fp16_gemm)
+    act_grad_atol, act_grad_rtol = tolerances_for_grad_dtype(grad_dtype, "activation_grad", use_fp16_gemm=use_fp16_gemm)
 
     print("\n=== Per-operator exact training path: Gather[0] & FusedLinearAdd ===")
     ids_np, tok_w_np = cpu_trace["forward_inputs"]["Gather[0]"]
@@ -1881,9 +1889,9 @@ def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.floa
         w = make_tensor(tok_w_np.shape, np.float32, dev, True, tok_w_np, grad_dtype=gdtype)
         return ids.gather(w), {"ids": ids, "tok_emb.weight": w}
 
-    cuda_g = _run_op_graph("cuda", build_gather, gather_upstream, grad_dtype=grad_dtype)
+    cuda_g = _run_op_graph("cuda", build_gather, gather_upstream, grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm)
     check("Gather[0]/forward/output[0]", cuda_g["out"], cpu_trace["forward"]["Gather[0]"][0], atol=act_atol, rtol=act_rtol)
-    check_parameter_gradient("Gather[0]/backward/tok_emb.weight.grad", cuda_g["grads"]["tok_emb.weight"], cpu_tok_dw, grad_dtype)
+    check_parameter_gradient("Gather[0]/backward/tok_emb.weight.grad", cuda_g["grads"]["tok_emb.weight"], cpu_tok_dw, grad_dtype, use_fp16_gemm=use_fp16_gemm)
 
     p = f"blocks[{block}]"
     fla_label = f"FusedLinearAdd[{block}]"
@@ -1899,12 +1907,12 @@ def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.floa
         out = FusedLinearAddOp()(x, act, w, b)
         return out, {"x": x, "act": act, f"{p}.attn.proj.weight": w, f"{p}.attn.proj.bias": b}
 
-    cuda_fla = _run_op_graph("cuda", build_fla, fla_upstream, grad_dtype=grad_dtype)
+    cuda_fla = _run_op_graph("cuda", build_fla, fla_upstream, grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm)
     check(f"{fla_label}/forward/output[0]", cuda_fla["out"], cpu_trace["forward"][fla_label][0], atol=act_atol, rtol=act_rtol)
     check(f"{fla_label}/backward/input[0].grad", cuda_fla["grads"]["x"], cpu_fla_bwd[0], atol=act_grad_atol, rtol=act_grad_rtol)
     check(f"{fla_label}/backward/input[1].grad", cuda_fla["grads"]["act"], cpu_fla_bwd[1], atol=act_grad_atol, rtol=act_grad_rtol)
-    check_parameter_gradient(f"{fla_label}/backward/{p}.attn.proj.weight.grad", cuda_fla["grads"][f"{p}.attn.proj.weight"], cpu_fla_bwd[2], grad_dtype)
-    check_parameter_gradient(f"{fla_label}/backward/{p}.attn.proj.bias.grad", cuda_fla["grads"][f"{p}.attn.proj.bias"], cpu_fla_bwd[3], grad_dtype)
+    check_parameter_gradient(f"{fla_label}/backward/{p}.attn.proj.weight.grad", cuda_fla["grads"][f"{p}.attn.proj.weight"], cpu_fla_bwd[2], grad_dtype, use_fp16_gemm=use_fp16_gemm)
+    check_parameter_gradient(f"{fla_label}/backward/{p}.attn.proj.bias.grad", cuda_fla["grads"][f"{p}.attn.proj.bias"], cpu_fla_bwd[3], grad_dtype,use_fp16_gemm=use_fp16_gemm)
 
     fa_label = f"FusedRMSNormFlashAttention[{block}]"
     fa_x_np, wq_np, bq_np, wk_np, bk_np, wv_np, bv_np, rcos_np, rsin_np = cpu_trace["forward_inputs"][fa_label]
@@ -1932,11 +1940,11 @@ def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.floa
             f"{p}.attn.v_proj.weight": wv, f"{p}.attn.v_proj.bias": bv,
         }
 
-    cuda_fa = _run_op_graph("cuda", build_fa, fa_upstream, grad_dtype=grad_dtype)
+    cuda_fa = _run_op_graph("cuda", build_fa, fa_upstream, grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm)
     check(f"{fa_label}/forward/output[0]", cuda_fa["out"], cpu_trace["forward"][fa_label][0], atol=act_atol, rtol=act_rtol)
     check(f"{fa_label}/backward/input[0].grad", cuda_fa["grads"]["fa_x"], cpu_fa_bwd[0] - fa_residual, atol=act_grad_atol, rtol=act_grad_rtol)
     for idx, suffix in ((1, "q_proj.weight"), (2, "q_proj.bias"), (3, "k_proj.weight"), (4, "k_proj.bias"), (5, "v_proj.weight"), (6, "v_proj.bias")):
-        check_parameter_gradient(f"{fa_label}/backward/{p}.attn.{suffix}.grad", cuda_fa["grads"][f"{p}.attn.{suffix}"], cpu_fa_bwd[idx], grad_dtype)
+        check_parameter_gradient(f"{fa_label}/backward/{p}.attn.{suffix}.grad", cuda_fa["grads"][f"{p}.attn.{suffix}"], cpu_fa_bwd[idx], grad_dtype, use_fp16_gemm=use_fp16_gemm)
 
     mlp_label = f"FusedRMSNormMLP[{block}]"
     mlp_x_np, fc1_w_np, fc2_w_np = cpu_trace["forward_inputs"][mlp_label]
@@ -1951,11 +1959,11 @@ def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.floa
         out = FusedRMSNormMLPOp(eps=1e-6)(mx, w1, w2)
         return out, {"mlp_x": mx, f"{p}.mlp.fc1.weight": w1, f"{p}.mlp.fc2.weight": w2}
 
-    cuda_mlp = _run_op_graph("cuda", build_mlp, mlp_upstream, grad_dtype=grad_dtype)
+    cuda_mlp = _run_op_graph("cuda", build_mlp, mlp_upstream, grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm)
     check(f"{mlp_label}/forward/output[0]", cuda_mlp["out"], cpu_trace["forward"][mlp_label][0], atol=act_atol, rtol=act_rtol)
     check(f"{mlp_label}/backward/input[0].grad", cuda_mlp["grads"]["mlp_x"], cpu_mlp_bwd[0] - mlp_residual, atol=act_grad_atol, rtol=act_grad_rtol)
-    check_parameter_gradient(f"{mlp_label}/backward/{p}.mlp.fc1.weight.grad", cuda_mlp["grads"][f"{p}.mlp.fc1.weight"], cpu_mlp_bwd[1], grad_dtype)
-    check_parameter_gradient(f"{mlp_label}/backward/{p}.mlp.fc2.weight.grad", cuda_mlp["grads"][f"{p}.mlp.fc2.weight"], cpu_mlp_bwd[2], grad_dtype)
+    check_parameter_gradient(f"{mlp_label}/backward/{p}.mlp.fc1.weight.grad", cuda_mlp["grads"][f"{p}.mlp.fc1.weight"], cpu_mlp_bwd[1], grad_dtype, use_fp16_gemm=use_fp16_gemm)
+    check_parameter_gradient(f"{mlp_label}/backward/{p}.mlp.fc2.weight.grad", cuda_mlp["grads"][f"{p}.mlp.fc2.weight"], cpu_mlp_bwd[2], grad_dtype, use_fp16_gemm=use_fp16_gemm)
 
     ce_label = "FusedLinearCrossEntropy[0]"
     ce_x_np, lm_w_np, ce_labels_np = cpu_trace["forward_inputs"][ce_label]
@@ -1969,40 +1977,40 @@ def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.floa
         out = FusedLinearCrossEntropyOp()(cx, cw, cy)
         return out, {"ce_x": cx, "lm_head.weight": cw, "ce_labels": cy}
 
-    cuda_ce = _run_op_graph("cuda", build_ce, ce_upstream, grad_dtype=grad_dtype)
+    cuda_ce = _run_op_graph("cuda", build_ce, ce_upstream, grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm)
     check(f"{ce_label}/forward/output[0]", cuda_ce["out"], cpu_trace["forward"][ce_label][0], atol=loss_atol, rtol=loss_rtol)
     check(f"{ce_label}/backward/input[0].grad", cuda_ce["grads"]["ce_x"], cpu_ce_bwd[0], atol=act_grad_atol, rtol=act_grad_rtol)
-    check_parameter_gradient(f"{ce_label}/backward/lm_head.weight.grad", cuda_ce["grads"]["lm_head.weight"], cpu_ce_bwd[1], grad_dtype)
+    check_parameter_gradient(f"{ce_label}/backward/lm_head.weight.grad", cuda_ce["grads"]["lm_head.weight"], cpu_ce_bwd[1], grad_dtype, use_fp16_gemm=use_fp16_gemm)
 
     if check_accum:
         print("\n=== No-extra-buffer parameter gradient accumulation ===")
         for k_steps in (1, 2, 4):
-            atol_g, rtol_g = tolerances_for_grad_dtype(grad_dtype, "parameter_grad")
+            atol_g, rtol_g = tolerances_for_grad_dtype(grad_dtype, "parameter_grad", use_fp16_gemm=use_fp16_gemm)
             if str(grad_dtype).lower() in ("bf16", "bfloat16"):
                 atol_g *= k_steps
                 rtol_g *= k_steps
             cpu_g_acc = _run_op_graph("cpu", build_gather, gather_upstream, accum_steps=k_steps, seed=seed + 500 + k_steps)
-            cuda_g_acc = _run_op_graph("cuda", build_gather, gather_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 500 + k_steps)
+            cuda_g_acc = _run_op_graph("cuda", build_gather, gather_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 500 + k_steps, use_fp16_gemm=use_fp16_gemm)
             check(f"grad_accum[{k_steps}]/tok_emb.weight.grad", cuda_g_acc["grads"]["tok_emb.weight"], cpu_g_acc["grads"]["tok_emb.weight"], atol=atol_g, rtol=rtol_g)
 
             cpu_fla_acc = _run_op_graph("cpu", build_fla, fla_upstream, accum_steps=k_steps, seed=seed + 600 + k_steps)
-            cuda_fla_acc = _run_op_graph("cuda", build_fla, fla_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 600 + k_steps)
+            cuda_fla_acc = _run_op_graph("cuda", build_fla, fla_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 600 + k_steps, use_fp16_gemm=use_fp16_gemm)
             for pname in (f"{p}.attn.proj.weight", f"{p}.attn.proj.bias"):
                 check(f"grad_accum[{k_steps}]/{pname}.grad", cuda_fla_acc["grads"][pname], cpu_fla_acc["grads"][pname], atol=atol_g, rtol=rtol_g)
 
             cpu_mlp_acc = _run_op_graph("cpu", build_mlp, mlp_upstream, accum_steps=k_steps, seed=seed + 700 + k_steps)
-            cuda_mlp_acc = _run_op_graph("cuda", build_mlp, mlp_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 700 + k_steps)
+            cuda_mlp_acc = _run_op_graph("cuda", build_mlp, mlp_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 700 + k_steps, use_fp16_gemm=use_fp16_gemm)
             for pname in (f"{p}.mlp.fc1.weight", f"{p}.mlp.fc2.weight"):
                 check(f"grad_accum[{k_steps}]/{pname}.grad", cuda_mlp_acc["grads"][pname], cpu_mlp_acc["grads"][pname], atol=atol_g, rtol=rtol_g)
 
             cpu_fa_acc = _run_op_graph("cpu", build_fa, fa_upstream, accum_steps=k_steps, seed=seed + 800 + k_steps)
-            cuda_fa_acc = _run_op_graph("cuda", build_fa, fa_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 800 + k_steps)
+            cuda_fa_acc = _run_op_graph("cuda", build_fa, fa_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 800 + k_steps, use_fp16_gemm=use_fp16_gemm)
             for suffix in ("q_proj.weight", "q_proj.bias", "k_proj.weight", "k_proj.bias", "v_proj.weight", "v_proj.bias"):
                 pname = f"{p}.attn.{suffix}"
                 check(f"grad_accum[{k_steps}]/{pname}.grad", cuda_fa_acc["grads"][pname], cpu_fa_acc["grads"][pname], atol=atol_g, rtol=rtol_g)
 
             cpu_ce_acc = _run_op_graph("cpu", build_ce, ce_upstream, accum_steps=k_steps, seed=seed + 900 + k_steps)
-            cuda_ce_acc = _run_op_graph("cuda", build_ce, ce_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 900 + k_steps)
+            cuda_ce_acc = _run_op_graph("cuda", build_ce, ce_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 900 + k_steps, use_fp16_gemm=use_fp16_gemm)
             check(
                 f"grad_accum[{k_steps}]/lm_head.weight.grad",
                 cuda_ce_acc["grads"]["lm_head.weight"],
@@ -2027,16 +2035,16 @@ def main():
     arrays = build_parameter_arrays(cfg, args.seed)
     input_ids, labels = build_inputs(cfg, args.seed)
 
-    cuda_exact = run_exact_training_graph(build_gpt2_graph("cuda", cfg, arrays, input_ids, labels, grad_dtype=grad_dtype))
+    cuda_exact = run_exact_training_graph(build_gpt2_graph("cuda", cfg, arrays, input_ids, labels, grad_dtype=grad_dtype, use_fp16_gemm=args.use_fp16_gemm))
     cpu_exact = run_exact_training_graph(build_gpt2_graph("cpu", cfg, arrays, input_ids, labels))
-    compare_exact_graph(cpu_exact, cuda_exact, cuda_grad_dtype=grad_dtype)
+    compare_exact_graph(cpu_exact, cuda_exact, cuda_grad_dtype=grad_dtype, use_fp16_gemm=args.use_fp16_gemm)
 
     cpu_trace = run_staged_graph(build_gpt2_graph("cpu", cfg, arrays, input_ids, labels))
     cuda_trace = run_staged_graph(
-        build_gpt2_graph("cuda", cfg, arrays, input_ids, labels, grad_dtype=grad_dtype),
+        build_gpt2_graph("cuda", cfg, arrays, input_ids, labels, grad_dtype=grad_dtype, use_fp16_gemm=args.use_fp16_gemm),
         reference_inputs=cpu_trace["forward_inputs"],
     )
-    compare_staged_graph(cpu_trace, cuda_trace, cuda_grad_dtype=grad_dtype)
+    compare_staged_graph(cpu_trace, cuda_trace, cuda_grad_dtype=grad_dtype, use_fp16_gemm=args.use_fp16_gemm)
 
     probe_staged_ops_and_accumulation(
         cpu_trace,
@@ -2044,10 +2052,11 @@ def main():
         args.seed,
         grad_dtype=grad_dtype,
         check_accum=not args.skip_gradient_accumulation,
+        use_fp16_gemm=args.use_fp16_gemm,
     )
 
     if not args.skip_gradient_accumulation:
-        probe_gpt2_grad_accumulation(cfg, arrays, args.seed, grad_dtype=grad_dtype)
+        probe_gpt2_grad_accumulation(cfg, arrays, args.seed, grad_dtype=grad_dtype, use_fp16_gemm=args.use_fp16_gemm)
 
     if not args.skip_internal_kernels:
         ids_np, tok_w_np = cpu_trace["forward_inputs"]["Gather[0]"]
@@ -2092,7 +2101,7 @@ def main():
         )
 
     if not args.skip_optimizer:
-        probe_grad_clip_and_adamw(cfg, arrays, args.seed, grad_dtype=grad_dtype)
+        probe_grad_clip_and_adamw(cfg, arrays, args.seed, grad_dtype=grad_dtype, use_fp16_gemm=args.use_fp16_gemm)
 
     if FAILURES:
         print(f"\n{len(FAILURES)} correctness check(s) failed:")

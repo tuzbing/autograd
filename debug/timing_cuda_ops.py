@@ -85,6 +85,7 @@ class BenchConfig:
     grad_dtype: str
     optimizer_state: str
     max_norm: float
+    use_fp16_gemm: bool=True
 
     @property
     def D(self) -> int:
@@ -289,7 +290,7 @@ def randn(rng: np.random.Generator, shape: tuple[int, ...], scale: float = 0.02)
 
 
 def prepare_model(device: str, cfg: BenchConfig) -> ModelBundle:
-    rt = reset_runtime(device, use_fp16_gemm=False)
+    rt = reset_runtime(device, use_fp16_gemm=cfg.use_fp16_gemm)
     rt.grad_scale = 1.0 / cfg.grad_accum_steps
     rt.backend.grad_scale = 1.0 / cfg.grad_accum_steps
     rt.accumulate_parameter_grads = False
@@ -945,6 +946,7 @@ def main() -> None:
     parser.add_argument("--vocab-size", "--V", dest="vocab_size", type=int, default=32768)
     parser.add_argument("--optimizer-state", choices=("fp32", "8bit", "mini"), default="mini")
     parser.add_argument("--grad-dtype", choices=("fp32", "bf16"), default="bf16")
+    parser.add_argument("--use-fp16-gemm", type=int, choices=(0, 1), default=1)
     parser.add_argument("--max-norm", type=float, default=1.0)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--iters", type=int, default=3)
@@ -997,6 +999,7 @@ def main() -> None:
         grad_dtype=args.grad_dtype,
         optimizer_state=args.optimizer_state,
         max_norm=args.max_norm,
+        use_fp16_gemm=bool(args.use_fp16_gemm),
     )
     cfg.validate()
 
