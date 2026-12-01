@@ -196,7 +196,7 @@ def main():
     np.random.seed(42)
 
     device = args.device_type
-    use_fp16_gemm = bool(args.use_fp16_gemm) and device == "mps"
+    use_fp16_gemm = bool(args.use_fp16_gemm) and device in ("mps", "cuda")
     Runtime._default_runtime = Runtime(
         device=device,
         use_fp16_gemm=use_fp16_gemm,
