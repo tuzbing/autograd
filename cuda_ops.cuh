@@ -2143,7 +2143,8 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_128_kernel(
         const uint32_t gk = k0 + c;
         if (gm >= M) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const size_t base = size_t(gm) * K;
-        if (vec_a && gk + 4u <= K) return *reinterpret_cast<const float4*>(x_norm + base + gk);
+        if (vec_a && gk + 4u <= K) return __ldg(reinterpret_cast<const float4*>(x_norm + base + gk));
+
         return make_float4(
             (gk + 0u < K) ? x_norm[base + gk + 0u] : 0.0f,
             (gk + 1u < K) ? x_norm[base + gk + 1u] : 0.0f,
@@ -2168,7 +2169,8 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_128_kernel(
         const bool is_up = (b_slot >= 64u);
         const uint32_t col_h = block_h + (is_up ? (b_slot - 64u) : b_slot);
         const size_t base = size_t(gk) * H2 + (is_up ? size_t(H) : 0u);
-        if (vec_b && col_h + 4u <= H) return *reinterpret_cast<const float4*>(wgu + base + col_h);
+        if (vec_b && col_h + 4u <= H) return __ldg(reinterpret_cast<const float4*>(wgu + base + col_h));
+
         return make_float4(
             (col_h + 0u < H) ? wgu[base + col_h + 0u] : 0.0f,
             (col_h + 1u < H) ? wgu[base + col_h + 1u] : 0.0f,
@@ -2196,9 +2198,9 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_128_kernel(
         #pragma unroll
         for (int kk = 0; kk < int(BK); ++kk) {
             const float4 fa0 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m0]);
-            const float4 fa1 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m0 + 32u]);
+            const float4 fa1 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m1]);
             const float4 fb0 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n0]);
-            const float4 fb1 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n0 + 64u]);
+            const float4 fb1 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n1]);
             gemm_fma_8x8(acc, fa0, fa1, fb0, fb1);
         }
 
@@ -2419,7 +2421,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_128_kernel(
                 const float4* x4 = reinterpret_cast<const float4*>(x_row);
                 const uint32_t c4 = C >> 2;
                 for (uint32_t i = lane; i < c4; i += 32u) {
-                    float4 v = x4[i];
+                    float4 v = __ldg(&x4[i]);
                     sum_sq = fmaf(v.x, v.x, sum_sq);
                     sum_sq = fmaf(v.y, v.y, sum_sq);
                     sum_sq = fmaf(v.z, v.z, sum_sq);
@@ -2446,7 +2448,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_128_kernel(
         const float s = inv_rms_s[r];
         const size_t base = size_t(gm) * C;
         if (vec_x && gk + 4u <= C) {
-            float4 v = *reinterpret_cast<const float4*>(x + base + gk);
+            float4 v = __ldg(reinterpret_cast<const float4*>(x + base + gk));
             return make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
         }
         return make_float4(
@@ -2472,7 +2474,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_128_kernel(
         const uint32_t gn = block_n + c;
         if (gk >= C) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const size_t base = size_t(gk) * C;
-        if (vec_w && gn + 4u <= C) return *reinterpret_cast<const float4*>(W + base + gn);
+        if (vec_w && gn + 4u <= C) return __ldg(reinterpret_cast<const float4*>(W + base + gn));
         return make_float4(
             (gn + 0u < C) ? W[base + gn + 0u] : 0.0f,
             (gn + 1u < C) ? W[base + gn + 1u] : 0.0f,
@@ -2500,9 +2502,9 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_128_kernel(
         #pragma unroll
         for (int kk = 0; kk < int(BK); ++kk) {
             const float4 fa0 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m0]);
-            const float4 fa1 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m0 + 32u]);
+            const float4 fa1 = *reinterpret_cast<const float4*>(&As[read_stage][kk][m1]);
             const float4 fb0 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n0]);
-            const float4 fb1 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n0 + 16u]);
+            const float4 fb1 = *reinterpret_cast<const float4*>(&Bs[read_stage][kk][n1]);
             gemm_fma_8x8(acc, fa0, fa1, fb0, fb1);
         }
 
@@ -2551,8 +2553,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_128_kernel(
                 if (vec_bhtd && col_base + 4u <= C) {
                     const uint32_t h_idx = col_base / D;
                     const uint32_t d_idx = col_base - h_idx * D;
-                    *reinterpret_cast<float4*>(
-                        dst + ((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx) = v4;
+                    *reinterpret_cast<float4*>(dst + ((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx) = v4;
                 } else {
                     const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
                     #pragma unroll

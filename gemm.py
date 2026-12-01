@@ -264,6 +264,8 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 	for suffix, bm, bn, bk, threads, math_warps, regs_est in candidates:
 		if suffix and (M < 32 or N < 32) and (M < bm and N < bn):
 			continue
+		if suffix and arch < 80:
+			bk = 8
 		grid_m = max(1, (M + bm - 1) // bm)
 		grid_n = max(1, (N + bn - 1) // bn)
 		total_kt = max(1, (K + bk - 1) // bk)
@@ -286,8 +288,10 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 						if st_half >= 3:
 							residency_plans.append((ctas_per_sm, st_half, 1, cs_half + 256 + st_half * smem_ab))
 			else:
-				smem_2s = 2 * smem_ab
-				ctas_lt80 = max(1, min(2, max_thds_sm // threads_eff, 65536 // (threads_eff * 160), smem_per_sm // smem_2s))
+				pad_a = 0 if a_transpose else 4
+				pad_b = 4 if b_transpose else 0
+				smem_2s = 2 * ((bm + pad_a) + (bn + pad_b)) * bk * 4
+				ctas_lt80 = max(1, min(2, max_thds_sm // threads_eff, 65536 // (threads_eff * 128), smem_per_sm // smem_2s))
 				residency_plans = [(ctas_lt80, 2, 0, smem_2s)]
 		else:
 			smem_static = 8704 + drv_smem
@@ -299,8 +303,9 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 		for ctas_per_sm, num_stages, half_cs, smem_bytes in residency_plans:
 			wave_slots = num_sms * ctas_per_sm
-			stage_eff = ((1.0 if num_stages >= 4 else 0.94) if arch >= 80 else 0.90) if suffix else 0.76
-			eff_full = 1.0 if (ctas_per_sm * math_warps >= 8) else 0.86
+			stage_eff = (1.0 if num_stages >= 4 else 0.94) if suffix else 0.76
+			full_warps = ctas_per_sm * math_warps
+			eff_full = (1.0 if full_warps >= 8 else 0.86) if arch >= 80 else (1.0 if full_warps >= 16 else (0.90 if full_warps >= 8 else 0.80))
 
 			for split_k in split_candidates:
 				if not suffix and a_transpose and split_k > 1:
@@ -318,7 +323,8 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 				)
 
 				full_w, rem_t = divmod(tiles_per_sm, ctas_per_sm)
-				eff_rem = 1.0 if (rem_t * math_warps >= 8) else 0.86
+				rem_warps = rem_t * math_warps
+				eff_rem = (1.0 if rem_warps >= 8 else 0.86) if arch >= 80 else (1.0 if rem_warps >= 16 else (0.90 if rem_warps >= 8 else 0.80))
 				eff_tiles = full_w * (ctas_per_sm / eff_full) + (rem_t / eff_rem if rem_t else 0.0)
 				t_math = eff_tiles * (bm * bn * k_pad) / (fmas_per_sm * stage_eff)
 
@@ -356,7 +362,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 						score = t_pro + max(t_math, t_smem_main, t_l2_main, t_hbm_main) + t_epi + t_splitk + 0.02 * (t_smem_main + t_l2_main)
 					sk_log2 = split_k.bit_length() - 1
 					swz_cfg = swz_base | (half_cs << 6) | (num_stages << 8) | (sk_log2 << 12)
-					gx, gy, gz = min(total_tiles, wave_slots), 1, 1
+					gx, gy, gz = (min(total_tiles, wave_slots), 1, 1) if arch >= 80 else (grid_n, grid_m, split_k)
 				else:
 					score = max(t_math, t_smem_main, t_l2_main, t_hbm_main) + t_epi + t_splitk + 0.02 * (t_smem_main + t_l2_main)
 					swz_cfg = 0
