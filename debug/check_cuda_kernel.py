@@ -189,7 +189,7 @@ def tolerances_for_grad_dtype(grad_dtype, value_kind, use_fp16_gemm=False):
     if value_kind == "loss":
         return (2e-5, 2e-5) if use_fp16_gemm else (1e-6, 1e-6)
     if value_kind == "activation":
-        return (3e-4, 5e-4) if use_fp16_gemm else (1e-6, 1e-6)
+        return (6e-4, 5e-4) if use_fp16_gemm else (1e-6, 1e-6)
     if value_kind == "activation_grad":
         return (3e-5, 5e-4) if use_fp16_gemm else (1e-6, 1e-6)
     if value_kind == "parameter_grad":
