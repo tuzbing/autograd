@@ -364,7 +364,8 @@ class CudaBackend(Backend):
 			[N, C, eps_bits], (N+3)//4, 1, 1, 128)
 
 		# 2. HIDDEN = SiLU(X_norm @ W_gate) * (X_norm @ W_up) -> hidden
-		self.ctx.dispatch("fused_wgu_swiglu_128_kernel",
+		wgu_kernel = "fused_wgu_swiglu_tc_128_kernel" if getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 else "fused_wgu_swiglu_128_kernel"
+		self.ctx.dispatch(wgu_kernel,
 			[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id],
 			[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset],
 			[N, H, C], (H+63)//64, (N + 127) // 128, 1, 256)
