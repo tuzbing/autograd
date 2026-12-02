@@ -2780,76 +2780,45 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
 
     float4 ldg_a[2], ldg_b[2];
     float acc[4][4][4] = {0.0f}; // nj=0..1 存 Gate[0..15]，nj=2..3 存同列 Up[0..15]
-    int cur_shift = 0x7fffffff;
+    uint32_t scale_state = 0x7fff7f7fu;
 
-    auto pack_and_store_smem = [&](uint32_t ws) {
-        uint32_t ua = max(tc_f4_amax_bits(ldg_a[0]), tc_f4_amax_bits(ldg_a[1]));
-        uint32_t ub = max(tc_f4_amax_bits(ldg_b[0]), tc_f4_amax_bits(ldg_b[1]));
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            ua = max(ua, __shfl_xor_sync(0xffffffffu, ua, mask));
-            ub = max(ub, __shfl_xor_sync(0xffffffffu, ub, mask));
-        }
-        if (lane == 0u) {
-            s_max_u[warp_id]      = ua;
-            s_max_u[8u + warp_id] = ub;
-        }
-        __syncthreads();
+    auto pack_and_store_smem = [&](uint32_t ws, bool is_init) {
+        const uint32_t ua = max(tc_f4_amax_bits(ldg_a[0]), tc_f4_amax_bits(ldg_a[1]));
+        const uint32_t ub = max(tc_f4_amax_bits(ldg_b[0]), tc_f4_amax_bits(ldg_b[1]));
 
-        uint32_t max_a = s_max_u[0], max_b = s_max_u[8];
-        #pragma unroll
-        for (uint32_t w = 1u; w < 8u; ++w) {
-            max_a = max(max_a, s_max_u[w]);
-            max_b = max(max_b, s_max_u[8u + w]);
-        }
-
-        float scale_a = 0.0f, scale_b = 0.0f;
-        const uint32_t exp_a = max_a >> 23;
-        const uint32_t exp_b = max_b >> 23;
-        if (exp_a != 0u && exp_b != 0u && exp_a != 255u && exp_b != 255u) {
-            int sa = tc_exp_shift(max_a);
-            int sb = tc_exp_shift(max_b);
-            const int raw_shift = sa + sb;
-            if (cur_shift == 0x7fffffff) {
-                cur_shift = raw_shift;
-            } else if (raw_shift < cur_shift) {
-                const int diff = raw_shift - cur_shift;
-                const float rescale = (diff <= -126) ? 0.0f : __uint_as_float(static_cast<uint32_t>(127 + diff) << 23);
-                #pragma unroll
-                for (int mi = 0; mi < 4; ++mi)
-                    #pragma unroll
-                    for (int nj = 0; nj < 4; ++nj)
-                        #pragma unroll
-                        for (int r = 0; r < 4; ++r)
-                            acc[mi][nj][r] *= rescale;
-                cur_shift = raw_shift;
-            } else if (raw_shift > cur_shift) {
-                const int delta = raw_shift - cur_shift;
-                if (delta <= 48) {
-                    const int da = delta >> 1;
-                    sa -= da;
-                    sb -= (delta - da);
-                } else {
-                    sa = -127;
-                }
+        auto write_ab_smem = [&](float scale_a, float scale_b) {
+            uint16_t* As_w = As[ws];
+            uint16_t* Bs_w = Bs[ws];
+            #pragma unroll
+            for (uint32_t it = 0u; it < 2u; ++it) {
+                const uint32_t lin = tid + it * 256u;
+                *reinterpret_cast<uint2*>(As_w + (lin >> 2) * AS_STRIDE + ((lin & 3u) << 2)) =
+                    tc_pack_half4(ldg_a[it], scale_a);
+                *reinterpret_cast<uint2*>(Bs_w + (lin >> 5) * BS_STRIDE + ((lin & 31u) << 2)) =
+                    tc_pack_half4(ldg_b[it], scale_b);
             }
-            if (sa > -126 && sb > -126) {
-                scale_a = __uint_as_float(static_cast<uint32_t>(127 + sa) << 23);
-                scale_b = __uint_as_float(static_cast<uint32_t>(127 + sb) << 23);
+        };
+
+        float scale_a, scale_b;
+        uint32_t thresh_a, thresh_b;
+        if (is_init) {
+            tc_recalibrate_state<8u>(scale_state, acc, ua, ub, s_max_u, warp_id, lane);
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
+            write_ab_smem(scale_a, scale_b);
+            __syncthreads();
+        } else {
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
+            write_ab_smem(scale_a, scale_b);
+            if (__syncthreads_or((ua > thresh_a) || (ub > thresh_b))) {
+                tc_recalibrate_state<8u>(scale_state, acc, ua, ub, s_max_u, warp_id, lane);
+                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
+                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
+                write_ab_smem(scale_a, scale_b);
+                __syncthreads();
             }
         }
-
-        uint16_t* As_w = As[ws];
-        uint16_t* Bs_w = Bs[ws];
-        #pragma unroll
-        for (uint32_t it = 0u; it < 2u; ++it) {
-            const uint32_t lin = tid + it * 256u;
-            *reinterpret_cast<uint2*>(As_w + (lin >> 2) * AS_STRIDE + ((lin & 3u) << 2)) =
-                tc_pack_half4(ldg_a[it], scale_a);
-            *reinterpret_cast<uint2*>(Bs_w + (lin >> 5) * BS_STRIDE + ((lin & 31u) << 2)) =
-                tc_pack_half4(ldg_b[it], scale_b);
-        }
-        __syncthreads();
     };
 
     auto compute_stage = [&](uint32_t rs) {
@@ -2901,7 +2870,7 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
         ldg_b[1] = __ldg(reinterpret_cast<const float4*>(b_ptr + b_it_step));
         a_ptr += BK;
         b_ptr += 2u * b_it_step;
-        pack_and_store_smem(0u);
+        pack_and_store_smem(0u, true);
 
         uint32_t stg = 0u;
         for (uint32_t rem = K >> 4; rem > 0u; --rem) {
@@ -2917,7 +2886,7 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
             compute_stage(stg);
             if (has_next) {
                 stg ^= 1u;
-                pack_and_store_smem(stg);
+                pack_and_store_smem(stg, false);
             }
         }
     } else {
@@ -2962,7 +2931,7 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
         };
 
         load_ab_slow(0u);
-        pack_and_store_smem(0u);
+        pack_and_store_smem(0u, true);
 
         uint32_t stg = 0u;
         for (uint32_t kt = 0u; kt < K; kt += BK) {
@@ -2972,12 +2941,13 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
             compute_stage(stg);
             if (has_next) {
                 stg ^= 1u;
-                pack_and_store_smem(stg);
+                pack_and_store_smem(stg, false);
             }
         }
     }
 
-    const float final_inv = (cur_shift != 0x7fffffff)
+    const int cur_shift   = static_cast<int>(static_cast<int16_t>(scale_state >> 16));
+    const float final_inv = (cur_shift != 32767)
         ? __uint_as_float(static_cast<uint32_t>(127 - cur_shift) << 23)
         : 0.0f;
     const uint32_t gid     = lane >> 2;
@@ -3358,80 +3328,49 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
 
     float4 ldg_a[2], ldg_b[2];
     float acc[4][4][4] = {0.0f};
-    int cur_shift = 0x7fffffff;
+    uint32_t scale_state = 0x7fff7f7fu;
 
     auto scale_f4 = [](const float4& v, float s) -> float4 {
         return make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
     };
 
-    auto pack_and_store_smem = [&](uint32_t ws) {
-        uint32_t ua = max(tc_f4_amax_bits(ldg_a[0]), tc_f4_amax_bits(ldg_a[1]));
-        uint32_t ub = max(tc_f4_amax_bits(ldg_b[0]), tc_f4_amax_bits(ldg_b[1]));
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            ua = max(ua, __shfl_xor_sync(0xffffffffu, ua, mask));
-            ub = max(ub, __shfl_xor_sync(0xffffffffu, ub, mask));
-        }
-        if (lane == 0u) {
-            s_max_u[warp_id]      = ua;
-            s_max_u[8u + warp_id] = ub;
-        }
-        __syncthreads();
+    auto pack_and_store_smem = [&](uint32_t ws, bool is_init) {
+        const uint32_t ua = max(tc_f4_amax_bits(ldg_a[0]), tc_f4_amax_bits(ldg_a[1]));
+        const uint32_t ub = max(tc_f4_amax_bits(ldg_b[0]), tc_f4_amax_bits(ldg_b[1]));
 
-        uint32_t max_a = s_max_u[0], max_b = s_max_u[8];
-        #pragma unroll
-        for (uint32_t w = 1u; w < 8u; ++w) {
-            max_a = max(max_a, s_max_u[w]);
-            max_b = max(max_b, s_max_u[8u + w]);
-        }
-
-        float scale_a = 0.0f, scale_b = 0.0f;
-        const uint32_t exp_a = max_a >> 23;
-        const uint32_t exp_b = max_b >> 23;
-        if (exp_a != 0u && exp_b != 0u && exp_a != 255u && exp_b != 255u) {
-            int sa = tc_exp_shift(max_a);
-            int sb = tc_exp_shift(max_b);
-            const int raw_shift = sa + sb;
-            if (cur_shift == 0x7fffffff) {
-                cur_shift = raw_shift;
-            } else if (raw_shift < cur_shift) {
-                const int diff = raw_shift - cur_shift;
-                const float rescale = (diff <= -126) ? 0.0f : __uint_as_float(static_cast<uint32_t>(127 + diff) << 23);
-                #pragma unroll
-                for (int mi = 0; mi < 4; ++mi)
-                    #pragma unroll
-                    for (int nj = 0; nj < 4; ++nj)
-                        #pragma unroll
-                        for (int r = 0; r < 4; ++r)
-                            acc[mi][nj][r] *= rescale;
-                cur_shift = raw_shift;
-            } else if (raw_shift > cur_shift) {
-                const int delta = raw_shift - cur_shift;
-                if (delta <= 48) {
-                    const int da = delta >> 1;
-                    sa -= da;
-                    sb -= (delta - da);
-                } else {
-                    sa = -127;
-                }
+        auto write_ab_smem = [&](float scale_a, float scale_b) {
+            uint16_t* As_w = As[ws];
+            uint16_t* Bs_w = Bs[ws];
+            #pragma unroll
+            for (uint32_t it = 0u; it < 2u; ++it) {
+                const uint32_t lin = tid + it * 256u;
+                *reinterpret_cast<uint2*>(As_w + (lin >> 2) * AS_STRIDE + ((lin & 3u) << 2)) =
+                    tc_pack_half4(ldg_a[it], scale_a);
+                *reinterpret_cast<uint2*>(Bs_w + (lin >> 5) * BS_STRIDE + ((lin & 31u) << 2)) =
+                    tc_pack_half4(ldg_b[it], scale_b);
             }
-            if (sa > -126 && sb > -126) {
-                scale_a = __uint_as_float(static_cast<uint32_t>(127 + sa) << 23);
-                scale_b = __uint_as_float(static_cast<uint32_t>(127 + sb) << 23);
+        };
+
+        float scale_a, scale_b;
+        uint32_t thresh_a, thresh_b;
+        if (is_init) {
+            tc_recalibrate_state<8u>(scale_state, acc, ua, ub, s_max_u, warp_id, lane);
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
+            write_ab_smem(scale_a, scale_b);
+            __syncthreads();
+        } else {
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
+            tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
+            write_ab_smem(scale_a, scale_b);
+            if (__syncthreads_or((ua > thresh_a) || (ub > thresh_b))) {
+                tc_recalibrate_state<8u>(scale_state, acc, ua, ub, s_max_u, warp_id, lane);
+                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
+                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
+                write_ab_smem(scale_a, scale_b);
+                __syncthreads();
             }
         }
-
-        uint16_t* As_w = As[ws];
-        uint16_t* Bs_w = Bs[ws];
-        #pragma unroll
-        for (uint32_t it = 0u; it < 2u; ++it) {
-            const uint32_t lin = tid + it * 256u;
-            *reinterpret_cast<uint2*>(As_w + (lin >> 2) * AS_STRIDE + ((lin & 3u) << 2)) =
-                tc_pack_half4(ldg_a[it], scale_a);
-            *reinterpret_cast<uint2*>(Bs_w + (lin >> 5) * BS_STRIDE + ((lin & 31u) << 2)) =
-                tc_pack_half4(ldg_b[it], scale_b);
-        }
-        __syncthreads();
     };
 
     auto compute_stage = [&](uint32_t rs) {
@@ -3482,7 +3421,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
         ldg_b[1] = __ldg(reinterpret_cast<const float4*>(b_ptr + b_it_step));
         a_ptr += BK;
         b_ptr += 2u * b_it_step;
-        pack_and_store_smem(0u);
+        pack_and_store_smem(0u, true);
 
         uint32_t stg = 0u;
         for (uint32_t rem = C >> 4; rem > 0u; --rem) {
@@ -3498,7 +3437,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
             compute_stage(stg);
             if (has_next) {
                 stg ^= 1u;
-                pack_and_store_smem(stg);
+                pack_and_store_smem(stg, false);
             }
         }
     } else {
@@ -3543,7 +3482,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
         };
 
         load_ab_slow(0u);
-        pack_and_store_smem(0u);
+        pack_and_store_smem(0u, true);
 
         uint32_t stg = 0u;
         for (uint32_t kt = 0u; kt < C; kt += BK) {
@@ -3553,13 +3492,14 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
             compute_stage(stg);
             if (has_next) {
                 stg ^= 1u;
-                pack_and_store_smem(stg);
+                pack_and_store_smem(stg, false);
             }
         }
     }
 
     // K 循环结束后再读取尾声指针与参数，释放主循环活跃寄存器避免 Spill
-    const float final_inv = (cur_shift != 0x7fffffff)
+    const int cur_shift   = static_cast<int>(static_cast<int16_t>(scale_state >> 16));
+    const float final_inv = (cur_shift != 32767)
         ? __uint_as_float(static_cast<uint32_t>(127 - cur_shift) << 23)
         : 0.0f;
     const uint32_t D        = C / H;
