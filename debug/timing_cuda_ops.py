@@ -594,9 +594,9 @@ def _format_cuda_dispatch_label(kernel_name: str, u32_args: Iterable[int]) -> st
         return f"{kernel_name}[M={u32[0]},H={u32[1]},K={u32[2]}]"
     if kernel_name == "fused_rms_fa_qkv_kernel" and len(u32) >= 4:
         return f"{kernel_name}[B={u32[0]},T={u32[1]},C={u32[2]},H={u32[3]}]"
-    if kernel_name == "flash_attn_fwd_kernel" and len(u32) >= 6:
+    if kernel_name in ("flash_attn_fwd_kernel", "flash_attn_fwd_tc_kernel") and len(u32) >= 6:
         return f"{kernel_name}[B={u32[0]},H={u32[1]},T={u32[2]},C={u32[3]},lse={u32[5]}]"
-    if kernel_name == "flash_attn_bwd_kernel" and len(u32) >= 4:
+    if kernel_name in ("flash_attn_bwd_kernel", "flash_attn_bwd_tc_kernel") and len(u32) >= 4:
         return f"{kernel_name}[B={u32[0]},H={u32[1]},T={u32[2]},C={u32[3]}]"
     if kernel_name == "fused_linear_ce_logits_to_dlogits_kernel" and len(u32) >= 2:
         return f"{kernel_name}[rows={u32[0]},V={u32[1]}]"

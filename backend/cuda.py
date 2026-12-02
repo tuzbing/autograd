@@ -564,10 +564,12 @@ class CudaBackend(Backend):
 			[out_off, k_off, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 			[B, H, T, D, 2], (total_pairs + 255) // 256, 1, 1, 256)
 
-		self.ctx.dispatch("flash_attn_fwd_kernel",
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
+		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[out_id, k_id, v_id, out_id, 0],
 			[out_off, k_off, v_off, out_off, 0],
-			[B, H, T, C, is_causal, 0, 1], (T + 31) // 32, B * H, 1, 256)
+			[B, H, T, C, is_causal, 0, 1], 
+			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
 
 	def cuda_fused_rms_fa_forward(self, inputs, outputs, scratch=None):
 		x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin = inputs
@@ -597,10 +599,12 @@ class CudaBackend(Backend):
 			[q.ptr.offset, k.ptr.offset, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 			[B, H, T, D, 0], (total_pairs + 255) // 256, 1, 1, 256)
 
-		self.ctx.dispatch("flash_attn_fwd_kernel",
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
+		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.storage.ptr.buffer_id, 0],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.storage.ptr.offset, 0],
-			[B, H, T, C, is_causal, 0, 0], (T + 31) // 32, B * H, 1, 256)
+			[B, H, T, C, is_causal, 0, 0], 
+			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
 
 	def cuda_fused_rms_fa_backward(self, inputs, outputs, scratch=None):
 		x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin = inputs
@@ -640,10 +644,12 @@ class CudaBackend(Backend):
 			[B, H, T, D, 0], (total_pairs + 255) // 256, 1, 1, 256)
 
 		# 2. 重算 O（复用 dk）与 LSE，计算 d_val = sum(O * dO)
-		self.ctx.dispatch("flash_attn_fwd_kernel",
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
+		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
-			[B, H, T, C, is_causal, 1, 0], (T + 31) // 32, B * H, 1, 256)
+			[B, H, T, C, is_causal, 1, 0], 
+			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
 
 		self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
 			[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
@@ -654,12 +660,13 @@ class CudaBackend(Backend):
 		bwd_gz = 1 if D == 64 else 2
 		if bwd_gz == 1:
 			self.ctx.memset_zero(dq.ptr.buffer_id, dq.ptr.offset, N * C * 4)
-		self.ctx.dispatch("flash_attn_bwd_kernel",
+		self.ctx.dispatch("flash_attn_bwd_tc_kernel" if use_tc_fa else "flash_attn_bwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.grad.storage.ptr.buffer_id,
 			 dq.ptr.buffer_id, dk.ptr.buffer_id, dv.ptr.buffer_id, lse.ptr.buffer_id, d_val.ptr.buffer_id],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.grad.storage.ptr.offset,
 			 dq.ptr.offset, dk.ptr.offset, dv.ptr.offset, lse.ptr.offset, d_val.ptr.offset],
-			[B, H, T, C, is_causal], (T + 31) // 32, B * H, bwd_gz, 256)
+			[B, H, T, C, is_causal], 
+			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, bwd_gz, 128 if use_tc_fa else 256)
 
 		self.ctx.dispatch("rope_qk_inplace_kernel",
 			[dq.ptr.buffer_id, dk.ptr.buffer_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
