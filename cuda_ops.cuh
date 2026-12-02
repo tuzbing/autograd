@@ -2721,6 +2721,18 @@ __global__ SGEMM_128_BOUNDS void fused_linear_add_128_kernel(
     cuda_sgemm_pipe_impl<128u, 128u, 16u, false, false, true>(act, w, x, b, out, M, N, K, flags, 0u);
 }
 
+__global__ SGEMM_128_BOUNDS void fused_linear_add_tc_128_kernel(
+    const float* x, const float* __restrict__ act, const float* __restrict__ w,
+    const float* __restrict__ b, float* out, uint32_t M, uint32_t N, uint32_t K, uint32_t flags
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+    if (M > 0u && N > 0u && K > 0u)
+        cuda_tc_fp16_sm75_impl<128u, 128u, false, false, true>(act, w, x, b, out, M, N, K, flags, 0u);
+#else
+    (void)x; (void)act; (void)w; (void)b; (void)out; (void)M; (void)N; (void)K; (void)flags;
+#endif
+}
+
 __global__ SGEMM_64_BOUNDS void fused_linear_add_128x64_kernel(
     const float* x, const float* __restrict__ act, const float* __restrict__ w,
     const float* __restrict__ b, float* out, uint32_t M, uint32_t N, uint32_t K, uint32_t flags

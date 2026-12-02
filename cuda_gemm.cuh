@@ -702,86 +702,88 @@ __device__ __forceinline__ void cuda_tc_fp16_sm75_impl(
         #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
             const uint32_t gm = block_m + warp_m_base + uint32_t(mi) * 16u + gid + uint32_t(rh) * 8u;
-            if (gm >= M) continue;
-            const int rb = rh * 2;
+            if (gm < M) {
+                const int rb = rh * 2;
+                #pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    const uint32_t gn = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_in_grp << 1);
+                    if (gn < N) {
+                        const bool full_col2 = (gn + 2u <= N);
+                        const float2 v2      = make_float2(acc[mi][nj][rb] * final_inv, acc[mi][nj][rb + 1] * final_inv);
+                        const size_t row_off = size_t(gm) * N + gn;
 
-            #pragma unroll
-            for (int nj = 0; nj < 4; ++nj) {
-                const uint32_t gn = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_in_grp << 1);
-                if (gn >= N) continue;
-                const bool full_col2 = (gn + 2u <= N);
-                const float2 v2      = make_float2(acc[mi][nj][rb] * final_inv, acc[mi][nj][rb + 1] * final_inv); // <--- 修改
-                const size_t row_off = size_t(gm) * N + gn;
-
-                if constexpr (FUSED_ADD) {
-                    if (n_div2 && c_align8 && res_align8 && full_col2) {
-                        const float2 r2 = *reinterpret_cast<const float2*>(res + row_off);
-                        const float2 b2 = bias_reg[nj];
-                        *reinterpret_cast<float2*>(static_cast<float*>(C_out) + row_off) =
-                            make_float2(v2.x + r2.x + b2.x, v2.y + r2.y + b2.y);
-                    } else {
-                        const float vs[2] = {v2.x, v2.y};
-                        const float bs[2] = {bias_reg[nj].x, bias_reg[nj].y};
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j)
-                            if (gn + j < N) static_cast<float*>(C_out)[row_off + j] = vs[j] + res[row_off + j] + bs[j];
-                    }
-                } else if (use_ws) {
-                    float* dst = static_cast<float*>(C_out) + ws_base + row_off;
-                    if (n_div2 && c_align8 && full_col2) {
-                        *reinterpret_cast<float2*>(dst) = v2;
-                    } else {
-                        const float vs[2] = {v2.x, v2.y};
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j)
-                            if (gn + j < N) dst[j] = vs[j];
-                    }
-                } else if (split_atomic) {
-                    float* dst = static_cast<float*>(C_out) + row_off;
-                    const float vs[2] = {v2.x, v2.y};
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 2u; ++j)
-                        if (gn + j < N) atomicAdd(dst + j, vs[j]);
-                } else if (out_bf16) {
-                    uint16_t* dst = static_cast<uint16_t*>(C_out) + row_off;
-                    if (n_div2 && c_align4 && full_col2) {
-                        float x0 = v2.x, x1 = v2.y;
-                        if (accumulate) {
-                            const uint32_t p = *reinterpret_cast<const uint32_t*>(dst);
-                            x0 += bf16_to_float(uint16_t(p & 0xffffu));
-                            x1 += bf16_to_float(uint16_t(p >> 16));
-                        }
-                        *reinterpret_cast<uint32_t*>(dst) =
-                            uint32_t(float_to_bf16_rne(x0)) | (uint32_t(float_to_bf16_rne(x1)) << 16);
-                    } else {
-                        const float vs[2] = {v2.x, v2.y};
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            if (gn + j < N) {
-                                float val = vs[j];
-                                if (accumulate) val += bf16_to_float(dst[j]);
-                                dst[j] = float_to_bf16_rne(val);
+                        if constexpr (FUSED_ADD) {
+                            if (n_div2 && c_align8 && res_align8 && full_col2) {
+                                const float2 r2 = *reinterpret_cast<const float2*>(res + row_off);
+                                const float2 b2 = bias_reg[nj];
+                                *reinterpret_cast<float2*>(static_cast<float*>(C_out) + row_off) =
+                                    make_float2(v2.x + r2.x + b2.x, v2.y + r2.y + b2.y);
+                            } else {
+                                const float vs[2] = {v2.x, v2.y};
+                                const float bs[2] = {bias_reg[nj].x, bias_reg[nj].y};
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 2u; ++j)
+                                    if (gn + j < N) static_cast<float*>(C_out)[row_off + j] = vs[j] + res[row_off + j] + bs[j];
+                            }
+                        } else if (use_ws) {
+                            float* dst = static_cast<float*>(C_out) + ws_base + row_off;
+                            if (n_div2 && c_align8 && full_col2) {
+                                *reinterpret_cast<float2*>(dst) = v2;
+                            } else {
+                                const float vs[2] = {v2.x, v2.y};
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 2u; ++j)
+                                    if (gn + j < N) dst[j] = vs[j];
+                            }
+                        } else if (split_atomic) {
+                            float* dst = static_cast<float*>(C_out) + row_off;
+                            const float vs[2] = {v2.x, v2.y};
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 2u; ++j)
+                                if (gn + j < N) atomicAdd(dst + j, vs[j]);
+                        } else if (out_bf16) {
+                            uint16_t* dst = static_cast<uint16_t*>(C_out) + row_off;
+                            if (n_div2 && c_align4 && full_col2) {
+                                float x0 = v2.x, x1 = v2.y;
+                                if (accumulate) {
+                                    const uint32_t p = *reinterpret_cast<const uint32_t*>(dst);
+                                    x0 += bf16_to_float(uint16_t(p & 0xffffu));
+                                    x1 += bf16_to_float(uint16_t(p >> 16));
+                                }
+                                *reinterpret_cast<uint32_t*>(dst) =
+                                    uint32_t(float_to_bf16_rne(x0)) | (uint32_t(float_to_bf16_rne(x1)) << 16);
+                            } else {
+                                const float vs[2] = {v2.x, v2.y};
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 2u; ++j) {
+                                    if (gn + j < N) {
+                                        float val = vs[j];
+                                        if (accumulate) val += bf16_to_float(dst[j]);
+                                        dst[j] = float_to_bf16_rne(val);
+                                    }
+                                }
+                            }
+                        } else {
+                            float* dst = static_cast<float*>(C_out) + row_off;
+                            if (n_div2 && c_align8 && full_col2) {
+                                if (accumulate) {
+                                    const float2 p2 = *reinterpret_cast<const float2*>(dst);
+                                    *reinterpret_cast<float2*>(dst) = make_float2(v2.x + p2.x, v2.y + p2.y);
+                                } else {
+                                    *reinterpret_cast<float2*>(dst) = v2;
+                                }
+                            } else {
+                                const float vs[2] = {v2.x, v2.y};
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 2u; ++j)
+                                    if (gn + j < N) dst[j] = accumulate ? (dst[j] + vs[j]) : vs[j];
                             }
                         }
-                    }
-                } else {
-                    float* dst = static_cast<float*>(C_out) + row_off;
-                    if (n_div2 && c_align8 && full_col2) {
-                        if (accumulate) {
-                            const float2 p2 = *reinterpret_cast<const float2*>(dst);
-                            *reinterpret_cast<float2*>(dst) = make_float2(v2.x + p2.x, v2.y + p2.y);
-                        } else {
-                            *reinterpret_cast<float2*>(dst) = v2;
-                        }
-                    } else {
-                        const float vs[2] = {v2.x, v2.y};
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j)
-                            if (gn + j < N) dst[j] = accumulate ? (dst[j] + vs[j]) : vs[j];
                     }
                 }
             }
         }
+        if (mi < 3) asm volatile("bar.warp.sync 0xffffffff;\n" ::: "memory");
     }
 }
 #endif
@@ -1255,9 +1257,11 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
     static_assert((BM == 128u || BM == 64u) && (BN == 128u || BN == 64u) && BK == 16u, "T4 tile spec");
     if (M == 0u || N == 0u || K == 0u) return;
     #if __CUDA_ARCH__ >= 750
-    if (((flags >> 17) & 1u) != 0u) {
-        cuda_tc_fp16_sm75_impl<BM, BN, A_TRANS, B_TRANS, FUSED_ADD>(A, B, res, bias, C_out, M, N, K, flags, out_bf16);
-        return;
+    if constexpr (BM != 128u || BN != 128u) {
+        if (((flags >> 17) & 1u) != 0u) {
+            cuda_tc_fp16_sm75_impl<BM, BN, A_TRANS, B_TRANS, FUSED_ADD>(A, B, res, bias, C_out, M, N, K, flags, out_bf16);
+            return;
+        }
     }
     #endif
 
@@ -1670,6 +1674,43 @@ __global__ SGEMM_128_BOUNDS void cuda_sgemm_tn_128_kernel(
 ) {
     cuda_sgemm_pipe_impl<128u, 128u, 16u, true, false, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, out_bf16);
 }
+
+__global__ SGEMM_128_BOUNDS void cuda_sgemm_nn_tc_128_kernel(
+    const float* __restrict__ A, const float* __restrict__ B, float* C_out,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t flags
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+    if (M > 0u && N > 0u && K > 0u)
+        cuda_tc_fp16_sm75_impl<128u, 128u, false, false, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, 0u);
+#else
+    (void)A; (void)B; (void)C_out; (void)M; (void)N; (void)K; (void)flags;
+#endif
+}
+
+__global__ SGEMM_128_BOUNDS void cuda_sgemm_nt_tc_128_kernel(
+    const float* __restrict__ A, const float* __restrict__ B, float* C_out,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t flags
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+    if (M > 0u && N > 0u && K > 0u)
+        cuda_tc_fp16_sm75_impl<128u, 128u, false, true, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, 0u);
+#else
+    (void)A; (void)B; (void)C_out; (void)M; (void)N; (void)K; (void)flags;
+#endif
+}
+
+__global__ SGEMM_128_BOUNDS void cuda_sgemm_tn_tc_128_kernel(
+    const float* __restrict__ A, const float* __restrict__ B, void* C_out,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t out_bf16
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+    if (M > 0u && N > 0u && K > 0u)
+        cuda_tc_fp16_sm75_impl<128u, 128u, true, false, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, out_bf16);
+#else
+    (void)A; (void)B; (void)C_out; (void)M; (void)N; (void)K; (void)flags; (void)out_bf16;
+#endif
+}
+
 
 __global__ SGEMM_64_BOUNDS void cuda_sgemm_nn_128x64_kernel(
     const float* __restrict__ A, const float* __restrict__ B, float* C_out,

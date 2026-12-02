@@ -378,10 +378,11 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 					gx, gy, gz = grid_n, grid_m, split_k
 
 				if best is None or score < best[0]:
+					tc_tag = "tc_" if (use_tc_cand and suffix == "128_") else ""
 					if fused_linear_add:
-						kname = f"fused_linear_add_{suffix}kernel" if suffix else "fused_linear_add_forward_kernel"
+						kname = f"fused_linear_add_{tc_tag}{suffix}kernel" if suffix else "fused_linear_add_forward_kernel"
 					else:
-						kname = f"cuda_sgemm_{mode}_{suffix}kernel"
+						kname = f"cuda_sgemm_{mode}_{tc_tag}{suffix}kernel"
 					best = (score, dict(
 						kernel=kname,
 						bm=bm,
