@@ -265,7 +265,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 	for suffix, bm, bn, bk, threads, math_warps, regs_est in candidates:
 		if suffix and (M < 32 or N < 32) and (M < bm and N < bn):
 			continue
-		use_tc_cand = bool(suffix and use_tc)
+		use_tc_cand = bool(suffix == "128_" and use_tc)
 		if suffix and arch < 80 and not use_tc_cand:
 			bk = 8
 		grid_m = max(1, (M + bm - 1) // bm)
@@ -308,7 +308,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 		wn_sz = 64 if suffix else 16
 		smem_k_bytes = (((bm + bn) + bm * (bn // 32) + bn * (bm // 64)) * 2.0) if use_tc_cand else (((bm + bn) + bm * (bn // wn_sz) + bn * (bm // 32)) * 4.0)
-		fmas_eff = 512.0 if use_tc_cand else fmas_per_sm
+		fmas_eff = 280.0 if use_tc_cand else fmas_per_sm
 
 		for ctas_per_sm, num_stages, half_cs, smem_bytes in residency_plans:
 			wave_slots = num_sms * ctas_per_sm
@@ -319,7 +319,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 			for split_k in split_candidates:
 				if not suffix and a_transpose and split_k > 1:
 					continue
-				if split_k > 1 and total_kt < split_k * 4:
+				if split_k > 1 and (total_kt < split_k * 4 or (use_tc_cand and not a_transpose and grid_m * grid_n * (split_k >> 1) >= wave_slots)):
 					continue
 				total_tiles = grid_m * grid_n * split_k
 				tiles_per_sm = (total_tiles + num_sms - 1) // num_sms

@@ -464,10 +464,12 @@ class CudaBackend(Backend):
 			h_tile = min(H, work_floats // N)
 			for h0 in range(0, H, h_tile):
 				h_sub = min(h_tile, H - h0)
+				gu_off = gu.ptr.offset + h0 * 4
+				sw_f4 = (H & 3) == 0 and (h_sub & 3) == 0 and (gu_off & 15) == 0 and (work_off & 15) == 0
 				self.ctx.dispatch("swiglu_forward_kernel",
 					[gu.ptr.buffer_id, work_id],
-					[gu.ptr.offset + h0 * 4, work_off],
-					[N, H, h_sub], (h_sub + 255) // 256, min(N, 65535), 1, 256)
+					[gu_off, work_off],
+					[N, H, h_sub], (((h_sub >> 2) if sw_f4 else h_sub) + 255) // 256, min(N, 1024), 1, 256)
 				dw_conf = scratch.gemm_configs[("dwdown", h_sub)]
 				self._dispatch_gemm(dw_conf,
 					work_id, work_off,
@@ -489,10 +491,12 @@ class CudaBackend(Backend):
 				wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
 				work_id, work_off,
 				rows, H, C, accum=0)
+			gu_r_off = gu.ptr.offset + r0 * H2 * 4
+			sw_bwd_f4 = (H & 3) == 0 and (gu_r_off & 15) == 0 and (work_off & 15) == 0
 			self.ctx.dispatch("swiglu_backward_inplace_kernel",
 				[gu.ptr.buffer_id, work_id],
-				[gu.ptr.offset + r0 * H2 * 4, work_off],
-				[rows, H], (H + 255) // 256, min(rows, 65535), 1, 256)
+				[gu_r_off, work_off],
+				[rows, H], (((H >> 2) if sw_bwd_f4 else H) + 255) // 256, min(rows, 1024), 1, 256)
 
 		# 6. dWgu = X_norm^T @ dGU（直接读取常驻的 x_id/x_off，无需二次重算 FA）
 		if wgu.requires_grad:
