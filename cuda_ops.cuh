@@ -822,10 +822,9 @@ __global__ __launch_bounds__(128, 3) void flash_attn_fwd_tc_kernel(
     const uint32_t D = C / H;
     if (D != 64u) return;
 
-    const uint32_t pid        = blockIdx.y * gridDim.x + blockIdx.x;
-    const uint32_t q_blk      = is_causal ? ((gridDim.x - 1u) - (pid / gridDim.y)) : blockIdx.x;
-    const uint32_t bh         = is_causal ? (pid % gridDim.y) : blockIdx.y;
+    const uint32_t q_blk      = is_causal ? ((gridDim.x - 1u) - blockIdx.x) : blockIdx.x;
     const uint32_t query_base = q_blk * 64u;
+    const uint32_t bh         = blockIdx.y;
     if (query_base >= T || bh >= B * H) return;
 
     constexpr uint32_t FA_STRIDE = 72u; // 64 + 8: 16B 对齐且 ldmatrix 零 Bank 冲突
@@ -914,28 +913,16 @@ __global__ __launch_bounds__(128, 3) void flash_attn_fwd_tc_kernel(
         }
 
         float tmax0 = -INFINITY, tmax1 = -INFINITY;
-        if ((key_base + 32u <= T) && (gq1 < T) && (!is_causal || key_base + 31u <= query_base)) {
-            #pragma unroll
-            for (int nj = 0; nj < 4; ++nj) {
-                s_acc[nj][0] *= scale;
-                s_acc[nj][1] *= scale;
-                s_acc[nj][2] *= scale;
-                s_acc[nj][3] *= scale;
-                tmax0 = fmaxf(tmax0, fmaxf(s_acc[nj][0], s_acc[nj][1]));
-                tmax1 = fmaxf(tmax1, fmaxf(s_acc[nj][2], s_acc[nj][3]));
-            }
-        } else {
-            #pragma unroll
-            for (int nj = 0; nj < 4; ++nj) {
-                const uint32_t gk0 = key_base + uint32_t(nj) * 8u + (tid_grp << 1);
-                const uint32_t gk1 = gk0 + 1u;
-                s_acc[nj][0] = (gq0 < T && gk0 < T && (!is_causal || gk0 <= gq0)) ? (s_acc[nj][0] * scale) : -INFINITY;
-                s_acc[nj][1] = (gq0 < T && gk1 < T && (!is_causal || gk1 <= gq0)) ? (s_acc[nj][1] * scale) : -INFINITY;
-                s_acc[nj][2] = (gq1 < T && gk0 < T && (!is_causal || gk0 <= gq1)) ? (s_acc[nj][2] * scale) : -INFINITY;
-                s_acc[nj][3] = (gq1 < T && gk1 < T && (!is_causal || gk1 <= gq1)) ? (s_acc[nj][3] * scale) : -INFINITY;
-                tmax0 = fmaxf(tmax0, fmaxf(s_acc[nj][0], s_acc[nj][1]));
-                tmax1 = fmaxf(tmax1, fmaxf(s_acc[nj][2], s_acc[nj][3]));
-            }
+        #pragma unroll
+        for (int nj = 0; nj < 4; ++nj) {
+            const uint32_t gk0 = key_base + uint32_t(nj) * 8u + (tid_grp << 1);
+            const uint32_t gk1 = gk0 + 1u;
+            s_acc[nj][0] = (gq0 < T && gk0 < T && (!is_causal || gk0 <= gq0)) ? (s_acc[nj][0] * scale) : -INFINITY;
+            s_acc[nj][1] = (gq0 < T && gk1 < T && (!is_causal || gk1 <= gq0)) ? (s_acc[nj][1] * scale) : -INFINITY;
+            s_acc[nj][2] = (gq1 < T && gk0 < T && (!is_causal || gk0 <= gq1)) ? (s_acc[nj][2] * scale) : -INFINITY;
+            s_acc[nj][3] = (gq1 < T && gk1 < T && (!is_causal || gk1 <= gq1)) ? (s_acc[nj][3] * scale) : -INFINITY;
+            tmax0 = fmaxf(tmax0, fmaxf(s_acc[nj][0], s_acc[nj][1]));
+            tmax1 = fmaxf(tmax1, fmaxf(s_acc[nj][2], s_acc[nj][3]));
         }
 
         tmax0 = fmaxf(tmax0, __shfl_xor_sync(0xffffffffu, tmax0, 2));
@@ -1347,11 +1334,8 @@ __global__ __launch_bounds__(128, 2) void flash_attn_bwd_tc_kernel(
     const uint32_t D = C / H;
     if (D != 64u) return;
 
-    const uint32_t pid       = blockIdx.y * gridDim.x + blockIdx.x;
-    const uint32_t kv_blk    = is_causal ? (pid / gridDim.y) : blockIdx.x;
-    const uint32_t bh        = is_causal ? (pid % gridDim.y) : blockIdx.y;
-    const uint32_t block_tok = kv_blk * 64u;
-
+    const uint32_t block_tok = blockIdx.x * 64u;
+    const uint32_t bh        = blockIdx.y;
     if (block_tok >= T || bh >= B * H) return;
 
     constexpr uint32_t FA_STRIDE = 72u; // 16B 对齐且 8-lane ldmatrix 零 Bank 冲突
@@ -1560,45 +1544,34 @@ __global__ __launch_bounds__(128, 2) void flash_attn_bwd_tc_kernel(
             const float s_total_scale = scale * inv_scale_k * inv_scale_q;
             uint32_t uds = 0u;
 
-            const bool full_valid = (gk1 < T) && (q_base + 32u <= T) && (!is_causal || block_tok + 63u <= q_base);
             #pragma unroll
             for (int nj = 0; nj < 4; ++nj) {
                 const uint32_t qc0 = uint32_t(nj) * 8u + (tid_grp << 1);
                 const uint32_t qc1 = qc0 + 1u;
+                const uint32_t gq0 = q_base + qc0;
+                const uint32_t gq1 = q_base + qc1;
                 const float lse0 = lse_s[qc0], dval0 = dval_s[qc0];
                 const float lse1 = lse_s[qc1], dval1 = dval_s[qc1];
 
-                float p00, p01, p10, p11;
-                if (full_valid) {
-                    p00 = expf(s_acc[nj][0] * s_total_scale - lse0);
-                    p01 = expf(s_acc[nj][1] * s_total_scale - lse1);
-                    p10 = expf(s_acc[nj][2] * s_total_scale - lse0);
-                    p11 = expf(s_acc[nj][3] * s_total_scale - lse1);
-                    ds_vals[nj][0] = scale * p00 * fmaf(dp_acc[nj][0], dp_unscale, -dval0);
-                    ds_vals[nj][1] = scale * p01 * fmaf(dp_acc[nj][1], dp_unscale, -dval1);
-                    ds_vals[nj][2] = scale * p10 * fmaf(dp_acc[nj][2], dp_unscale, -dval0);
-                    ds_vals[nj][3] = scale * p11 * fmaf(dp_acc[nj][3], dp_unscale, -dval1);
-                } else {
-                    const uint32_t gq0 = q_base + qc0;
-                    const uint32_t gq1 = q_base + qc1;
-                    const bool v00 = (gk0 < T) && (gq0 < T) && (!is_causal || gk0 <= gq0);
-                    const bool v01 = (gk0 < T) && (gq1 < T) && (!is_causal || gk0 <= gq1);
-                    const bool v10 = (gk1 < T) && (gq0 < T) && (!is_causal || gk1 <= gq0);
-                    const bool v11 = (gk1 < T) && (gq1 < T) && (!is_causal || gk1 <= gq1);
-                    p00 = v00 ? expf(s_acc[nj][0] * s_total_scale - lse0) : 0.0f;
-                    p01 = v01 ? expf(s_acc[nj][1] * s_total_scale - lse1) : 0.0f;
-                    p10 = v10 ? expf(s_acc[nj][2] * s_total_scale - lse0) : 0.0f;
-                    p11 = v11 ? expf(s_acc[nj][3] * s_total_scale - lse1) : 0.0f;
-                    ds_vals[nj][0] = v00 ? (scale * p00 * fmaf(dp_acc[nj][0], dp_unscale, -dval0)) : 0.0f;
-                    ds_vals[nj][1] = v01 ? (scale * p01 * fmaf(dp_acc[nj][1], dp_unscale, -dval1)) : 0.0f;
-                    ds_vals[nj][2] = v10 ? (scale * p10 * fmaf(dp_acc[nj][2], dp_unscale, -dval0)) : 0.0f;
-                    ds_vals[nj][3] = v11 ? (scale * p11 * fmaf(dp_acc[nj][3], dp_unscale, -dval1)) : 0.0f;
-                }
+                const bool v00 = (gk0 < T) && (gq0 < T) && (!is_causal || gk0 <= gq0);
+                const bool v01 = (gk0 < T) && (gq1 < T) && (!is_causal || gk0 <= gq1);
+                const bool v10 = (gk1 < T) && (gq0 < T) && (!is_causal || gk1 <= gq0);
+                const bool v11 = (gk1 < T) && (gq1 < T) && (!is_causal || gk1 <= gq1);
+
+                const float p00 = v00 ? expf(s_acc[nj][0] * s_total_scale - lse0) : 0.0f;
+                const float p01 = v01 ? expf(s_acc[nj][1] * s_total_scale - lse1) : 0.0f;
+                const float p10 = v10 ? expf(s_acc[nj][2] * s_total_scale - lse0) : 0.0f;
+                const float p11 = v11 ? expf(s_acc[nj][3] * s_total_scale - lse1) : 0.0f;
 
                 const __half2 hp0 = __floats2half2_rn(p00 * scale_p, p01 * scale_p);
                 const __half2 hp1 = __floats2half2_rn(p10 * scale_p, p11 * scale_p);
                 p_frag[nj][0] = *reinterpret_cast<const uint32_t*>(&hp0);
                 p_frag[nj][1] = *reinterpret_cast<const uint32_t*>(&hp1);
+
+                ds_vals[nj][0] = v00 ? (scale * p00 * fmaf(dp_acc[nj][0], dp_unscale, -dval0)) : 0.0f;
+                ds_vals[nj][1] = v01 ? (scale * p01 * fmaf(dp_acc[nj][1], dp_unscale, -dval1)) : 0.0f;
+                ds_vals[nj][2] = v10 ? (scale * p10 * fmaf(dp_acc[nj][2], dp_unscale, -dval0)) : 0.0f;
+                ds_vals[nj][3] = v11 ? (scale * p11 * fmaf(dp_acc[nj][3], dp_unscale, -dval1)) : 0.0f;
                 uds = max(uds, tc_f4_amax_bits(make_float4(ds_vals[nj][0], ds_vals[nj][1], ds_vals[nj][2], ds_vals[nj][3])));
             }
             #pragma unroll
