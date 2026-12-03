@@ -282,49 +282,6 @@ __global__ void rmsnorm_forward_kernel(
                       ((reinterpret_cast<uintptr_t>(out_row) & 15u) == 0u) &&
                       (!gamma || (reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u);
 
-    if (vec4 && (C >> 2) <= 256u) {
-        const uint32_t c4 = C >> 2;
-        const float4* x4 = reinterpret_cast<const float4*>(x_row);
-        float4* out4 = reinterpret_cast<float4*>(out_row);
-        float4 xv[8];
-        float sum_sq = 0.0f;
-        #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t i = lane + k * 32u;
-            if (i < c4) {
-                const float4 v = __ldg(&x4[i]);
-                xv[k] = v;
-                sum_sq = fmaf(v.x, v.x, sum_sq);
-                sum_sq = fmaf(v.y, v.y, sum_sq);
-                sum_sq = fmaf(v.z, v.z, sum_sq);
-                sum_sq = fmaf(v.w, v.w, sum_sq);
-            }
-        }
-        const float inv_rms = rsqrtf(warp_allreduce_sum(sum_sq) / float(C) + eps);
-        if (gamma) {
-            const float4* g4 = reinterpret_cast<const float4*>(gamma);
-            #pragma unroll
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                const uint32_t i = lane + k * 32u;
-                if (i < c4) {
-                    const float4 g = __ldg(&g4[i]);
-                    out4[i] = make_float4(xv[k].x * inv_rms * g.x, xv[k].y * inv_rms * g.y,
-                                          xv[k].z * inv_rms * g.z, xv[k].w * inv_rms * g.w);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (uint32_t k = 0u; k < 8u; ++k) {
-                const uint32_t i = lane + k * 32u;
-                if (i < c4) {
-                    out4[i] = make_float4(xv[k].x * inv_rms, xv[k].y * inv_rms,
-                                          xv[k].z * inv_rms, xv[k].w * inv_rms);
-                }
-            }
-        }
-        return;
-    }
-
     float sum_sq = 0.0f;
     if (vec4) {
         uint32_t c4 = C >> 2;
@@ -485,86 +442,6 @@ __global__ void rmsnorm_backward_kernel(
                       ((reinterpret_cast<uintptr_t>(dy_row) & 15u) == 0u) &&
                       (!gamma || (reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u) &&
                       (!dx || (reinterpret_cast<uintptr_t>(dx + size_t(row) * C) & 15u) == 0u);
-
-    if (vec4 && (C >> 2) <= 256u) {
-        const uint32_t c4 = C >> 2;
-        const float4* x4 = reinterpret_cast<const float4*>(x_row);
-        float4 xv[8];
-        float sum_sq = 0.0f;
-        #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t i = lane + k * 32u;
-            if (i < c4) {
-                const float4 v = __ldg(&x4[i]);
-                xv[k] = v;
-                sum_sq = fmaf(v.x, v.x, sum_sq);
-                sum_sq = fmaf(v.y, v.y, sum_sq);
-                sum_sq = fmaf(v.z, v.z, sum_sq);
-                sum_sq = fmaf(v.w, v.w, sum_sq);
-            }
-        }
-        const float inv_rms = rsqrtf(warp_allreduce_sum(sum_sq) / float(C) + eps);
-        if (inv_rms_out && lane == 0u) inv_rms_out[row] = inv_rms;
-        if (!dx) return;
-
-        const float4* dy4 = reinterpret_cast<const float4*>(dy_row);
-        const float4* g4 = reinterpret_cast<const float4*>(gamma);
-        float4 dyv[8];
-        float sum_dot = 0.0f;
-        #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t i = lane + k * 32u;
-            if (i < c4) {
-                const float4 v = xv[k];
-                const float4 dy = __ldg(&dy4[i]);
-                dyv[k] = dy;
-                if (gamma) {
-                    const float4 g = __ldg(&g4[i]);
-                    sum_dot = fmaf(dy.x * g.x, v.x * inv_rms, sum_dot);
-                    sum_dot = fmaf(dy.y * g.y, v.y * inv_rms, sum_dot);
-                    sum_dot = fmaf(dy.z * g.z, v.z * inv_rms, sum_dot);
-                    sum_dot = fmaf(dy.w * g.w, v.w * inv_rms, sum_dot);
-                } else {
-                    sum_dot = fmaf(dy.x, v.x * inv_rms, sum_dot);
-                    sum_dot = fmaf(dy.y, v.y * inv_rms, sum_dot);
-                    sum_dot = fmaf(dy.z, v.z * inv_rms, sum_dot);
-                    sum_dot = fmaf(dy.w, v.w * inv_rms, sum_dot);
-                }
-            }
-        }
-
-        const float mean_dot = warp_allreduce_sum(sum_dot) / float(C);
-        float4* dx4 = reinterpret_cast<float4*>(dx + size_t(row) * C);
-        #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            const uint32_t i = lane + k * 32u;
-            if (i < c4) {
-                const float4 v = xv[k];
-                const float4 dy = dyv[k];
-                float4 res;
-                if (gamma) {
-                    const float4 g = __ldg(&g4[i]);
-                    res = make_float4(
-                        inv_rms * (dy.x * g.x - (v.x * inv_rms) * mean_dot),
-                        inv_rms * (dy.y * g.y - (v.y * inv_rms) * mean_dot),
-                        inv_rms * (dy.z * g.z - (v.z * inv_rms) * mean_dot),
-                        inv_rms * (dy.w * g.w - (v.w * inv_rms) * mean_dot));
-                } else {
-                    res = make_float4(
-                        inv_rms * (dy.x - (v.x * inv_rms) * mean_dot),
-                        inv_rms * (dy.y - (v.y * inv_rms) * mean_dot),
-                        inv_rms * (dy.z - (v.z * inv_rms) * mean_dot),
-                        inv_rms * (dy.w - (v.w * inv_rms) * mean_dot));
-                }
-                if (accumulate) {
-                    const float4 prev = dx4[i];
-                    res = make_float4(prev.x + res.x, prev.y + res.y, prev.z + res.z, prev.w + res.w);
-                }
-                dx4[i] = res;
-            }
-        }
-        return;
-    }
 
     float sum_sq = 0.0f;
     if (vec4) {
@@ -822,8 +699,7 @@ __global__ __launch_bounds__(128, 3) void flash_attn_fwd_tc_kernel(
     const uint32_t D = C / H;
     if (D != 64u) return;
 
-    const uint32_t q_blk      = is_causal ? ((gridDim.x - 1u) - blockIdx.x) : blockIdx.x;
-    const uint32_t query_base = q_blk * 64u;
+    const uint32_t query_base = blockIdx.x * 64u;
     const uint32_t bh         = blockIdx.y;
     if (query_base >= T || bh >= B * H) return;
 
