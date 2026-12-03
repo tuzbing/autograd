@@ -3329,42 +3329,31 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
     uint32_t eps_bits, uint32_t q_bthd
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
-    constexpr uint32_t BM        = 128u;
-    constexpr uint32_t BN        = 128u;
-    constexpr uint32_t BK        = 16u;
-    constexpr uint32_t AS_STRIDE = 24u;
-    constexpr uint32_t BS_STRIDE = 136u;
-    constexpr uint32_t STAGE_A_U16 = BM * AS_STRIDE;
-    constexpr uint32_t STAGE_B_U16 = BK * BS_STRIDE;
-    constexpr uint32_t A_STS_STEP  = 2u * 64u * AS_STRIDE;
-    constexpr uint32_t B_STS_STEP  = 2u * 8u * BS_STRIDE;
-    constexpr uint32_t EPI_STRIDE  = 136u; 
+    using Ops                  = TcSm75Ops<128u, 128u, false, false>;           // <--- 修改：直接复用零溢出 TcSm75Ops
+    constexpr uint32_t BM      = 128u;
+    constexpr uint32_t BN      = 128u;
+    constexpr uint32_t BK      = 16u;
+    constexpr uint32_t STAGE_A = Ops::STAGE_A_U16;
+    constexpr uint32_t STAGE_B = Ops::STAGE_B_U16;
 
-    const uint32_t proj_id = blockIdx.z;
-    const uint32_t N = B * T;
-    if (proj_id >= 3u || H == 0u || C == 0u || (C % H) != 0u) return;
+    if (blockIdx.z >= 3u || H == 0u || C == 0u || (C % H) != 0u) return;
 
-    uint32_t pid_m, pid_n;
-    gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, (1u << 5) | 8u, pid_m, pid_n);
-    const uint32_t block_m = pid_m * BM;
-    const uint32_t block_n = pid_n * BN;
-    if (block_m >= N || block_n >= C) return;
-
-    union SmemStorage {
-        struct {
-            uint16_t As[2][STAGE_A_U16];
-            uint16_t Bs[2][STAGE_B_U16];
-        } ab;
-        float epi[32][EPI_STRIDE];
-    };
-    __shared__ alignas(16) SmemStorage smem;
+    __shared__ alignas(16) uint16_t smem_ab[2u * (STAGE_A + STAGE_B)];          // <--- 修改：20,992 B，尾声复用作对偶交换缓冲
     __shared__ float inv_rms_s[BM];
     __shared__ uint32_t s_max_u[16];
 
     float acc[4][4][4]   = {0.0f};
     uint32_t scale_state = 0x7fff7f7fu;
 
-    {
+    {                                                                           // <--- 修改：限制坐标与指针作用域，避免跨 K 循环驻留
+        const uint32_t proj_id = blockIdx.z;
+        const uint32_t N       = B * T;
+        uint32_t pid_m, pid_n;
+        gemm_swizzle_cta<8u>(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, pid_m, pid_n); // <--- 修改：恢复 Run 12 的 GROUP_M=8 Swizzle
+        const uint32_t block_m = pid_m * BM;
+        const uint32_t block_n = pid_n * BN;
+        if (block_m >= N || block_n >= C) return;
+
         const float* W         = (proj_id == 0u) ? wq : ((proj_id == 1u) ? wk : wv);
         const uint32_t tid     = threadIdx.x;
         const uint32_t warp_id = tid >> 5;
@@ -3400,186 +3389,67 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
         }
         __syncthreads();
 
-        const float rms0           = inv_rms_s[tid >> 2];
-        const float rms1           = inv_rms_s[(tid >> 2) + 64u];
         const uint32_t warp_m_base = (warp_id >> 2) * 64u;
         const uint32_t warp_n_base = (warp_id & 3u) * 32u;
-        const uint32_t smem_u32    = static_cast<uint32_t>(__cvta_generic_to_shared(&smem.ab.As[0][0]));
-        const uint32_t a_sts_base  = smem_u32 + 2u * ((tid >> 2) * AS_STRIDE + ((tid & 3u) << 2));
-        const uint32_t b_sts_base  = smem_u32 + 2u * (2u * STAGE_A_U16 + (tid >> 5) * BS_STRIDE + ((tid & 31u) << 2));
-        const uint32_t a_lds_base  = smem_u32 + 2u * ((warp_m_base + lane) * AS_STRIDE);
-        const uint32_t b_lds_base  = smem_u32 + 2u * (2u * STAGE_A_U16 + (lane & 7u) * BS_STRIDE + warp_n_base + (lane & 24u));
+        const uint32_t smem_u32    = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ab));
+        const uint32_t a_sts_base  = smem_u32 + 2u * ((tid >> 2) * Ops::AS_STRIDE + ((tid & 3u) << 2));
+        const uint32_t b_sts_base  = smem_u32 + 2u * (2u * STAGE_A + (tid >> 5) * Ops::BS_STRIDE + ((tid & 31u) << 2));
+        const uint32_t a_lds_base  = smem_u32 + 2u * ((warp_m_base + lane) * Ops::AS_STRIDE);
+        const uint32_t b_lds_base  = smem_u32 + 2u * (2u * STAGE_A + (lane & 7u) * Ops::BS_STRIDE + warp_n_base + (lane & 24u));
         const bool full_tile       = vec_x && vec_w && (block_m + BM <= N) && (block_n + BN <= C) && ((C & 15u) == 0u);
 
-        float4 ldg_a[2], ldg_b[2];
-
-        auto scale_f4 = [](const float4& v, float s) -> float4 {
-            return make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
-        };
-
-        auto write_ab_smem = [&](uint32_t ws, float scale_a, float scale_b) {
-            const uint32_t as_w = a_sts_base + ws * (2u * STAGE_A_U16);
-            const uint32_t bs_w = b_sts_base + ws * (2u * STAGE_B_U16);
-            #pragma unroll
-            for (uint32_t it = 0u; it < 2u; ++it) {
-                tc_sts_v2(as_w + it * A_STS_STEP, tc_pack_half4(ldg_a[it], scale_a));
-                tc_sts_v2(bs_w + it * B_STS_STEP, tc_pack_half4(ldg_b[it], scale_b));
-            }
-        };
-
-        auto pack_and_store_smem = [&](uint32_t ws, bool is_init) {
-            const uint32_t ua = max(tc_f4_amax_bits(ldg_a[0]), tc_f4_amax_bits(ldg_a[1]));
-            const uint32_t ub = max(tc_f4_amax_bits(ldg_b[0]), tc_f4_amax_bits(ldg_b[1]));
-            float scale_a, scale_b;
-            uint32_t thresh_a, thresh_b;
-            if (is_init) {
-                (void)tc_update_scale_state<8u>(scale_state, ua, ub, s_max_u, warp_id, lane);
-                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
-                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
-                write_ab_smem(ws, scale_a, scale_b);
-                __syncthreads();
-            } else {
-                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
-                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
-                write_ab_smem(ws, scale_a, scale_b);
-                if (__syncthreads_or((ua > thresh_a) || (ub > thresh_b))) {
-                    tc_recalibrate_state<8u>(scale_state, acc, ua, ub, s_max_u, warp_id, lane);
-                    tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
-                    tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
-                    write_ab_smem(ws, scale_a, scale_b);
-                    __syncthreads();
-                }
-            }
-        };
-
-        auto compute_stage = [&](uint32_t rs) {
-            constexpr uint32_t A_MP_BYTES = 2u * 32u * AS_STRIDE;
-            constexpr uint32_t A_KS_BYTES = 2u * 8u;
-            constexpr uint32_t B_KS_BYTES = 2u * 8u * BS_STRIDE;
-            const uint32_t as_r = a_lds_base + rs * (2u * STAGE_A_U16);
-            const uint32_t bs_r = b_lds_base + rs * (2u * STAGE_B_U16);
-
-            uint32_t fb0[4], fb1[4], fa[4];
-            tc_ldmatrix_x4_trans_addr(fb0, bs_r);
-            tc_ldmatrix_x4_addr(fa, as_r);
-            tc_ldmatrix_x4_trans_addr(fb1, bs_r + B_KS_BYTES);
-            #pragma unroll
-            for (int ms = 0; ms < 2; ++ms)
-                #pragma unroll
-                for (int nj = 0; nj < 4; ++nj)
-                    tc_mma_m16n8k8(acc[ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb0[nj]);
-
-            tc_ldmatrix_x4_addr(fa, as_r + A_MP_BYTES);
-            #pragma unroll
-            for (int ms = 0; ms < 2; ++ms)
-                #pragma unroll
-                for (int nj = 0; nj < 4; ++nj)
-                    tc_mma_m16n8k8(acc[2 + ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb0[nj]);
-
-            tc_ldmatrix_x4_addr(fa, as_r + A_KS_BYTES);
-            #pragma unroll
-            for (int ms = 0; ms < 2; ++ms)
-                #pragma unroll
-                for (int nj = 0; nj < 4; ++nj)
-                    tc_mma_m16n8k8(acc[ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb1[nj]);
-
-            tc_ldmatrix_x4_addr(fa, as_r + A_MP_BYTES + A_KS_BYTES);
-            #pragma unroll
-            for (int ms = 0; ms < 2; ++ms)
-                #pragma unroll
-                for (int nj = 0; nj < 4; ++nj)
-                    tc_mma_m16n8k8(acc[2 + ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb1[nj]);
-        };
-
         if (full_tile) {
-            const size_t a_it_step = size_t(64u) * C;
-            const size_t b_it_step = size_t(8u) * C;
+            float4 ldg_a[2], ldg_b[2];
             const float* a_ptr = x + size_t(block_m + (tid >> 2)) * C + ((tid & 3u) << 2);
             const float* b_ptr = W + size_t(tid >> 5) * C + block_n + ((tid & 31u) << 2);
+            uint32_t rem = C >> 4;
 
-            ldg_a[0] = scale_f4(__ldg(reinterpret_cast<const float4*>(a_ptr)), rms0);
-            ldg_a[1] = scale_f4(__ldg(reinterpret_cast<const float4*>(a_ptr + a_it_step)), rms1);
-            ldg_b[0] = __ldg(reinterpret_cast<const float4*>(b_ptr));
-            ldg_b[1] = __ldg(reinterpret_cast<const float4*>(b_ptr + b_it_step));
-            a_ptr += BK;
-            b_ptr += 2u * b_it_step;
-            pack_and_store_smem(0u, true);
+            Ops::fetch_next_ab(a_ptr, b_ptr, N, C, C, ldg_a, ldg_b);
+            {
+                const float s0 = inv_rms_s[threadIdx.x >> 2];
+                const float s1 = inv_rms_s[(threadIdx.x >> 2) + 64u];
+                ldg_a[0] = make_float4(ldg_a[0].x * s0, ldg_a[0].y * s0, ldg_a[0].z * s0, ldg_a[0].w * s0);
+                ldg_a[1] = make_float4(ldg_a[1].x * s1, ldg_a[1].y * s1, ldg_a[1].z * s1, ldg_a[1].w * s1);
+            }
+            Ops::pack_and_store_smem(0u, true, a_sts_base, b_sts_base, ldg_a, ldg_b, scale_state, acc, s_max_u);
 
             uint32_t stg = 0u;
-            for (uint32_t rem = C >> 4; rem > 0u; --rem) {
+            for (; rem > 0u; --rem) {
                 const bool has_next = (rem > 1u);
+                if (has_next) Ops::fetch_next_ab(a_ptr, b_ptr, N, C, C, ldg_a, ldg_b); // <--- 修改：纯异步预取，不提前消费阻塞 HMMA
+                Ops::compute_stage(stg, a_lds_base, b_lds_base, acc);
                 if (has_next) {
-                    ldg_a[0] = scale_f4(__ldg(reinterpret_cast<const float4*>(a_ptr)), rms0);
-                    ldg_a[1] = scale_f4(__ldg(reinterpret_cast<const float4*>(a_ptr + a_it_step)), rms1);
-                    ldg_b[0] = __ldg(reinterpret_cast<const float4*>(b_ptr));
-                    ldg_b[1] = __ldg(reinterpret_cast<const float4*>(b_ptr + b_it_step));
-                    a_ptr += BK;
-                    b_ptr += 2u * b_it_step;
-                }
-                compute_stage(stg);
-                if (has_next) {
+                    const float s0 = inv_rms_s[threadIdx.x >> 2];               // <--- 修改：在 HMMA 寄存器释放后再读取缩放
+                    const float s1 = inv_rms_s[(threadIdx.x >> 2) + 64u];
+                    ldg_a[0] = make_float4(ldg_a[0].x * s0, ldg_a[0].y * s0, ldg_a[0].z * s0, ldg_a[0].w * s0);
+                    ldg_a[1] = make_float4(ldg_a[1].x * s1, ldg_a[1].y * s1, ldg_a[1].z * s1, ldg_a[1].w * s1);
                     stg ^= 1u;
-                    pack_and_store_smem(stg, false);
+                    Ops::pack_and_store_smem(stg, false, a_sts_base, b_sts_base, ldg_a, ldg_b, scale_state, acc, s_max_u);
                 }
             }
         } else {
-            auto load_ab_slow = [&](uint32_t kt) {
-                const uint32_t gk_a = kt + ((tid & 3u) << 2);
-                const uint32_t gn_b = block_n + ((tid & 31u) << 2);
-                #pragma unroll
-                for (uint32_t it = 0u; it < 2u; ++it) {
-                    const uint32_t gm = block_m + (tid >> 2) + it * 64u;
-                    const float s = (it == 0u) ? rms0 : rms1;
-                    if (gm < N) {
-                        const size_t base = size_t(gm) * C;
-                        if (vec_x && gk_a + 4u <= C) {
-                            ldg_a[it] = scale_f4(__ldg(reinterpret_cast<const float4*>(x + base + gk_a)), s);
-                        } else {
-                            ldg_a[it] = make_float4(
-                                (gk_a + 0u < C) ? (x[base + gk_a + 0u] * s) : 0.0f,
-                                (gk_a + 1u < C) ? (x[base + gk_a + 1u] * s) : 0.0f,
-                                (gk_a + 2u < C) ? (x[base + gk_a + 2u] * s) : 0.0f,
-                                (gk_a + 3u < C) ? (x[base + gk_a + 3u] * s) : 0.0f);
-                        }
-                    } else {
-                        ldg_a[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    }
-
-                    const uint32_t gk_b = kt + (tid >> 5) + it * 8u;
-                    if (gk_b < C) {
-                        const size_t base = size_t(gk_b) * C;
-                        if (vec_w && gn_b + 4u <= C) {
-                            ldg_b[it] = __ldg(reinterpret_cast<const float4*>(W + base + gn_b));
-                        } else {
-                            ldg_b[it] = make_float4(
-                                (gn_b + 0u < C) ? W[base + gn_b + 0u] : 0.0f,
-                                (gn_b + 1u < C) ? W[base + gn_b + 1u] : 0.0f,
-                                (gn_b + 2u < C) ? W[base + gn_b + 2u] : 0.0f,
-                                (gn_b + 3u < C) ? W[base + gn_b + 3u] : 0.0f);
-                        }
-                    } else {
-                        ldg_b[it] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    }
+            for (uint32_t kt = 0u; kt < C; kt += BK) {                          // <--- 修改：边界慢路径同步单级，省去 16 个跨期寄存器
+                {
+                    float4 ldg_a[2], ldg_b[2];
+                    Ops::load_ab_slow(kt, C, block_m, block_n, x, W, N, C, C, vec_x, vec_w, ldg_a, ldg_b);
+                    const float s0 = inv_rms_s[threadIdx.x >> 2];
+                    const float s1 = inv_rms_s[(threadIdx.x >> 2) + 64u];
+                    ldg_a[0] = make_float4(ldg_a[0].x * s0, ldg_a[0].y * s0, ldg_a[0].z * s0, ldg_a[0].w * s0);
+                    ldg_a[1] = make_float4(ldg_a[1].x * s1, ldg_a[1].y * s1, ldg_a[1].z * s1, ldg_a[1].w * s1);
+                    Ops::pack_and_store_smem(0u, kt == 0u, a_sts_base, b_sts_base, ldg_a, ldg_b, scale_state, acc, s_max_u);
                 }
-            };
-
-            load_ab_slow(0u);
-            pack_and_store_smem(0u, true);
-
-            uint32_t stg = 0u;
-            for (uint32_t kt = 0u; kt < C; kt += BK) {
-                const uint32_t next_kt = kt + BK;
-                const bool has_next = (next_kt < C);
-                if (has_next) load_ab_slow(next_kt);
-                compute_stage(stg);
-                if (has_next) {
-                    stg ^= 1u;
-                    pack_and_store_smem(stg, false);
-                }
+                Ops::compute_stage(0u, a_lds_base, b_lds_base, acc);
+                __syncthreads();
             }
         }
     }
 
+    uint32_t pid_m, pid_n;                                                      // <--- 修改：主循环后轻量重算坐标
+    gemm_swizzle_cta<8u>(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, pid_m, pid_n);
+    const uint32_t proj_id     = blockIdx.z;
+    const uint32_t N           = B * T;
+    const uint32_t block_m     = pid_m * BM;
+    const uint32_t block_n     = pid_n * BN;
     const uint32_t tid_epi     = threadIdx.x;
     const uint32_t warp_id     = tid_epi >> 5;
     const uint32_t lane        = tid_epi & 31u;
@@ -3593,6 +3463,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
     const float* bias          = (proj_id == 0u) ? bq : ((proj_id == 1u) ? bk : bv);
     float* dst                 = (proj_id == 0u) ? q_out : ((proj_id == 1u) ? k_out : v_out);
     const bool write_bhtd      = (proj_id != 0u) || (q_bthd == 0u);
+    const bool dst_align8      = ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
     const uint32_t gid         = lane >> 2;
     const uint32_t tid_grp     = lane & 3u;
 
@@ -3615,66 +3486,57 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
         }
     }
 
-    if (D == 64u) {
-        const bool do_rope       = (proj_id < 2u) && (rope_cos != nullptr) && (rope_sin != nullptr);
-        const uint32_t wm_epi    = (warp_id >> 2) * 16u;
-        const uint32_t col_local = lane * 4u;
-        const uint32_t col_out   = block_n + col_local;
-        const uint32_t head_loc  = lane >> 4;
-        const uint32_t half_hi   = (lane >> 3) & 1u;
-        const uint32_t j4        = (lane & 7u) * 4u;
-        const uint32_t h_idx     = (block_n >> 6) + head_loc;
+    if ((D == 64u) && (proj_id < 2u) && (rope_cos != nullptr) && (rope_sin != nullptr)) { // <--- 修改：tid^32 对偶 float2 零溢出融合 RoPE
+        float2 (*rope_s)[4][256] = reinterpret_cast<float2 (*)[4][256]>(smem_ab);
+        const uint32_t h_idx     = (block_n >> 6) + ((warp_id >> 1) & 1u);
+        const bool half_hi       = (warp_id & 1u) != 0u;
+        const uint32_t d_half    = half_hi ? 32u : 0u;
 
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             __syncthreads();
             #pragma unroll
             for (int rh = 0; rh < 2; ++rh) {
-                const uint32_t r_s = wm_epi + uint32_t(rh) * 8u + gid;
-                const int rb       = rh * 2;
+                const int rb = rh * 2;
                 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
-                    const uint32_t c_s = warp_n_base + uint32_t(nj) * 8u + (tid_grp << 1);
-                    *reinterpret_cast<float2*>(&smem.epi[r_s][c_s]) = make_float2(
+                    rope_s[rh][nj][tid_epi] = make_float2(
                         fmaf(acc[mi][nj][rb],     final_inv, bias_reg[nj].x),
                         fmaf(acc[mi][nj][rb + 1], final_inv, bias_reg[nj].y));
                 }
             }
             __syncthreads();
 
-            if (col_out < C) {
+            if (h_idx < H) {
                 #pragma unroll
-                for (uint32_t iter = 0u; iter < 4u; ++iter) {
-                    const uint32_t r_s = (warp_id << 2) + iter;
-                    const uint32_t row = block_m + warp_m_base + uint32_t(mi) * 16u + (r_s & 15u);
-                    if (row >= N) continue;
-
-                    const uint32_t b_idx = row / T;
-                    const uint32_t t_idx = row - b_idx * T;
-                    float4 out4;
-                    if (do_rope) {
-                        const float4 v0 = *reinterpret_cast<const float4*>(&smem.epi[r_s][head_loc * 64u + j4]);
-                        const float4 v1 = *reinterpret_cast<const float4*>(&smem.epi[r_s][head_loc * 64u + 32u + j4]);
-                        const size_t r_off = size_t(t_idx) * 32u + j4;
-                        const float4 c4 = fa_load_f4(rope_cos + r_off);
-                        const float4 s4 = fa_load_f4(rope_sin + r_off);
-                        out4 = half_hi
-                            ? make_float4(fmaf(-v0.x, s4.x, v1.x * c4.x),
-                                          fmaf(-v0.y, s4.y, v1.y * c4.y),
-                                          fmaf(-v0.z, s4.z, v1.z * c4.z),
-                                          fmaf(-v0.w, s4.w, v1.w * c4.w))
-                            : make_float4(fmaf(v0.x, c4.x, v1.x * s4.x),
-                                          fmaf(v0.y, c4.y, v1.y * s4.y),
-                                          fmaf(v0.z, c4.z, v1.z * s4.z),
-                                          fmaf(v0.w, c4.w, v1.w * s4.w));
-                    } else {
-                        out4 = *reinterpret_cast<const float4*>(&smem.epi[r_s][col_local]);
-                    }
-
-                    if (write_bhtd) {
-                        fa_store_f4(dst + ((size_t(b_idx) * H + h_idx) * T + t_idx) * 64u + (col_local & 63u), out4);
-                    } else {
-                        fa_store_f4(dst + size_t(row) * C + col_out, out4);
+                for (int rh = 0; rh < 2; ++rh) {
+                    const uint32_t row = block_m + warp_m_base + uint32_t(mi) * 16u + gid + uint32_t(rh) * 8u;
+                    if (row < N) {
+                        const uint32_t b_idx = row / T;
+                        const uint32_t t_idx = row - b_idx * T;
+                        const size_t dst_row = write_bhtd
+                            ? (((size_t(b_idx) * H + h_idx) * T + t_idx) * 64u + d_half)
+                            : (size_t(row) * C + h_idx * 64u + d_half);
+                        #pragma unroll
+                        for (int nj = 0; nj < 4; ++nj) {
+                            const uint32_t j   = uint32_t(nj) * 8u + (tid_grp << 1);
+                            const float2 my    = rope_s[rh][nj][tid_epi];
+                            const float2 other = rope_s[rh][nj][tid_epi ^ 32u];
+                            const size_t r_off = size_t(t_idx) * 32u + j;
+                            const float c0     = __ldg(&rope_cos[r_off]);
+                            const float c1     = __ldg(&rope_cos[r_off + 1u]);
+                            const float s0     = __ldg(&rope_sin[r_off]);
+                            const float s1     = __ldg(&rope_sin[r_off + 1u]);
+                            const float2 out2  = half_hi
+                                ? make_float2(fmaf(-other.x, s0, my.x * c0), fmaf(-other.y, s1, my.y * c1))
+                                : make_float2(fmaf(my.x, c0, other.x * s0),  fmaf(my.y, c1, other.y * s1));
+                            if (dst_align8) {
+                                *reinterpret_cast<float2*>(dst + dst_row + j) = out2;
+                            } else {
+                                dst[dst_row + j]      = out2.x;
+                                dst[dst_row + j + 1u] = out2.y;
+                            }
+                        }
                     }
                 }
             }
@@ -3682,57 +3544,56 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
         return;
     }
 
-// D != 64 通用兜底路径
-    const bool dst_align8 = ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
-    const bool vec_bhtd   = dst_align8 && ((D & 1u) == 0u);
-    const bool vec_btc    = dst_align8 && ((C & 1u) == 0u);
+    const bool vec_bhtd = dst_align8 && ((D & 1u) == 0u);
+    const bool vec_btc  = dst_align8 && ((C & 1u) == 0u);
 
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
         #pragma unroll
         for (int rh = 0; rh < 2; ++rh) {
             const uint32_t row = block_m + warp_m_base + uint32_t(mi) * 16u + gid + uint32_t(rh) * 8u;
-            if (row >= N) continue;
-            const uint32_t b_idx = row / T;
-            const uint32_t t_idx = row - b_idx * T;
-            const int rb = rh * 2;
-
-            #pragma unroll
-            for (int nj = 0; nj < 4; ++nj) {
-                const uint32_t col_base = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_grp << 1);
-                if (col_base >= C) continue;
-                const float2 v2 = make_float2(
-                    fmaf(acc[mi][nj][rb],     final_inv, bias_reg[nj].x),
-                    fmaf(acc[mi][nj][rb + 1], final_inv, bias_reg[nj].y));
-
-                if (write_bhtd) {
-                    if (vec_bhtd && col_base + 2u <= C) {
-                        const uint32_t h_idx = col_base / D;
-                        const uint32_t d_idx = col_base - h_idx * D;
-                        *reinterpret_cast<float2*>(dst + ((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx) = v2;
-                    } else {
-                        const float vs[2] = {v2.x, v2.y};
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            const uint32_t col = col_base + j;
-                            if (col < C) {
-                                const uint32_t h_idx = col / D;
-                                const uint32_t d_idx = col - h_idx * D;
-                                dst[((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx] = vs[j];
+            if (row < N) {
+                const uint32_t b_idx = row / T;
+                const uint32_t t_idx = row - b_idx * T;
+                const int rb = rh * 2;
+                #pragma unroll
+                for (int nj = 0; nj < 4; ++nj) {
+                    const uint32_t col_base = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_grp << 1);
+                    if (col_base < C) {
+                        const float2 v2 = make_float2(
+                            fmaf(acc[mi][nj][rb],     final_inv, bias_reg[nj].x),
+                            fmaf(acc[mi][nj][rb + 1], final_inv, bias_reg[nj].y));
+                        if (write_bhtd) {
+                            if (vec_bhtd && col_base + 2u <= C) {
+                                const uint32_t h_idx = (D == 64u) ? (col_base >> 6) : (col_base / D); // <--- 修改：D=64 时移位替代除法
+                                const uint32_t d_idx = (D == 64u) ? (col_base & 63u) : (col_base - h_idx * D);
+                                *reinterpret_cast<float2*>(dst + ((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx) = v2;
+                            } else {
+                                const float vs[2] = {v2.x, v2.y};
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 2u; ++j) {
+                                    const uint32_t col = col_base + j;
+                                    if (col < C) {
+                                        const uint32_t h_idx = col / D;
+                                        const uint32_t d_idx = col - h_idx * D;
+                                        dst[((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx] = vs[j];
+                                    }
+                                }
+                            }
+                        } else if (vec_btc && col_base + 2u <= C) {
+                            *reinterpret_cast<float2*>(dst + size_t(row) * C + col_base) = v2;
+                        } else {
+                            const float vs[2] = {v2.x, v2.y};
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 2u; ++j) {
+                                if (col_base + j < C) dst[size_t(row) * C + col_base + j] = vs[j];
                             }
                         }
-                    }
-                } else if (vec_btc && col_base + 2u <= C) {
-                    *reinterpret_cast<float2*>(dst + size_t(row) * C + col_base) = v2;
-                } else {
-                    const float vs[2] = {v2.x, v2.y};
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 2u; ++j) {
-                        if (col_base + j < C) dst[size_t(row) * C + col_base + j] = vs[j];
                     }
                 }
             }
         }
+        if (mi < 3) asm volatile("bar.warp.sync 0xffffffff;\n" ::: "memory");   // <--- 新增：阻止跨 mi 寄存器提升溢出
     }
 #else
     (void)x; (void)wq; (void)bq; (void)wk; (void)bk; (void)wv; (void)bv;

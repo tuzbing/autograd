@@ -25,6 +25,7 @@ else:
             arch = os.environ.get("CUDA_ARCH", "native")
             subprocess.check_call([
                 "nvcc", "-O3", "-std=c++17", "--use_fast_math", f"-arch={arch}",
+                "-Xptxas=-v",
                 "--shared", "-Xcompiler", "-fPIC",
                 f"-I{pybind11.get_include()}",
                 f"-I{subprocess.check_output(['python3-config', '--includes']).decode().split()[0][2:]}",

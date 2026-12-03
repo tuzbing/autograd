@@ -1256,14 +1256,6 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
     // ==================== __CUDA_ARCH__ < 800 (Tesla T4) CUTLASS BMxBNx8 标准双缓冲实现 ====================
     static_assert((BM == 128u || BM == 64u) && (BN == 128u || BN == 64u) && BK == 16u, "T4 tile spec");
     if (M == 0u || N == 0u || K == 0u) return;
-    #if __CUDA_ARCH__ >= 750
-    if constexpr (BM != 128u || BN != 128u) {
-        if (((flags >> 17) & 1u) != 0u) {
-            cuda_tc_fp16_sm75_impl<BM, BN, A_TRANS, B_TRANS, FUSED_ADD>(A, B, res, bias, C_out, M, N, K, flags, out_bf16);
-            return;
-        }
-    }
-    #endif
 
     constexpr uint32_t BK_T4        = 8u;                                   
     constexpr uint32_t WARPS_M      = BM / 32u;
