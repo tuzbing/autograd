@@ -3334,6 +3334,11 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
     constexpr uint32_t BK        = 16u;
     constexpr uint32_t AS_STRIDE = 24u;
     constexpr uint32_t BS_STRIDE = 136u;
+    constexpr uint32_t STAGE_A_U16 = BM * AS_STRIDE;
+    constexpr uint32_t STAGE_B_U16 = BK * BS_STRIDE;
+    constexpr uint32_t A_STS_STEP  = 2u * 64u * AS_STRIDE;
+    constexpr uint32_t B_STS_STEP  = 2u * 8u * BS_STRIDE;
+    constexpr uint32_t EPI_STRIDE  = 136u; 
 
     const uint32_t proj_id = blockIdx.z;
     const uint32_t N = B * T;
@@ -3430,7 +3435,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
             if (is_init) {
                 (void)tc_update_scale_state<8u>(scale_state, ua, ub, s_max_u, warp_id, lane);
                 tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>(scale_state & 0xffu)), scale_a, thresh_a);
-                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_a == scale_a ? scale_b : scale_b, thresh_b);
+                tc_decode_scale_thresh(static_cast<int>(static_cast<int8_t>((scale_state >> 8) & 0xffu)), scale_b, thresh_b);
                 write_ab_smem(ws, scale_a, scale_b);
                 __syncthreads();
             } else {
