@@ -265,7 +265,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 	for suffix, bm, bn, bk, threads, math_warps, regs_est in candidates:
 		if suffix and (M < 32 or N < 32) and (M < bm and N < bn):
 			continue
-		use_tc_cand = bool(suffix and use_tc)
+		use_tc_cand = bool(suffix == "128_" and use_tc)
 		if suffix and arch < 80 and not use_tc_cand:
 			bk = 8
 		grid_m = max(1, (M + bm - 1) // bm)
