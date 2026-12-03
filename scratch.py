@@ -711,11 +711,13 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				H = act.op.op.n_head
 				D = C // H
 
-				bwd = pack_slots([
-					# FlashAttention recompute
+				fla_slots = [
 					('fa_k', (B, H, T, D), x.dtype),
 					('fa_v', (B, H, T, D), x.dtype),
-				])
+				]
+				if x.device == "cuda" and use_fp16_gemm:
+					fla_slots.append(('fa_xnorm', (B, T, C), x.dtype))
+				bwd = pack_slots(fla_slots)
 			elif act.op is not None and type(act.op.op).__name__ == "FusedRMSNormGQAOp":
 				B, T, C = x.shape
 				H, HKV = act.op.op.n_head, act.op.op.n_kv_head
