@@ -227,8 +227,7 @@ def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64, el
 
 
 def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_info=1,
-						 *, max_ws_splits=1, fused_linear_add=False, use_fp16_gemm=False,
-						 prequant_fp16=False, ldc=None):
+						 *, max_ws_splits=1, fused_linear_add=False, use_fp16_gemm=False, prequant_fp16=False, ldc=None):
 	if a_transpose and b_transpose:
 		raise ValueError("cuda_sgemm does not support TT layout")
 	if isinstance(device_info, tuple):
