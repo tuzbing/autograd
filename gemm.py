@@ -180,13 +180,13 @@ def fp16_gemm_kernel_name(cfg, with_accum, prefix=None):
 			f"a{int(bool(with_accum))}"
 		)
 
-def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64):
+def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64, elem_bytes=4):
 	grid_m = max(1, (M + bm - 1) // bm)
 	grid_n = max(1, (N + bn - 1) // bn)
 	l2_budget = max(262144, int(l2_bytes * 0.75))
 	k_ws = min(K_sub, max(16, k_win))
-	a_tot = M * K_sub * 4
-	b_tot = N * K_sub * 4
+	a_tot = M * K_sub * elem_bytes
+	b_tot = N * K_sub * elem_bytes
 	waves = (grid_m * grid_n + wave_slots - 1) // wave_slots
 	best_cost = None
 	best_hbm = a_tot + b_tot
@@ -198,8 +198,8 @@ def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64):
 				g_m = min(g, grid_m)
 				act_m = min(grid_m, max(g_m, (wave_slots + grid_n - 1) // grid_n))
 				act_n = min(grid_n, (wave_slots + g_m - 1) // g_m)
-				wave_ws = (min(M, act_m * bm) + min(N, act_n * bn)) * k_ws * 4
-				a_grp = min(M, g_m * bm) * K_sub * 4
+				wave_ws = (min(M, act_m * bm) + min(N, act_n * bn)) * k_ws * elem_bytes
+				a_grp = min(M, g_m * bm) * K_sub * elem_bytes
 				if a_tot + b_tot <= l2_budget:
 					hbm_bytes = a_tot + b_tot
 				elif a_grp <= l2_budget and wave_ws <= l2_budget:
@@ -210,8 +210,8 @@ def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64):
 				g_n = min(g, grid_n)
 				act_n = min(grid_n, max(g_n, (wave_slots + grid_m - 1) // grid_m))
 				act_m = min(grid_m, (wave_slots + g_n - 1) // g_n)
-				wave_ws = (min(N, act_n * bn) + min(M, act_m * bm)) * k_ws * 4
-				b_grp = min(N, g_n * bn) * K_sub * 4
+				wave_ws = (min(N, act_n * bn) + min(M, act_m * bm)) * k_ws * elem_bytes
+				b_grp = min(N, g_n * bn) * K_sub * elem_bytes
 				if a_tot + b_tot <= l2_budget:
 					hbm_bytes = a_tot + b_tot
 				elif b_grp <= l2_budget and wave_ws <= l2_budget:
@@ -227,7 +227,8 @@ def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64):
 
 
 def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_info=1,
-						 *, max_ws_splits=1, fused_linear_add=False, use_fp16_gemm=False):
+						 *, max_ws_splits=1, fused_linear_add=False, use_fp16_gemm=False,
+						 prequant_fp16=False, ldc=None):
 	if a_transpose and b_transpose:
 		raise ValueError("cuda_sgemm does not support TT layout")
 	if isinstance(device_info, tuple):
@@ -251,7 +252,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 		("",         64,  64,  8, 256, 8,  72),
 	]
 
-	if fused_linear_add:
+	if fused_linear_add or (ldc is not None and ldc != N):
 		split_candidates = (1,)
 	elif a_transpose:
 		max_sp = min(8, int(max_ws_splits), K // 256) if K >= 512 else 1
@@ -263,10 +264,16 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 	mn_bytes = max(1, M * N) * 4.0
 	best = None
 	for suffix, bm, bn, bk, threads, math_warps, regs_est in candidates:
-		if suffix and (M < 32 or N < 32) and (M < bm and N < bn):
+		if prequant_fp16 and use_tc:
+			if suffix != "128_":
+				continue
+		elif suffix and (M < 32 or N < 32) and (M < bm and N < bn):
 			continue
 		use_tc_cand = bool(suffix == "128_" and use_tc)
-		if suffix and arch < 80 and not use_tc_cand:
+		use_hgemm = bool(use_tc_cand and prequant_fp16 and not fused_linear_add)
+		if use_hgemm:
+			bk = 32
+		elif suffix and arch < 80 and not use_tc_cand:
 			bk = 8
 		grid_m = max(1, (M + bm - 1) // bm)
 		grid_n = max(1, (N + bn - 1) // bn)
@@ -290,9 +297,12 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 						if st_half >= 3:
 							residency_plans.append((ctas_per_sm, st_half, 1, cs_half + 256 + st_half * smem_ab))
 			elif use_tc_cand:
-				sa_u16 = (16 * (bm + 8)) if a_transpose else (bm * 24)
-				sb_u16 = (bn * 24) if b_transpose else (16 * (bn + 8))
-				smem_2s = 2 * (sa_u16 + sb_u16) * 2 + 64
+				if use_hgemm:
+					smem_2s = 32768
+				else:
+					sa_u16 = (16 * (bm + 8)) if a_transpose else (bm * 24)
+					sb_u16 = (bn * 24) if b_transpose else (16 * (bn + 8))
+					smem_2s = 2 * (sa_u16 + sb_u16) * 2 + 64
 				ctas_lt80 = max(1, min(2, max_thds_sm // threads_eff, 65536 // (threads_eff * 128), smem_per_sm // smem_2s))
 				residency_plans = [(ctas_lt80, 2, 0, smem_2s)]
 			else:
@@ -326,9 +336,10 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 				k_pad = ((total_kt + split_k - 1) // split_k) * bk
 				k_sub = (K + split_k - 1) // split_k
 
+				eb = 2.0 if use_hgemm else 4.0
 				swz_base, hbm_ab = _select_l2_swizzle(
 					M, N, k_sub, bm, bn, l2_bytes,
-					max(1, wave_slots // split_k), bk * num_stages,
+					max(1, wave_slots // split_k), bk * num_stages, elem_bytes=int(eb)
 				)
 
 				full_w, rem_t = divmod(tiles_per_sm, ctas_per_sm)
@@ -339,7 +350,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 				t_smem_main = tiles_per_sm * k_pad * smem_k_bytes / 128.0
 				t_smem_epi = (tiles_per_sm * (2.0 * bm * bn * 4.0) * (1.08 if half_cs else 1.0) / 128.0) if (suffix and arch >= 80) else 0.0
-				t_l2_main = (total_tiles * k_pad * (bm + bn) * 4.0) / l2_bw
+				t_l2_main = (total_tiles * k_pad * (bm + bn) * eb) / l2_bw
 				t_hbm_main = (hbm_ab * split_k if split_k > 1 else hbm_ab) / hbm_bw
 
 				cd_bytes = (2.0 if fused_linear_add else 1.0) * mn_bytes
@@ -357,7 +368,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 				t_epi = max(t_smem_epi, t_epi_mem)
 				if suffix:
-					t_pro = bk * (bm + bn) * 4.0 / 128.0
+					t_pro = bk * (bm + bn) * eb / 128.0
 					if arch >= 80:
 						sm_waves = max(1, (tiles_per_sm + ctas_per_sm - 1) // ctas_per_sm)
 						score = (
@@ -381,6 +392,8 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 					tc_tag = "tc_" if (use_tc_cand and suffix == "128_") else ""
 					if fused_linear_add:
 						kname = f"fused_linear_add_{tc_tag}{suffix}kernel" if suffix else "fused_linear_add_forward_kernel"
+					elif use_hgemm:
+						kname = f"cuda_hgemm_{mode}_tc_128_kernel"
 					else:
 						kname = f"cuda_sgemm_{mode}_{tc_tag}{suffix}kernel"
 					best = (score, dict(

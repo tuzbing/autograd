@@ -2806,10 +2806,11 @@ __global__ __launch_bounds__(256, 3) void fused_linear_add_forward_kernel(
     cuda_sgemm_64x64x8_impl<false, false, true>(act, w, x, b, out, M, N, K, 0u, 0u);
 }
 
-__global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
+template <bool OUT_FP16>
+__device__ __forceinline__ void fused_wgu_swiglu_tc_128_impl(
     const float* __restrict__ x_norm,
     const float* __restrict__ wgu,
-    float* __restrict__ hidden,
+    void* __restrict__ hidden,
     uint32_t M, uint32_t H, uint32_t K
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
@@ -2943,7 +2944,7 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
         : 0.0f;
     const uint32_t gid         = lane >> 2;
     const uint32_t tid_grp     = lane & 3u;
-    const bool vec_h2          = ((H & 1u) == 0u) && ((reinterpret_cast<uintptr_t>(hidden) & 7u) == 0u);
+    const bool vec_h2          = ((H & 1u) == 0u) && ((reinterpret_cast<uintptr_t>(hidden) & (OUT_FP16 ? 3u : 7u)) == 0u);
 
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
@@ -2964,11 +2965,22 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
                             (g0 / (1.0f + expf(-g0))) * u0,
                             (g1 / (1.0f + expf(-g1))) * u1);
                         const size_t row_off = size_t(row) * H + col_base;
-                        if (vec_h2 && col_base + 2u <= H) {
-                            *reinterpret_cast<float2*>(hidden + row_off) = out2;
+                        if constexpr (OUT_FP16) {
+                            __half* hid_h = static_cast<__half*>(hidden);
+                            if (vec_h2 && col_base + 2u <= H) {
+                                *reinterpret_cast<__half2*>(hid_h + row_off) = __floats2half2_rn(out2.x, out2.y);
+                            } else {
+                                hid_h[row_off] = __float2half_rn(out2.x);
+                                if (col_base + 1u < H) hid_h[row_off + 1u] = __float2half_rn(out2.y);
+                            }
                         } else {
-                            hidden[row_off] = out2.x;
-                            if (col_base + 1u < H) hidden[row_off + 1u] = out2.y;
+                            float* hid_f = static_cast<float*>(hidden);
+                            if (vec_h2 && col_base + 2u <= H) {
+                                *reinterpret_cast<float2*>(hid_f + row_off) = out2;
+                            } else {
+                                hid_f[row_off] = out2.x;
+                                if (col_base + 1u < H) hid_f[row_off + 1u] = out2.y;
+                            }
                         }
                     }
                 }
@@ -2980,6 +2992,24 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
     (void)x_norm; (void)wgu; (void)hidden; (void)M; (void)H; (void)K;
 #endif
 }
+
+__global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_128_kernel(
+    const float* __restrict__ x_norm,                     
+    const float* __restrict__ wgu,                 
+    float* __restrict__ hidden,                  
+    uint32_t M, uint32_t H, uint32_t K                     
+) {                                                                   
+    fused_wgu_swiglu_tc_128_impl<false>(x_norm, wgu, hidden, M, H, K);  
+}
+
+__global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_h16_kernel(
+    const float* __restrict__ x_norm,
+    const float* __restrict__ wgu,
+    __half* __restrict__ hidden,
+    uint32_t M, uint32_t H, uint32_t K
+) {
+    fused_wgu_swiglu_tc_128_impl<true>(x_norm, wgu, hidden, M, H, K);
+} 
 
 __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_128_kernel(
     const float* __restrict__ x_norm,
@@ -3108,8 +3138,8 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_128_kernel(
             *reinterpret_cast<float4*>(hidden + row_off) = make_float4(out_v[0], out_v[1], out_v[2], out_v[3]);
         } else {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (col_base + uint32_t(j) < H) hidden[row_off + uint32_t(j)] = out_v[j];
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                if (col_base + j < H) hidden[row_off + j] = out_v[j];
             }
         }
     }
