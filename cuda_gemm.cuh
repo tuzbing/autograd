@@ -848,7 +848,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     uint4 ldg_a[A_LDG], ldg_b[B_LDG];
     float acc[4][4][4] = {0.f};
 
-    auto store_ab_smem = [&](uint32_t ws) __device__ __forceinline__ {
+    auto store_ab_smem = [&](uint32_t ws) {
         const uint32_t as_w = smem_u32 + ws * (STAGE_A_U4 * 16u);
         const uint32_t bs_w = smem_u32 + (2u * STAGE_A_U4 + ws * STAGE_B_U4) * 16u;
         #pragma unroll
@@ -867,7 +867,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         }
     };
 
-    auto compute_stage = [&](uint32_t rs) __device__ __forceinline__ {
+    auto compute_stage = [&](uint32_t rs) {
         const uint32_t as_r = smem_u32 + rs * (STAGE_A_U4 * 16u);
         const uint32_t bs_r = smem_u32 + (2u * STAGE_A_U4 + rs * STAGE_B_U4) * 16u;
         #pragma unroll
@@ -899,7 +899,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         }
     };
 
-    auto load_ab_slow = [&](uint32_t kt) __device__ __forceinline__ {
+    auto load_ab_slow = [&](uint32_t kt) {
         #pragma unroll
         for (uint32_t it = 0u; it < A_LDG; ++it) {
             const uint32_t lin = tid + it * MATH_THREADS;
