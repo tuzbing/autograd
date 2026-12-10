@@ -2386,38 +2386,24 @@ __global__ void fp16_quant_colwise_kernel(
 }
 
 __global__ void fp16_amax_reduce_kernel(                                                     
-    const float* __restrict__ src,
-    const float* __restrict__ row_scale,                                                       
+    const float* __restrict__ src,                                                          
     uint32_t* __restrict__ partial_max,                                                    
-    uint32_t count, uint32_t cols                                   
+    uint32_t count                                                                       
 ) {                                                                                                    
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)                         
     const uint32_t tid = threadIdx.x;                                                                  
     const uint32_t gid = blockIdx.x * 256u + tid;                                                     
     const uint32_t stride = gridDim.x * 256u;                                                          
     uint32_t amax = 0u;                                                                                
-    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && (!row_scale || (cols > 0u && (cols & 3u) == 0u))) {
-        const uint32_t n4 = count >> 2;
-        const uint32_t c4 = cols >> 2;                                                             
-        const float4* src4 = reinterpret_cast<const float4*>(src);
-        if (row_scale) {
-            for (uint32_t i = gid; i < n4; i += stride) {
-                const float4 v = __ldg(&src4[i]);
-                const float rs = __ldg(&row_scale[i / c4]);
-                amax = max(amax, tc_f4_amax_bits(make_float4(v.x * rs, v.y * rs, v.z * rs, v.w * rs)));
-            }
-        } else {
-            for (uint32_t i = gid; i < n4; i += stride) amax = max(amax, tc_f4_amax_bits(__ldg(&src4[i])));
-        }
-        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride) {
-            const float v = __ldg(&src[c]) * (row_scale ? __ldg(&row_scale[c / cols]) : 1.0f);
-            amax = max(amax, __float_as_uint(v) & 0x7fffffffu);
-        }                    
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {                                              
+        const uint32_t n4 = count >> 2;                                                               
+        const float4* src4 = reinterpret_cast<const float4*>(src);                                    
+        for (uint32_t i = gid; i < n4; i += stride) amax = max(amax, tc_f4_amax_bits(__ldg(&src4[i])));
+        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride)                               
+            amax = max(amax, __float_as_uint(__ldg(&src[c])) & 0x7fffffffu);                     
     } else {                                                                          
-        for (uint32_t c = gid; c < count; c += stride) {
-            const float v = __ldg(&src[c]) * ((row_scale && cols > 0u) ? __ldg(&row_scale[c / cols]) : 1.0f);
-            amax = max(amax, __float_as_uint(v) & 0x7fffffffu);
-        }
+        for (uint32_t c = gid; c < count; c += stride)                                          
+            amax = max(amax, __float_as_uint(__ldg(&src[c])) & 0x7fffffffu);                     
     }                                                                                             
     #pragma unroll                                                                               
     for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
@@ -2431,17 +2417,16 @@ __global__ void fp16_amax_reduce_kernel(
         if (tid == 0u) partial_max[blockIdx.x] = bmax;                                        
     }                                                                                         
 #else                                                                                           
-    (void)src; (void)row_scale; (void)partial_max; (void)count; (void)cols;                                               
+    (void)src; (void)partial_max; (void)count;                                                 
 #endif                                                                                       
-}                                                                                                  
+}                                                                                                
 
 __global__ void fp16_quant_tensor_kernel(                                                              
-    const float* __restrict__ src,  
-    const float* __restrict__ row_scale,                                                                   
+    const float* __restrict__ src,                                                                     
     const uint32_t* __restrict__ partial_max,                                                          
     __half* __restrict__ q_out,                                                                        
     float* __restrict__ s_out,                                                                         
-    uint32_t count, uint32_t num_partials, uint32_t s_len, uint32_t cols                                              
+    uint32_t count, uint32_t num_partials, uint32_t s_len                                              
 ) {                                                                                                    
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)                          
     const uint32_t tid = threadIdx.x;                                                                  
@@ -2476,33 +2461,20 @@ __global__ void fp16_quant_tensor_kernel(
     const uint32_t stride = gridDim.x * 256u;                                              
     for (uint32_t i = gid; i < s_len; i += stride) s_out[i] = inv_s;                           
 
-    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(q_out) & 7u) == 0u) 
-        && (!row_scale || (cols > 0u && (cols & 3u) == 0u))) {
-        const uint32_t n4 = count >> 2;
-        const uint32_t c4 = cols >> 2;
-        const float4* src4 = reinterpret_cast<const float4*>(src);
-        uint2* q2 = reinterpret_cast<uint2*>(q_out);
-        if (row_scale) {
-            for (uint32_t i = gid; i < n4; i += stride)
-                q2[i] = tc_pack_half4(__ldg(&src4[i]), q_s * __ldg(&row_scale[i / c4]));
-        } else {
-            for (uint32_t i = gid; i < n4; i += stride) q2[i] = tc_pack_half4(__ldg(&src4[i]), q_s);
-        }
-        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride) {
-            const float s = row_scale ? (q_s * __ldg(&row_scale[c / cols])) : q_s;
-            q_out[c] = __float2half_rn(__ldg(&src[c]) * s);
-        }
+    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(q_out) & 7u) == 0u)) { 
+        const uint32_t n4 = count >> 2;                                                   
+        const float4* src4 = reinterpret_cast<const float4*>(src);                       
+        uint2* q2 = reinterpret_cast<uint2*>(q_out);                                         
+        for (uint32_t i = gid; i < n4; i += stride) q2[i] = tc_pack_half4(__ldg(&src4[i]), q_s);  
+        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride) q_out[c] = __float2half_rn(__ldg(&src[c]) * q_s);
     } else {                                                                             
-        for (uint32_t c = gid; c < count; c += stride) {
-            const float s = (row_scale && cols > 0u) ? (q_s * __ldg(&row_scale[c / cols])) : q_s;
-            q_out[c] = __float2half_rn(__ldg(&src[c]) * s);
-        }
+        for (uint32_t c = gid; c < count; c += stride) q_out[c] = __float2half_rn(__ldg(&src[c]) * q_s);
     }                                                                                     
 #else                                                                                        
-    (void)src; (void)row_scale; (void)partial_max; (void)q_out; (void)s_out;                                
-    (void)count; (void)num_partials; (void)s_len; (void)cols;                                 
+    (void)src; (void)partial_max; (void)q_out; (void)s_out;                                
+    (void)count; (void)num_partials; (void)s_len;                                  
 #endif                                                                                 
-}                                                                                             
+}                                                                                           
 
 __global__ SGEMM_128_BOUNDS void cuda_hgemm_nn_tc_128_kernel(
     const __half* __restrict__ A, const __half* __restrict__ B,

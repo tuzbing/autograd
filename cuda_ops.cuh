@@ -270,7 +270,8 @@ __global__ void rmsnorm_forward_kernel(
     uint32_t N, uint32_t C, uint32_t eps_bits
 ) {
     const bool out_fp16 = (C >> 31) != 0u;
-    C &= 0x7fffffffu;
+    const bool in_row_qs = ((C >> 30) & 1u) != 0u;
+    C &= 0x3fffffffu;
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t row = blockIdx.x * 4u + warp_id;
@@ -306,38 +307,44 @@ __global__ void rmsnorm_forward_kernel(
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
     if (out_fp16) {
-        uint32_t amax = 0u;
-        if (vec4) {
-            const uint32_t c4 = C >> 2;
-            const float4* x4 = reinterpret_cast<const float4*>(x_row);
-            if (gamma) {
-                const float4* g4 = reinterpret_cast<const float4*>(gamma);
-                for (uint32_t i = lane; i < c4; i += 32u) {
-                    const float4 v = x4[i], g = __ldg(&g4[i]);
-                    amax = max(amax, tc_f4_amax_bits(make_float4(v.x * inv_rms * g.x, v.y * inv_rms * g.y, v.z * inv_rms * g.z, v.w * inv_rms * g.w)));
+        float* sx_out = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(out) + ((size_t(N) * C * 2u + 15u) & ~size_t(15u)));
+        float q_s = 0.0f;
+        if (in_row_qs) {
+            q_s = __ldg(&sx_out[row]);
+        } else {
+            uint32_t amax = 0u;
+            if (vec4) {
+                const uint32_t c4 = C >> 2;
+                const float4* x4 = reinterpret_cast<const float4*>(x_row);
+                if (gamma) {
+                    const float4* g4 = reinterpret_cast<const float4*>(gamma);
+                    for (uint32_t i = lane; i < c4; i += 32u) {
+                        const float4 v = x4[i], g = __ldg(&g4[i]);
+                        amax = max(amax, tc_f4_amax_bits(make_float4(v.x * inv_rms * g.x, v.y * inv_rms * g.y, v.z * inv_rms * g.z, v.w * inv_rms * g.w)));
+                    }
+                } else {
+                    for (uint32_t i = lane; i < c4; i += 32u) amax = max(amax, tc_f4_amax_bits(x4[i]));
+                    amax = __float_as_uint(__uint_as_float(amax) * inv_rms);
                 }
             } else {
-                for (uint32_t i = lane; i < c4; i += 32u) amax = max(amax, tc_f4_amax_bits(x4[i]));
-                amax = __float_as_uint(__uint_as_float(amax) * inv_rms);
+                for (uint32_t c = lane; c < C; c += 32u) {
+                    const float val = x_row[c] * inv_rms * (gamma ? __ldg(&gamma[c]) : 1.0f);
+                    amax = max(amax, __float_as_uint(val) & 0x7fffffffu);
+                }
             }
-        } else {
-            for (uint32_t c = lane; c < C; c += 32u) {
-                const float val = x_row[c] * inv_rms * (gamma ? __ldg(&gamma[c]) : 1.0f);
-                amax = max(amax, __float_as_uint(val) & 0x7fffffffu);
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+            float inv_s = 0.0f;
+            const uint32_t exp_u = amax >> 23;
+            if (exp_u != 0u && exp_u != 255u) {
+                const int s = tc_exp_shift(amax);
+                q_s   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
+                inv_s = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
             }
-        }
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
-        float q_s = 0.0f, inv_s = 0.0f;
-        const uint32_t exp_u = amax >> 23;
-        if (exp_u != 0u && exp_u != 255u) {
-            const int s = tc_exp_shift(amax);
-            q_s   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
-            inv_s = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
-        }
-        if (lane == 0u) {
-            float* sx_out = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(out) + ((size_t(N) * C * 2u + 15u) & ~size_t(15u)));
-            sx_out[row] = inv_s;
+            if (lane == 0u) {
+                float* sx_out = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(out) + ((size_t(N) * C * 2u + 15u) & ~size_t(15u)));
+                sx_out[row] = inv_s;
+            }
         }
         __half* out_h = reinterpret_cast<__half*>(out) + size_t(row) * C;
         const float s_comb = inv_rms * q_s;
@@ -502,10 +509,50 @@ __global__ void swiglu_backward_h16_kernel(
     uint32_t rows, uint32_t H
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+    const uint32_t tid = threadIdx.x;                                   // <--- 以下修改
+    if (H & 0x80000000u) {
+        const uint32_t C = H & 0x7fffffffu;
+        uint32_t amax = 0u;
+        for (uint32_t i = tid; i < rows; i += 256u) {
+            const uint32_t bx = __float_as_uint(gu[i]) & 0x7fffffffu;
+            const uint32_t bd = __float_as_uint(__ldg(&dhidden[i])) & 0x7fffffffu;
+            if (bx != 0u && bd != 0u) {
+                const int ez = min(254, max(1, int(bx >> 23) + int(bd >> 23) - 113));
+                amax = max(amax, static_cast<uint32_t>(ez) << 23);
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+        __shared__ uint32_t sm_max[8];
+        __shared__ float sm_qs[2];
+        if ((tid & 31u) == 0u) sm_max[tid >> 5] = amax;
+        __syncthreads();
+        if (tid < 32u) {
+            uint32_t bmax = (tid < 8u) ? sm_max[tid] : 0u;
+            #pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) bmax = max(bmax, __shfl_xor_sync(0xffffffffu, bmax, mask));
+            if (tid == 0u) {
+                float q_s = 0.0f, inv_s = 0.0f;
+                const uint32_t exp_u = bmax >> 23;
+                if (exp_u != 0u && exp_u != 255u) {
+                    const int s = tc_exp_shift(bmax);
+                    q_s   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
+                    inv_s = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
+                }
+                sm_qs[0] = q_s;
+                sm_qs[1] = inv_s;
+            }
+        }
+        __syncthreads();
+        const float q_s = sm_qs[0], inv_s = sm_qs[1];
+        for (uint32_t i = tid; i < rows; i += 256u) gu[i] = __ldg(&dhidden[i]) * q_s;
+        for (uint32_t c = tid; c < C; c += 256u) sdgu[c] = inv_s;
+        return;
+    }
+
     const uint32_t r = blockIdx.x;
     if (r >= rows || H == 0u) return;
 
-    const uint32_t tid = threadIdx.x;
     const uint32_t H2 = H * 2u;
     float* gu_row = gu + size_t(r) * H2;
     const float* dh_row = dhidden + size_t(r) * H;
@@ -513,7 +560,72 @@ __global__ void swiglu_backward_h16_kernel(
                       ((reinterpret_cast<uintptr_t>(gu_row) & 15u) == 0u) &&
                       ((reinterpret_cast<uintptr_t>(dh_row) & 15u) == 0u);
 
+    __shared__ uint32_t smem_max[8];
+    __shared__ float smem_qscale[1];
     uint32_t amax = 0u;
+
+    if (vec4 && H <= 4096u) {
+        const uint32_t h4 = H >> 2;
+        const float4* gu4 = reinterpret_cast<const float4*>(gu_row);
+        const float4* dh4 = reinterpret_cast<const float4*>(dh_row);
+        float4 dg_reg[4], du_reg[4];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                const float4 g = __ldg(&gu4[i]);
+                const float4 u = __ldg(&gu4[h4 + i]);
+                const float4 dh = __ldg(&dh4[i]);
+                float gv[4] = {g.x, g.y, g.z, g.w};
+                float uv[4] = {u.x, u.y, u.z, u.w};
+                const float dv[4] = {dh.x, dh.y, dh.z, dh.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float sig = 1.0f / (1.0f + expf(-gv[j]));
+                    const float silu = gv[j] * sig;
+                    const float dsilu = sig * (1.0f + gv[j] * (1.0f - sig));
+                    gv[j] = dv[j] * uv[j] * dsilu;
+                    uv[j] = dv[j] * silu;
+                }
+                dg_reg[k] = make_float4(gv[0], gv[1], gv[2], gv[3]);
+                du_reg[k] = make_float4(uv[0], uv[1], uv[2], uv[3]);
+                amax = max(amax, max(tc_f4_amax_bits(dg_reg[k]), tc_f4_amax_bits(du_reg[k])));
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+        if ((tid & 31u) == 0u) smem_max[tid >> 5] = amax;
+        __syncthreads();
+        if (tid < 32u) {
+            uint32_t bmax = (tid < 8u) ? smem_max[tid] : 0u;
+            #pragma unroll
+            for (int mask = 4; mask > 0; mask >>= 1) bmax = max(bmax, __shfl_xor_sync(0xffffffffu, bmax, mask));
+            if (tid == 0u) {
+                float q_s = 0.0f, inv_s = 0.0f;
+                const uint32_t exp_u = bmax >> 23;
+                if (exp_u != 0u && exp_u != 255u) {
+                    const int s = tc_exp_shift(bmax);
+                    q_s   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
+                    inv_s = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
+                }
+                smem_qscale[0] = q_s;
+                sdgu[r] = inv_s;
+            }
+        }
+        __syncthreads();
+        const float q_s = smem_qscale[0];
+        uint2* out_u2 = reinterpret_cast<uint2*>(reinterpret_cast<__half*>(gu_row));
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t i = tid + k * 256u;
+            if (i < h4) {
+                out_u2[i]      = tc_pack_half4(dg_reg[k], q_s);
+                out_u2[h4 + i] = tc_pack_half4(du_reg[k], q_s);
+            }
+        }
+        return;
+    }
+
     if (vec4) {
         const uint32_t h4 = H >> 2;
         float4* gu4 = reinterpret_cast<float4*>(gu_row);
@@ -557,8 +669,6 @@ __global__ void swiglu_backward_h16_kernel(
 
     #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
-    __shared__ uint32_t smem_max[8];
-    __shared__ float smem_qscale[1];
     if ((tid & 31u) == 0u) smem_max[tid >> 5] = amax;
     __syncthreads();
     if (tid < 32u) {

@@ -528,68 +528,43 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				bwd_configs["recompute_fla"] = get_cuda_gemm_config(M=N, N=C, K=C, device_info=device_info, fused_linear_add=True, use_fp16_gemm=use_fp16_gemm)
 			work_floats = N * (H - C) if recompute_fla else N * H
 			if use_hgemm_fwd:
-				def _round_tile(max_v, full_v):
-					if max_v >= full_v:
-						return full_v
-					return (max_v // 128) * 128 if max_v >= 128 else ((max_v // 8) * 8 if max_v >= 8 else max(1, max_v))
+				def _bal_tile(raw_t, full_v):
+					if raw_t < full_v and raw_t >= 128:
+						r128 = (raw_t // 128) * 128
+						nt = (full_v + r128 - 1) // r128
+						bal = ((full_v + nt - 1) // nt + 127) // 128 * 128
+						return bal if bal <= raw_t else r128
+					return max(1, raw_t)
 				work_bytes = (work_floats * 4) & ~15
-				sdgu_bytes = align_up(N * 4, 16)
+				xq_bytes = align_up(N * C * 2, 16)
 				xnorm_bytes = align_up(N * C * 4, 16)
-				xq_pack = 1024 + align_up(N * C * 2, 16) + align_up(N * 4, 16)
-				zq_pack = 1024 + align_up(N * C * 2, 16) + align_up(C * 4, 16)
-				dout_pack = 1024 + align_up(N * C * 2, 16) + align_up(max(N, C) * 4, 16)
-				min_wgu_col = align_up(C * min(H2, 8) * 2, 16) + align_up(min(H2, 8) * 4, 16)
-				min_h3 = align_up(N * min(H, 8) * 2, 16)
-				min_dh4 = 1024 + align_up(min(H, 8) * C * 2, 16) + align_up(min(H, 8) * 4, 16) + align_up(H * 4, 16)
-				min_wgu_row = 1024 + align_up(min(C, 8) * H2 * 2, 16) + align_up(min(C, 8) * 4, 16)
-				need_work = max(
-					xnorm_bytes + xq_pack + (0 if xnorm_bytes >= min_wgu_col else min_wgu_col),
-					dout_pack + max(min_h3, min_dh4),
-					xnorm_bytes + max(zq_pack if wgu.requires_grad else 0, min_wgu_row),
-				) + sdgu_bytes
-				if need_work > work_bytes:
-					q_cap = align_up(max(xq_pack + min_wgu_col, dout_pack + max(min_h3, min_dh4), zq_pack, min_wgu_row) + sdgu_bytes, 64)
-					bwd_slots.append(('gemm_quant', (q_cap,), np.uint8))
-					work_cap = q_cap - sdgu_bytes
-					gu_w_cap = work_cap - xq_pack
-					tail_67 = work_cap
+				sx_bytes = align_up(N * 4, 16)
+				sz_bytes = align_up(C * 4, 16)
+				tail7_bytes = align_up(N * 4, 16) + align_up(max(H2, C) * 4, 16) + align_up(C * H2 * 2, 16)
+				meta_bytes = sx_bytes + sz_bytes + tail7_bytes
+				need_total = max(max(1024 + xq_bytes, max(N, H) * 4) + meta_bytes, xnorm_bytes + tail7_bytes)
+				if need_total > work_bytes:
+					work_cap = 1024 + xq_bytes
+					bwd_slots.append(('gemm_quant', (align_up(work_cap + meta_bytes, 64),), np.uint8))
+					wf_eff = work_floats
 				else:
-					work_cap = work_bytes - sdgu_bytes
-					gu_w_cap = max(xnorm_bytes, work_cap - xnorm_bytes - xq_pack)
-					tail_67 = work_cap - xnorm_bytes
-				low_cap = work_cap - dout_pack
-				gu_j_tile = _round_tile(max(1, (gu_w_cap - 16) // (C * 2 + 4)), H2)
-				raw_h3 = _round_tile(max(1, low_cap // max(1, N * 2)), H)
-				if raw_h3 < H:
-					n_ht = (H + raw_h3 - 1) // raw_h3
-					bal_h3 = ((H + n_ht - 1) // n_ht + 127) // 128 * 128
-					if bal_h3 <= raw_h3:
-						raw_h3 = bal_h3
-				h_tile = min(H, raw_h3)
-				wd_bud = low_cap - align_up(min(N, 128) * H * 4, 16)
-				if wd_bud < min_dh4 - align_up(H * 4, 16):
-					wd_bud = low_cap - align_up(H * 4, 16)
-				dh_h_tile = _round_tile(max(1, (wd_bud - 1040) // (C * 2 + 4)), H)
-				wdq_used = 1024 + align_up(dh_h_tile * C * 2, 16) + align_up(dh_h_tile * 4, 16)
-				max_r = max(1, (low_cap - wdq_used) // (H * 4))
-				chunk_rows = min(N, (max_r // 128) * 128 if max_r >= 128 else max_r)
-				dx_c_tile = _round_tile(max(1, (tail_67 - 1040) // (H2 * 2 + 4)), C)
-				bwd_configs["mlp_hgemm_shape"] = (gu_j_tile, h_tile, chunk_rows, dh_h_tile, dx_c_tile, work_cap)
-				for j_sub in sorted({min(gu_j_tile, H2 - j0) for j0 in range(0, H2, gu_j_tile)}):
-					bwd_configs[("gu", j_sub)] = get_cuda_gemm_config(M=N, N=j_sub, K=C, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True, ldc=H2)
+					work_cap = work_bytes - meta_bytes
+					wf_eff = work_cap // 4
+				h_tile = _bal_tile(min(H, wf_eff // N), H)
+				chunk_rows = _bal_tile(min(N, max(1, wf_eff // H)), N)
+				bwd_configs["mlp_hgemm_shape"] = (h_tile, chunk_rows, work_cap)
+				bwd_configs["gu"] = get_cuda_gemm_config(M=N, N=H2, K=C, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True)
 				if wdown.requires_grad:
 					for h_sub in sorted({min(h_tile, H - h0) for h0 in range(0, H, h_tile)}):
-						ws_dwdown = max(1, (low_cap - align_up(N * h_sub * 2, 16)) // max(1, h_sub * C * 4))
-						bwd_configs[("dwdown", h_sub)] = get_cuda_gemm_config(M=h_sub, N=C, K=N, a_transpose=True, device_info=device_info, max_ws_splits=ws_dwdown, use_fp16_gemm=True, prequant_fp16=True)
+						ws_dwdown = max(1, (wf_eff - N * h_sub) // max(1, h_sub * C))
+						bwd_configs[("dwdown", h_sub)] = get_cuda_gemm_config(M=h_sub, N=C, K=N, a_transpose=True, device_info=device_info, max_ws_splits=ws_dwdown, use_fp16_gemm=True)
 				for rows in sorted({min(chunk_rows, N - r0) for r0 in range(0, N, chunk_rows)}):
-					for dh_sub in sorted({min(dh_h_tile, H - h0) for h0 in range(0, H, dh_h_tile)}):
-						bwd_configs[("dhidden", rows, dh_sub)] = get_cuda_gemm_config(M=rows, N=dh_sub, K=C, b_transpose=True, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True, ldc=H)
+					bwd_configs[("dhidden", rows)] = get_cuda_gemm_config(M=rows, N=H, K=C, b_transpose=True, device_info=device_info, use_fp16_gemm=True)
 				if wgu.requires_grad:
-					ws_dwgu = max(1, (xnorm_bytes if need_work <= work_bytes else work_bytes) // max(1, C * H2 * 4))
+					ws_dwgu = max(1, (work_cap - xq_bytes) // max(1, C * H2 * 4))
 					bwd_configs["dwgu"] = get_cuda_gemm_config(M=C, N=H2, K=N, a_transpose=True, device_info=device_info, max_ws_splits=ws_dwgu, use_fp16_gemm=True, prequant_fp16=True)
 				if x.requires_grad or (len(inputs) == 4 and inputs[1].requires_grad):
-					for c_sub in sorted({min(dx_c_tile, C - c0) for c0 in range(0, C, dx_c_tile)}):
-						bwd_configs[("dx_norm", c_sub)] = get_cuda_gemm_config(M=N, N=c_sub, K=H2, b_transpose=True, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True, ldc=C)
+					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N, N=C, K=H2, b_transpose=True, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True)
 			else:
 				bwd_configs["gu"] = get_cuda_gemm_config(M=N, N=H2, K=C, device_info=device_info, use_fp16_gemm=use_fp16_gemm)
 				h_tile = min(H, work_floats // N)
