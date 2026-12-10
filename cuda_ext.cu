@@ -65,6 +65,7 @@ class CudaContext {
 	            {"fused_wgu_swiglu_forward_kernel",           (const void*)&fused_wgu_swiglu_forward_kernel},
 	            {"swiglu_forward_kernel",                     (const void*)&swiglu_forward_kernel},
 	            {"swiglu_backward_inplace_kernel",            (const void*)&swiglu_backward_inplace_kernel},
+	            {"swiglu_backward_h16_kernel",                (const void*)&swiglu_backward_h16_kernel},
 	            {"rmsnorm_backward_kernel",                   (const void*)&rmsnorm_backward_kernel},
 	            {"rmsnorm_dgamma_kernel",                     (const void*)&rmsnorm_dgamma_kernel},
 	            {"fused_rms_fa_qkv_kernel",                   (const void*)&fused_rms_fa_qkv_kernel},

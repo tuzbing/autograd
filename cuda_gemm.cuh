@@ -806,7 +806,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     const __half* __restrict__ A, const __half* __restrict__ B,
     const float* __restrict__ sa, const float* __restrict__ sb,
     void* C_out, uint32_t M, uint32_t N, uint32_t K,
-    uint32_t flags, uint32_t out_bf16, uint32_t ldc = 0u, uint32_t lda = 0u
+    uint32_t flags, uint32_t out_bf16, uint32_t ldc = 0u, uint32_t lda = 0u, uint32_t ldb = 0u
 ) {
     constexpr uint32_t BK_H         = 32u;
     constexpr uint32_t WARPS_M_TC   = BM / 64u;
@@ -840,8 +840,9 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     const uint32_t warp_m_base = (warp_id / WARPS_N_TC) * 64u;
     const uint32_t warp_n_base = (warp_id % WARPS_N_TC) * 32u;
     const uint32_t a_stride    = lda ? lda : (A_TRANS ? M : K);
+    const uint32_t b_stride    = ldb ? ldb : (B_TRANS ? K : N);
     const bool a_vec_ok  = ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u) && ((a_stride & 7u) == 0u);
-    const bool b_vec_ok  = ((reinterpret_cast<uintptr_t>(B) & 15u) == 0u) && (((B_TRANS ? K : N) & 7u) == 0u);
+    const bool b_vec_ok  = ((reinterpret_cast<uintptr_t>(B) & 15u) == 0u) && ((b_stride & 7u) == 0u);
     const bool full_tile = a_vec_ok && b_vec_ok && (block_m + BM <= M) && (block_n + BN <= N) && (((k_end - k_start) & 31u) == 0u);
 
     union Half8U4 { uint4 u4; __half h[8]; };
@@ -936,7 +937,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
             const uint32_t lin = tid + it * MATH_THREADS;
             if constexpr (!B_TRANS) {
                 const uint32_t gk = kt + lin / BN_U4, gn = block_n + (lin % BN_U4) * 8u;
-                const size_t base = size_t(gk) * N + gn;
+                const size_t base = size_t(gk) * b_stride + gn;
                 if (b_vec_ok && gk < k_end && gn + 8u <= N) {
                     ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(B + base));
                 } else {
@@ -949,7 +950,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                 }
             } else {
                 const uint32_t gn = block_n + (lin >> 2), gk = kt + ((lin & 3u) << 3);
-                const size_t base = size_t(gn) * K + gk;
+                const size_t base = size_t(gn) * b_stride + gk;
                 if (b_vec_ok && gn < N && gk + 8u <= k_end) {
                     ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(B + base));
                 } else {
@@ -969,12 +970,12 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
             ? (A + size_t(k_start + tid / BM_U4) * a_stride + block_m + (tid % BM_U4) * 8u)
             : (A + size_t(block_m + (tid >> 2)) * a_stride + k_start + ((tid & 3u) << 3));
         const __half* b_ptr = (!B_TRANS)
-            ? (B + size_t(k_start + tid / BN_U4) * N + block_n + (tid % BN_U4) * 8u)
-            : (B + size_t(block_n + (tid >> 2)) * K + k_start + ((tid & 3u) << 3));
+            ? (B + size_t(k_start + tid / BN_U4) * b_stride + block_n + (tid % BN_U4) * 8u)
+            : (B + size_t(block_n + (tid >> 2)) * b_stride + k_start + ((tid & 3u) << 3));
         const size_t a_it_step = A_TRANS ? (size_t(MATH_THREADS / BM_U4) * a_stride) : (size_t(MATH_THREADS >> 2) * a_stride);
-        const size_t b_it_step = (!B_TRANS) ? (size_t(MATH_THREADS / BN_U4) * N) : (size_t(MATH_THREADS >> 2) * K);
+        const size_t b_it_step = (!B_TRANS) ? (size_t(MATH_THREADS / BN_U4) * b_stride) : (size_t(MATH_THREADS >> 2) * b_stride);
         const size_t a_k_step  = A_TRANS ? (size_t(BK_H) * a_stride) : size_t(BK_H);
-        const size_t b_k_step  = (!B_TRANS) ? (size_t(BK_H) * N) : size_t(BK_H);
+        const size_t b_k_step  = (!B_TRANS) ? (size_t(BK_H) * b_stride) : size_t(BK_H);
 
         #pragma unroll
         for (uint32_t it = 0u; it < A_LDG; ++it) ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(a_ptr + it * a_it_step));
@@ -2385,24 +2386,38 @@ __global__ void fp16_quant_colwise_kernel(
 }
 
 __global__ void fp16_amax_reduce_kernel(                                                     
-    const float* __restrict__ src,                                                          
+    const float* __restrict__ src,
+    const float* __restrict__ row_scale,                                                       
     uint32_t* __restrict__ partial_max,                                                    
-    uint32_t count                                                                       
+    uint32_t count, uint32_t cols                                   
 ) {                                                                                                    
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)                         
     const uint32_t tid = threadIdx.x;                                                                  
     const uint32_t gid = blockIdx.x * 256u + tid;                                                     
     const uint32_t stride = gridDim.x * 256u;                                                          
     uint32_t amax = 0u;                                                                                
-    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {                                              
-        const uint32_t n4 = count >> 2;                                                               
-        const float4* src4 = reinterpret_cast<const float4*>(src);                                    
-        for (uint32_t i = gid; i < n4; i += stride) amax = max(amax, tc_f4_amax_bits(__ldg(&src4[i])));
-        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride)                               
-            amax = max(amax, __float_as_uint(__ldg(&src[c])) & 0x7fffffffu);                     
+    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && (!row_scale || (cols > 0u && (cols & 3u) == 0u))) {
+        const uint32_t n4 = count >> 2;
+        const uint32_t c4 = cols >> 2;                                                             
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        if (row_scale) {
+            for (uint32_t i = gid; i < n4; i += stride) {
+                const float4 v = __ldg(&src4[i]);
+                const float rs = __ldg(&row_scale[i / c4]);
+                amax = max(amax, tc_f4_amax_bits(make_float4(v.x * rs, v.y * rs, v.z * rs, v.w * rs)));
+            }
+        } else {
+            for (uint32_t i = gid; i < n4; i += stride) amax = max(amax, tc_f4_amax_bits(__ldg(&src4[i])));
+        }
+        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride) {
+            const float v = __ldg(&src[c]) * (row_scale ? __ldg(&row_scale[c / cols]) : 1.0f);
+            amax = max(amax, __float_as_uint(v) & 0x7fffffffu);
+        }                    
     } else {                                                                          
-        for (uint32_t c = gid; c < count; c += stride)                                          
-            amax = max(amax, __float_as_uint(__ldg(&src[c])) & 0x7fffffffu);                     
+        for (uint32_t c = gid; c < count; c += stride) {
+            const float v = __ldg(&src[c]) * ((row_scale && cols > 0u) ? __ldg(&row_scale[c / cols]) : 1.0f);
+            amax = max(amax, __float_as_uint(v) & 0x7fffffffu);
+        }
     }                                                                                             
     #pragma unroll                                                                               
     for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
@@ -2416,16 +2431,17 @@ __global__ void fp16_amax_reduce_kernel(
         if (tid == 0u) partial_max[blockIdx.x] = bmax;                                        
     }                                                                                         
 #else                                                                                           
-    (void)src; (void)partial_max; (void)count;                                                 
+    (void)src; (void)row_scale; (void)partial_max; (void)count; (void)cols;                                               
 #endif                                                                                       
 }                                                                                                  
 
 __global__ void fp16_quant_tensor_kernel(                                                              
-    const float* __restrict__ src,                                                                     
+    const float* __restrict__ src,  
+    const float* __restrict__ row_scale,                                                                   
     const uint32_t* __restrict__ partial_max,                                                          
     __half* __restrict__ q_out,                                                                        
     float* __restrict__ s_out,                                                                         
-    uint32_t count, uint32_t num_partials, uint32_t s_len                                              
+    uint32_t count, uint32_t num_partials, uint32_t s_len, uint32_t cols                                              
 ) {                                                                                                    
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)                          
     const uint32_t tid = threadIdx.x;                                                                  
@@ -2460,59 +2476,72 @@ __global__ void fp16_quant_tensor_kernel(
     const uint32_t stride = gridDim.x * 256u;                                              
     for (uint32_t i = gid; i < s_len; i += stride) s_out[i] = inv_s;                           
 
-    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(q_out) & 7u) == 0u)) { 
-        const uint32_t n4 = count >> 2;                                                   
-        const float4* src4 = reinterpret_cast<const float4*>(src);                       
-        uint2* q2 = reinterpret_cast<uint2*>(q_out);                                         
-        for (uint32_t i = gid; i < n4; i += stride) q2[i] = tc_pack_half4(__ldg(&src4[i]), q_s);  
-        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride) q_out[c] = __float2half_rn(__ldg(&src[c]) * q_s);
+    if (((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(q_out) & 7u) == 0u) 
+        && (!row_scale || (cols > 0u && (cols & 3u) == 0u))) {
+        const uint32_t n4 = count >> 2;
+        const uint32_t c4 = cols >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        uint2* q2 = reinterpret_cast<uint2*>(q_out);
+        if (row_scale) {
+            for (uint32_t i = gid; i < n4; i += stride)
+                q2[i] = tc_pack_half4(__ldg(&src4[i]), q_s * __ldg(&row_scale[i / c4]));
+        } else {
+            for (uint32_t i = gid; i < n4; i += stride) q2[i] = tc_pack_half4(__ldg(&src4[i]), q_s);
+        }
+        for (uint32_t c = (n4 << 2) + gid; c < count; c += stride) {
+            const float s = row_scale ? (q_s * __ldg(&row_scale[c / cols])) : q_s;
+            q_out[c] = __float2half_rn(__ldg(&src[c]) * s);
+        }
     } else {                                                                             
-        for (uint32_t c = gid; c < count; c += stride) q_out[c] = __float2half_rn(__ldg(&src[c]) * q_s);
+        for (uint32_t c = gid; c < count; c += stride) {
+            const float s = (row_scale && cols > 0u) ? (q_s * __ldg(&row_scale[c / cols])) : q_s;
+            q_out[c] = __float2half_rn(__ldg(&src[c]) * s);
+        }
     }                                                                                     
 #else                                                                                        
-    (void)src; (void)partial_max; (void)q_out; (void)s_out;                                
-    (void)count; (void)num_partials; (void)s_len;                                  
+    (void)src; (void)row_scale; (void)partial_max; (void)q_out; (void)s_out;                                
+    (void)count; (void)num_partials; (void)s_len; (void)cols;                                 
 #endif                                                                                 
 }                                                                                             
 
 __global__ SGEMM_128_BOUNDS void cuda_hgemm_nn_tc_128_kernel(
     const __half* __restrict__ A, const __half* __restrict__ B,
     const float* __restrict__ sa, const float* __restrict__ sb, float* C_out,
-    uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda
+    uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
     if (M > 0u && N > 0u && K > 0u)
-        cuda_hgemm_tc_sm75_impl<128u, 128u, false, false>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda);
+        cuda_hgemm_tc_sm75_impl<128u, 128u, false, false>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
 #else
     (void)A; (void)B; (void)sa; (void)sb; (void)C_out;
-    (void)M; (void)N; (void)K; (void)flags; (void)ldc; (void)lda;                             
+    (void)M; (void)N; (void)K; (void)flags; (void)ldc; (void)lda; (void)ldb;
 #endif
 }
 
 __global__ SGEMM_128_BOUNDS void cuda_hgemm_nt_tc_128_kernel(              
     const __half* __restrict__ A, const __half* __restrict__ B,                           
     const float* __restrict__ sa, const float* __restrict__ sb, float* C_out,              
-    uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda           
+    uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {                                                                                          
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)               
     if (M > 0u && N > 0u && K > 0u)                                                              
-        cuda_hgemm_tc_sm75_impl<128u, 128u, false, true>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda);
+        cuda_hgemm_tc_sm75_impl<128u, 128u, false, true>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
 #else                                                                                 
     (void)A; (void)B; (void)sa; (void)sb; (void)C_out;                           
-    (void)M; (void)N; (void)K; (void)flags; (void)ldc; (void)lda;                        
+    (void)M; (void)N; (void)K; (void)flags; (void)ldc; (void)lda; (void)ldb;
 #endif                                                                               
 }                                                                                            
 
 __global__ SGEMM_128_BOUNDS void cuda_hgemm_tn_tc_128_kernel(                  
     const __half* __restrict__ A, const __half* __restrict__ B,                     
     const float* __restrict__ sa, const float* __restrict__ sb, void* C_out,             
-    uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t out_bf16, uint32_t ldc, uint32_t lda
+    uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t out_bf16, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {                                                                                      
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)     
     if (M > 0u && N > 0u && K > 0u)                                                   
-        cuda_hgemm_tc_sm75_impl<128u, 128u, true, false>(A, B, sa, sb, C_out, M, N, K, flags, out_bf16, ldc, lda); 
+        cuda_hgemm_tc_sm75_impl<128u, 128u, true, false>(A, B, sa, sb, C_out, M, N, K, flags, out_bf16, ldc, lda, ldb); 
 #else                                                                                       
     (void)A; (void)B; (void)sa; (void)sb; (void)C_out;                                     
-    (void)M; (void)N; (void)K; (void)flags; (void)out_bf16; (void)ldc; (void)lda;            
+    (void)M; (void)N; (void)K; (void)flags; (void)out_bf16; (void)ldc; (void)lda; (void)ldb;           
 #endif                                                                                           
 }                                                                                                   

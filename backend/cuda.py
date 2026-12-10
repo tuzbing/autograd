@@ -119,16 +119,17 @@ class CudaBackend(Backend):
 			u32, gx, gy, gz, conf["block_x"], conf["smem_bytes"])
 
 	def _dispatch_hgemm(self, conf, a_id, a_off, b_id, b_off, sa_id, sa_off, sb_id, sb_off,
-						c_id, c_off, M, N, K, accum=0, ldc=0, lda=0, out_bf16=None, ws_id=0, ws_off=0):
+						c_id, c_off, M, N, K, accum=0, ldc=0, lda=0, ldb=0, out_bf16=None, ws_id=0, ws_off=0):
 		gx = conf["grid_x"]
 		gy = conf["grid_y"]
 		gz = conf["grid_z"]
 		sk = conf["split_k"]
 		ldc_val = int(ldc or N)
 		lda_val = int(lda)
+		ldb_val = int(ldb)
 		if conf["use_ws"]:
 			flags = (1 << 1) | (conf["swizzle_cfg"] << 2)
-			u32_ws = [M, N, K, flags, N, lda_val] if out_bf16 is None else [M, N, K, flags, 0, N, lda_val]
+			u32_ws = [M, N, K, flags, N, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, 0, N, lda_val, ldb_val]
 			self.ctx.dispatch(conf["kernel"],
 				[a_id, b_id, sa_id, sb_id, ws_id], [a_off, b_off, sa_off, sb_off, ws_off],
 				u32_ws, gx, gy, gz, conf["block_x"], conf["smem_bytes"])
@@ -141,10 +142,19 @@ class CudaBackend(Backend):
 		if sk > 1 and not accum:
 			self.ctx.memset_zero(c_id, c_off, M * N * 4)
 		flags = int(bool(accum)) | (conf["swizzle_cfg"] << 2)
-		u32 = [M, N, K, flags, ldc_val, lda_val] if out_bf16 is None else [M, N, K, flags, int(out_bf16), ldc_val, lda_val]
+		u32 = [M, N, K, flags, ldc_val, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, int(out_bf16), ldc_val, lda_val, ldb_val]
 		self.ctx.dispatch(conf["kernel"],
 			[a_id, b_id, sa_id, sb_id, c_id], [a_off, b_off, sa_off, sb_off, c_off],
 			u32, gx, gy, gz, conf["block_x"], conf["smem_bytes"])
+
+	def _quantize_fp16_tensor(self, src_id, src_off, q_id, pmax_off, q_off, s_off, count, s_len, rs_id=0, rs_off=0, cols=0):
+		part = min(256, max(1, ((count + 3) // 4 + 255) // 256))
+		self.ctx.dispatch("fp16_amax_reduce_kernel",
+			[src_id, rs_id, q_id], [src_off, rs_off, pmax_off],
+			[count, cols], part, 1, 1, 256)
+		self.ctx.dispatch("fp16_quant_tensor_kernel",
+			[src_id, rs_id, q_id, q_id, q_id], [src_off, rs_off, pmax_off, q_off, s_off],
+			[count, part, s_len, cols], min(1024, max(1, (max((count + 3) // 4, s_len) + 255) // 256)), 1, 1, 256)
 
 	def cuda_gather_forward(self, inputs, outputs, scratch=None):
 		indices, weight = inputs[0], inputs[1]
@@ -450,6 +460,7 @@ class CudaBackend(Backend):
 		H = H2 // 2
 		eps_bits = f32_bits(out.op.op.eps)
 		accumulate = int(bool(getattr(self, "accumulate_parameter_grads", False)))
+		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False))
 
 		gu = scratch["gu"]
 		hidden = scratch["hidden"]
@@ -496,60 +507,126 @@ class CudaBackend(Backend):
 			work_id, work_off = hidden.ptr.buffer_id, hidden.ptr.offset
 			work_floats = N * H
 
+		if use_fp16_gemm:
+			gu_j_tile, h_tile, chunk_rows, dh_h_tile, dx_c_tile, work_cap = scratch.gemm_configs["mlp_hgemm_shape"]
+			xq_bytes = (N * C * 2 + 15) & ~15
+			if "gemm_quant" in scratch._views:
+				q_buf = scratch["gemm_quant"]
+				q_id, q_base = q_buf.ptr.buffer_id, q_buf.ptr.offset
+				p3_off = q_base
+			else:
+				q_id, q_base = work_id, work_off
+				p3_off = work_off + ((N * C * 4 + 15) & ~15)
+			sdgu_off = q_base + work_cap
+
 		# 1. 重算 X_norm -> hidden [N, C]（不借用 x.grad，保护残差梯度）
 		self.ctx.dispatch("rmsnorm_forward_kernel",
-			[x_id, gamma_id, work_id],
-			[x_off, gamma_off, work_off],
-			[N, C, eps_bits], (N + 3) // 4, 1, 1, 128)
+			[x_id, gamma_id, q_id if use_fp16_gemm else work_id],
+			[x_off, gamma_off, q_base if use_fp16_gemm else work_off],
+			[N, C | (0x80000000 if use_fp16_gemm else 0), eps_bits], (N + 3) // 4, 1, 1, 128)
 
 		# 2. 重算 GU = X_norm @ Wgu -> gu [N, 2H]
-		gu_conf = scratch.gemm_configs["gu"]
-		self._dispatch_gemm(gu_conf,
-			work_id, work_off,
-			wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset,
-			gu.ptr.buffer_id, gu.ptr.offset,
-			N, H2, C, accum=0)
+		if use_fp16_gemm:
+			sx_off = q_base + xq_bytes
+			wgu_q_off = q_base + 1024 + xq_bytes + ((N * 4 + 15) & ~15)
+			for j0 in range(0, H2, gu_j_tile):
+				j_sub = min(gu_j_tile, H2 - j0)
+				swgu_off = wgu_q_off + ((C * j_sub * 2 + 15) & ~15)
+				self.ctx.dispatch("fp16_quant_colwise_kernel",
+					[wgu.storage.ptr.buffer_id, q_id, q_id],
+					[wgu.storage.ptr.offset + j0 * 4, wgu_q_off, swgu_off],
+					[C, j_sub, H2], (j_sub + 31) // 32, 1, 1, 256)
+				self._dispatch_hgemm(scratch.gemm_configs[("gu", j_sub)],
+					q_id, q_base, q_id, wgu_q_off, q_id, sx_off, q_id, swgu_off,
+					gu.ptr.buffer_id, gu.ptr.offset + j0 * 4,
+					N, j_sub, C, accum=0, ldc=H2)
+			dout_s_len = max(N, C)
+			dout_pmax_off = sdgu_off - (1024 + xq_bytes + ((dout_s_len * 4 + 15) & ~15))
+			dout_q_off = dout_pmax_off + 1024
+			s_dout_off = dout_q_off + xq_bytes
+			self._quantize_fp16_tensor(out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset,
+				q_id, dout_pmax_off, dout_q_off, s_dout_off, N * C, dout_s_len)
+		else:
+			gu_conf = scratch.gemm_configs["gu"]
+			self._dispatch_gemm(gu_conf,
+				work_id, work_off,
+				wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset,
+				gu.ptr.buffer_id, gu.ptr.offset,
+				N, H2, C, accum=0)
 
 		# 3. dWdown = HIDDEN^T @ dOUT（支持 FP32/BF16 直接累加写出）
 		if wdown.requires_grad:
 			dwdown_bf16 = int(np.dtype(wdown.grad.storage.dtype) == np.dtype(np.uint16))
 			dwdown_itemsize = 2 if dwdown_bf16 else 4
-			h_tile = min(H, work_floats // N)
+			if not use_fp16_gemm:
+				h_tile = min(H, work_floats // N)
+			hid_id, hid_off = (q_id, q_base) if use_fp16_gemm else (work_id, work_off)
 			for h0 in range(0, H, h_tile):
 				h_sub = min(h_tile, H - h0)
 				gu_off = gu.ptr.offset + h0 * 4
-				sw_f4 = (H & 3) == 0 and (h_sub & 3) == 0 and (gu_off & 15) == 0 and (work_off & 15) == 0
+				sw_f4 = (H & 3) == 0 and (h_sub & 3) == 0 and (gu_off & 15) == 0 and (hid_off & (7 if use_fp16_gemm else 15)) == 0
 				self.ctx.dispatch("swiglu_forward_kernel",
-					[gu.ptr.buffer_id, work_id],
-					[gu_off, work_off],
-					[N, H, h_sub], (((h_sub >> 2) if sw_f4 else h_sub) + 255) // 256, min(N, 1024), 1, 256)
+					[gu.ptr.buffer_id, hid_id],
+					[gu_off, hid_off],
+					[N, H, h_sub | (0x80000000 if use_fp16_gemm else 0)], (((h_sub >> 2) if sw_f4 else h_sub) + 255) // 256, min(N, 1024), 1, 256)
 				dw_conf = scratch.gemm_configs[("dwdown", h_sub)]
-				self._dispatch_gemm(dw_conf,
-					work_id, work_off,
-					out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset,
-					wdown.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.offset + h0 * C * dwdown_itemsize,
-					h_sub, C, N, accum=accumulate, out_bf16=dwdown_bf16,
-					ws_id=work_id, ws_off=work_off + N * h_sub * 4)
+				if use_fp16_gemm:
+					self._dispatch_hgemm(dw_conf,
+						q_id, q_base, q_id, dout_q_off, 0, 0, q_id, s_dout_off,
+						wdown.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.offset + h0 * C * dwdown_itemsize,
+						h_sub, C, N, accum=accumulate, out_bf16=dwdown_bf16,
+						ws_id=q_id, ws_off=q_base + ((N * h_sub * 2 + 15) & ~15))
+				else:
+					self._dispatch_gemm(dw_conf,
+						work_id, work_off,
+						out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset,
+						wdown.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.offset + h0 * C * dwdown_itemsize,
+						h_sub, C, N, accum=accumulate, out_bf16=dwdown_bf16,
+						ws_id=work_id, ws_off=work_off + N * h_sub * 4)
 
 		if not (wgu.requires_grad or x.requires_grad or need_dgamma):
 			return
 
 		# 4 & 5. 按行分块计算 dHidden = dOUT @ Wdown^T 并原地更新 gu -> dGU [N, 2H]
-		chunk_rows = max(1, work_floats // H)
+		if use_fp16_gemm:
+			wd_q_off = q_base + 1024
+			swd_off = wd_q_off + ((dh_h_tile * C * 2 + 15) & ~15)
+			dh_off = swd_off + ((dh_h_tile * 4 + 15) & ~15)
+			if dh_h_tile == H:
+				self._quantize_fp16_tensor(
+					wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
+					q_id, q_base, wd_q_off, swd_off, H * C, H)
+		else:
+			chunk_rows = max(1, work_floats // H)
 		for r0 in range(0, N, chunk_rows):
 			rows = min(chunk_rows, N - r0)
-			dh_conf = scratch.gemm_configs[("dhidden", rows)]
-			self._dispatch_gemm(dh_conf,
-				out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset + r0 * C * 4,
-				wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
-				work_id, work_off,
-				rows, H, C, accum=0)
 			gu_r_off = gu.ptr.offset + r0 * H2 * 4
-			sw_bwd_f4 = (H & 3) == 0 and (gu_r_off & 15) == 0 and (work_off & 15) == 0
-			self.ctx.dispatch("swiglu_backward_inplace_kernel",
-				[gu.ptr.buffer_id, work_id],
-				[gu_r_off, work_off],
-				[rows, H], (((H >> 2) if sw_bwd_f4 else H) + 255) // 256, min(rows, 1024), 1, 256)
+			if use_fp16_gemm:
+				for h0 in range(0, H, dh_h_tile):
+					dh_sub = min(dh_h_tile, H - h0)
+					if dh_h_tile < H:
+						self._quantize_fp16_tensor(
+							wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset + h0 * C * 4,
+							q_id, q_base, wd_q_off, swd_off, dh_sub * C, dh_sub)
+					self._dispatch_hgemm(scratch.gemm_configs[("dhidden", rows, dh_sub)],
+						q_id, dout_q_off + r0 * C * 2, q_id, wd_q_off, q_id, s_dout_off, q_id, swd_off,
+						q_id, dh_off + h0 * 4, rows, dh_sub, C, accum=0, ldc=H)
+				self.ctx.dispatch("swiglu_backward_h16_kernel",
+					[gu.ptr.buffer_id, q_id, q_id],
+					[gu_r_off, dh_off, sdgu_off + r0 * 4],
+					[rows, H], rows, 1, 1, 256)
+			else:
+				dh_conf = scratch.gemm_configs[("dhidden", rows)]
+				self._dispatch_gemm(dh_conf,
+					out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset + r0 * C * 4,
+					wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
+					work_id, work_off,
+					rows, H, C, accum=0)
+				sw_bwd_f4 = (H & 3) == 0 and (gu_r_off & 15) == 0 and (work_off & 15) == 0
+				self.ctx.dispatch("swiglu_backward_inplace_kernel",
+					[gu.ptr.buffer_id, work_id],
+					[gu_r_off, work_off],
+					[rows, H], (((H >> 2) if sw_bwd_f4 else H) + 255) // 256, min(rows, 1024), 1, 256)
 
 		# 6. dWgu = X_norm^T @ dGU（直接读取常驻的 x_id/x_off，无需二次重算 FA）
 		if wgu.requires_grad:
@@ -559,21 +636,45 @@ class CudaBackend(Backend):
 				[N, C, eps_bits], (N + 3) // 4, 1, 1, 128)
 			dwgu_bf16 = int(np.dtype(wgu.grad.storage.dtype) == np.dtype(np.uint16))
 			dwgu_conf = scratch.gemm_configs["dwgu"]
-			self._dispatch_gemm(dwgu_conf,
-				work_id, work_off,
-				gu.ptr.buffer_id, gu.ptr.offset,
-				wgu.grad.storage.ptr.buffer_id, wgu.grad.storage.ptr.offset,
-				C, H2, N, accum=accumulate, out_bf16=dwgu_bf16,
-				ws_id=work_id, ws_off=work_off + N * C * 4)
+			if use_fp16_gemm:
+				zq_off = p3_off + 1024
+				sz_off = zq_off + xq_bytes
+				self._quantize_fp16_tensor(
+					work_id, work_off, q_id, p3_off, zq_off, sz_off,
+					N * C, C, rs_id=q_id, rs_off=sdgu_off, cols=C)
+				self._dispatch_hgemm(dwgu_conf,
+					q_id, zq_off, gu.ptr.buffer_id, gu.ptr.offset, q_id, sz_off, 0, 0,
+					wgu.grad.storage.ptr.buffer_id, wgu.grad.storage.ptr.offset,
+					C, H2, N, accum=accumulate, ldb=2 * H2, out_bf16=dwgu_bf16,
+					ws_id=work_id, ws_off=work_off)
+			else:
+				self._dispatch_gemm(dwgu_conf,
+					work_id, work_off,
+					gu.ptr.buffer_id, gu.ptr.offset,
+					wgu.grad.storage.ptr.buffer_id, wgu.grad.storage.ptr.offset,
+					C, H2, N, accum=accumulate, out_bf16=dwgu_bf16,
+					ws_id=work_id, ws_off=work_off + N * C * 4)
 
 		# 7. dX_norm = dGU @ Wgu^T -> work_buf [N, C]，随后执行 RMSNorm 反向累加至 x.grad
 		if x.requires_grad or need_dgamma:
-			dx_conf = scratch.gemm_configs["dx_norm"]
-			self._dispatch_gemm(dx_conf,
-				gu.ptr.buffer_id, gu.ptr.offset,
-				wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset,
-				work_id, work_off,
-				N, C, H2, accum=0)
+			if use_fp16_gemm:
+				wg_q_off = p3_off + 1024
+				for c0 in range(0, C, dx_c_tile):
+					c_sub = min(dx_c_tile, C - c0)
+					swg_off = wg_q_off + ((c_sub * H2 * 2 + 15) & ~15)
+					self._quantize_fp16_tensor(
+						wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset + c0 * H2 * 4,
+						q_id, p3_off, wg_q_off, swg_off, c_sub * H2, c_sub)
+					self._dispatch_hgemm(scratch.gemm_configs[("dx_norm", c_sub)],
+						gu.ptr.buffer_id, gu.ptr.offset, q_id, wg_q_off, q_id, sdgu_off, q_id, swg_off,
+						work_id, work_off + c0 * 4, N, c_sub, H2, accum=0, ldc=C, lda=2 * H2)
+			else:
+				dx_conf = scratch.gemm_configs["dx_norm"]
+				self._dispatch_gemm(dx_conf,
+					gu.ptr.buffer_id, gu.ptr.offset,
+					wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset,
+					work_id, work_off,
+					N, C, H2, accum=0)
 
 			dx_id = x.grad.storage.ptr.buffer_id if x.requires_grad else 0
 			dx_off = x.grad.storage.ptr.offset if x.requires_grad else 0
@@ -865,12 +966,12 @@ class CudaBackend(Backend):
 			w_cnt, w_sw_len = V * C, max(V, C)
 			w_part = min(256, max(1, ((w_cnt + 3) // 4 + 255) // 256))
 			self.ctx.dispatch("fp16_amax_reduce_kernel",
-				[w.storage.ptr.buffer_id, q_id], [w.storage.ptr.offset, pmax_off],
-				[w_cnt], w_part, 1, 1, 256)
+				[w.storage.ptr.buffer_id, 0, q_id], [w.storage.ptr.offset, 0, pmax_off],
+				[w_cnt, 0], w_part, 1, 1, 256)
 			self.ctx.dispatch("fp16_quant_tensor_kernel",
-				[w.storage.ptr.buffer_id, q_id, q_id, q_id],
-				[w.storage.ptr.offset, pmax_off, wq_off, sw_off],
-				[w_cnt, w_part, w_sw_len], min(1024, max(1, (max((w_cnt + 3) // 4, w_sw_len) + 255) // 256)), 1, 1, 256)
+				[w.storage.ptr.buffer_id, 0, q_id, q_id, q_id],
+				[w.storage.ptr.offset, 0, pmax_off, wq_off, sw_off],
+				[w_cnt, w_part, w_sw_len, 0], min(1024, max(1, (max((w_cnt + 3) // 4, w_sw_len) + 255) // 256)), 1, 1, 256)
 			if need_grad:
 				sdl_len = max(chunk_rows, V)
 				sdl_bits = f32_bits(grad_scale / (float(N) * 16384.0))
@@ -886,12 +987,12 @@ class CudaBackend(Backend):
 				x_cnt, x_sx_len = rows * C, max(rows, C)
 				x_part = min(256, max(1, ((x_cnt + 3) // 4 + 255) // 256))
 				self.ctx.dispatch("fp16_amax_reduce_kernel",
-					[x.storage.ptr.buffer_id, q_id], [x_off, pmax_off],
-					[x_cnt], x_part, 1, 1, 256)
+					[x.storage.ptr.buffer_id, 0, q_id], [x_off, 0, pmax_off],
+					[x_cnt, 0], x_part, 1, 1, 256)
 				self.ctx.dispatch("fp16_quant_tensor_kernel",
-					[x.storage.ptr.buffer_id, q_id, q_id, q_id],
-					[x_off, pmax_off, xq_off, sx_off],
-					[x_cnt, x_part, x_sx_len], min(1024, max(1, (max((x_cnt + 3) // 4, x_sx_len) + 255) // 256)), 1, 1, 256)
+					[x.storage.ptr.buffer_id, 0, q_id, q_id, q_id],
+					[x_off, 0, pmax_off, xq_off, sx_off],
+					[x_cnt, x_part, x_sx_len, 0], min(1024, max(1, (max((x_cnt + 3) // 4, x_sx_len) + 255) // 256)), 1, 1, 256)
 				self._dispatch_hgemm(logits_conf,
 					q_id, xq_off, q_id, wq_off, q_id, sx_off, q_id, sw_off,
 					logits.ptr.buffer_id, logits.ptr.offset,
