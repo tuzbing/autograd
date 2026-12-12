@@ -163,15 +163,12 @@ class CudaBackend(Backend):
 			[N, C, eps_bits], q_blocks, 1, 1, 256)
 		rc_id, rc_off = (rope_cos.storage.ptr.buffer_id, rope_cos.storage.ptr.offset) if fuse_rope else (0, 0)
 		rs_id, rs_off = (rope_sin.storage.ptr.buffer_id, rope_sin.storage.ptr.offset) if fuse_rope else (0, 0)
-		gn1 = (C + 127) // 128
-		gm = (N + 127) // 128
-		gx, gz = (3 * gn1, 1) if C <= 768 else (gn1, 3)
 		self.ctx.dispatch("fused_rms_fa_qkv_tc_128_kernel",
 			[q_id, q_id, bq.storage.ptr.buffer_id, q_id, bk.storage.ptr.buffer_id, q_id, bv.storage.ptr.buffer_id,
 			 out_q_id, k_id, v_id, rc_id, rs_id],
 			[q_off, wq_base, bq.storage.ptr.offset, wq_base + w_slot, bk.storage.ptr.offset, wq_base + 2 * w_slot, bv.storage.ptr.offset,
 			 out_q_off, k_off, v_off, rc_off, rs_off],
-			[B, T, C, H, q_bthd], gx, gm, gz, 256)
+			[B, T, C, H, q_bthd], (C + 127) // 128, (N + 127) // 128, 3, 256)
 
 	def _quantize_fp16_tensor(self, src_id, src_off, q_id, pmax_off, q_off, s_off, count, s_len):
 		part = min(256, max(1, ((count + 3) // 4 + 255) // 256))

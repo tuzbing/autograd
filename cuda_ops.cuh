@@ -263,7 +263,7 @@ __device__ __forceinline__ float warp_allreduce_sum(float val) {
     return val;
 }
 
-__global__ void rmsnorm_forward_kernel(
+__global__ __launch_bounds__(128, 4) void rmsnorm_forward_kernel(
     const float* __restrict__ x,
     const float* __restrict__ gamma,
     float* __restrict__ out,
@@ -284,6 +284,52 @@ __global__ void rmsnorm_forward_kernel(
                       ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u) &&
                       ((reinterpret_cast<uintptr_t>(out) & (out_fp16 ? 7u : 15u)) == 0u) &&
                       (!gamma || (reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+    if (out_fp16 && vec4 && !gamma && !in_row_qs && C <= 768u) {
+        const uint32_t c4 = C >> 2;
+        const float4* x4  = reinterpret_cast<const float4*>(x_row);
+        float4 xv[6];
+        float sum_sq  = 0.0f;
+        uint32_t amax = 0u;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 6u; ++k) {
+            const uint32_t i = lane + k * 32u;
+            if (i < c4) {
+                const float4 v = __ldg(&x4[i]);
+                xv[k] = v;
+                sum_sq = fmaf(v.x, v.x, sum_sq);
+                sum_sq = fmaf(v.y, v.y, sum_sq);
+                sum_sq = fmaf(v.z, v.z, sum_sq);
+                sum_sq = fmaf(v.w, v.w, sum_sq);
+                amax = max(amax, tc_f4_amax_bits(v));
+            }
+        }
+        const float inv_rms = rsqrtf(warp_allreduce_sum(sum_sq) / float(C) + eps);
+        amax = __float_as_uint(__uint_as_float(amax) * inv_rms) & 0x7fffffffu;
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+        float q_s = 0.0f, inv_s = 0.0f;
+        const uint32_t exp_u = amax >> 23;
+        if (exp_u != 0u && exp_u != 255u) {
+            const int s = tc_exp_shift(amax);
+            q_s   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
+            inv_s = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
+        }
+        if (lane == 0u) {
+            float* sx_out = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(out) + ((size_t(N) * C * 2u + 15u) & ~size_t(15u)));
+            sx_out[row] = inv_s;
+        }
+        uint2* out_u2 = reinterpret_cast<uint2*>(reinterpret_cast<__half*>(out) + size_t(row) * C);
+        const float s_comb = inv_rms * q_s;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 6u; ++k) {
+            const uint32_t i = lane + k * 32u;
+            if (i < c4) out_u2[i] = tc_pack_half4(xv[k], s_comb);
+        }
+        return;
+    }
+#endif
 
     float sum_sq = 0.0f;
     if (vec4) {
@@ -3622,21 +3668,7 @@ __global__ __launch_bounds__(256, 3) void fused_wgu_swiglu_forward_kernel(
     }
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
-__device__ __forceinline__ uint4 tc_ldg_cs_u4(const void* ptr) {
-    uint4 v;
-    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-    return v;
-}
-
-__device__ __forceinline__ void tc_stg_cs_f2(float* ptr, const float2& v) {
-    asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};\n"
-                 :: "l"(ptr), "f"(v.x), "f"(v.y) : "memory");
-}
-#endif
-
-__global__ __launch_bounds__(256, 3) void qkv_rmsnorm_quant_kernel(
+__global__ __launch_bounds__(256, 2) void qkv_rmsnorm_quant_kernel(
     const float* __restrict__ x,
     const float* __restrict__ wq,
     const float* __restrict__ wk,
@@ -3750,10 +3782,11 @@ __global__ __launch_bounds__(256, 3) void qkv_rmsnorm_quant_kernel(
 
     const uint32_t w_bid    = blockIdx.x - x_blocks;
     const uint32_t c_blocks = (C + 15u) >> 4;
-    const uint32_t proj     = w_bid / c_blocks;
-    if (proj >= 3u) return;
+    const uint32_t p_ord    = w_bid / c_blocks;
+    if (p_ord >= 3u) return;
+    const uint32_t proj     = 2u - p_ord;
 
-    const uint32_t col_base = (w_bid - proj * c_blocks) * 16u;
+    const uint32_t col_base = (w_bid - p_ord * c_blocks) * 16u;
     const float* src        = (proj == 0u) ? wq : ((proj == 1u) ? wk : wv);
     const size_t sx_bytes   = (size_t(N) * 4u + 15u) & ~size_t(15u);
     const size_t wq_bytes   = (size_t(C) * C * 2u + 15u) & ~size_t(15u);
@@ -3773,14 +3806,14 @@ __global__ __launch_bounds__(256, 3) void qkv_rmsnorm_quant_kernel(
         const uint32_t ty        = tid >> 2;
         const uint32_t col4      = (col_base >> 2) + tx;
         const uint32_t c4_stride = C >> 2;
-        const float4* src4       = reinterpret_cast<const float4*>(src);
+        const size_t step4       = size_t(64u) * c4_stride;
+        const float4* p4         = reinterpret_cast<const float4*>(src) + size_t(ty) * c4_stride + col4;
         float4 rv[12];
         uint32_t am0 = 0u, am1 = 0u, am2 = 0u, am3 = 0u;
         #pragma unroll
-        for (uint32_t k = 0u; k < 12u; ++k) {
-            const uint32_t r = ty + k * 64u;
-            if (r < C) {
-                const float4 v = __ldg(&src4[size_t(r) * c4_stride + col4]);
+        for (uint32_t k = 0u; k < 12u; ++k, p4 += step4) {
+            if (ty + k * 64u < C) { 
+                const float4 v = __ldg(p4);
                 rv[k] = v;
                 am0 = max(am0, __float_as_uint(v.x) & 0x7fffffffu);
                 am1 = max(am1, __float_as_uint(v.y) & 0x7fffffffu);
@@ -3819,16 +3852,13 @@ __global__ __launch_bounds__(256, 3) void qkv_rmsnorm_quant_kernel(
         }
         __syncthreads();
         const float4 qs4 = *reinterpret_cast<const float4*>(&sm_qs[tx * 4u]);
-        uint2* q_u2      = reinterpret_cast<uint2*>(slot_ptr);
+        uint2* q_u2      = reinterpret_cast<uint2*>(slot_ptr) + size_t(ty) * c4_stride + col4;
         #pragma unroll
-        for (uint32_t k = 0u; k < 12u; ++k) {
-            const uint32_t r = ty + k * 64u;
-            if (r < C) {
+        for (uint32_t k = 0u; k < 12u; ++k, q_u2 += step4) {
+            if (ty + k * 64u < C) {
                 const __half2 h0 = __floats2half2_rn(rv[k].x * qs4.x, rv[k].y * qs4.y);
                 const __half2 h1 = __floats2half2_rn(rv[k].z * qs4.z, rv[k].w * qs4.w);
-                q_u2[size_t(r) * c4_stride + col4] = make_uint2(
-                    *reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1));
+                *q_u2 = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
             }
         }
         return;
@@ -3901,19 +3931,12 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
 
     {
         const uint32_t N   = B * T;
-        const uint32_t gn1 = (C + BN - 1u) / BN;
-        uint32_t proj_id, pid_m, pid_n;
-        if (gridDim.z == 1u) {
-            pid_m   = blockIdx.y;
-            proj_id = blockIdx.x / gn1;
-            pid_n   = blockIdx.x - proj_id * gn1;
-        } else {
-            proj_id = blockIdx.z;
-            gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, 40u, pid_m, pid_n);
-        }
+        const uint32_t proj_id = blockIdx.z;
+        uint32_t pid_m, pid_n;
+        gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, 40u, pid_m, pid_n);
         const uint32_t block_m = pid_m * BM;
         const uint32_t block_n = pid_n * BN;
-        if (proj_id >= 3u || block_m >= N || block_n >= C) return;
+        if (block_m >= N || block_n >= C) return;
 
         const __half* W            = (proj_id == 0u) ? wq : ((proj_id == 1u) ? wk : wv);
         const uint32_t tid         = threadIdx.x;
@@ -3964,7 +3987,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
             auto fetch_next_ab = [&]() {
                 #pragma unroll
                 for (uint32_t it = 0u; it < 2u; ++it)
-                    ldg_a[it] = tc_ldg_cs_u4(a_ptr + size_t(it * 64u) * C);
+                    ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(a_ptr + size_t(it * 64u) * C));
                 a_ptr += BK_H;
                 #pragma unroll
                 for (uint32_t it = 0u; it < 2u; ++it) {
@@ -4008,7 +4031,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
                         const size_t base = size_t(gm) * C + gk;
                         uint4 va;
                         if (vec_x && gm < N && gk + 8u <= C) {
-                            va = tc_ldg_cs_u4(x_norm + base);
+                            va = __ldg(reinterpret_cast<const uint4*>(x_norm + base));
                         } else {
                             Half8U4 tmp; tmp.u4 = make_uint4(0u, 0u, 0u, 0u);
                             if (gm < N) {
@@ -4046,16 +4069,9 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
     }
 
     const uint32_t N   = B * T;
-    const uint32_t gn1 = (C + BN - 1u) / BN;
-    uint32_t proj_id, pid_m, pid_n;
-    if (gridDim.z == 1u) {
-        pid_m   = blockIdx.y;
-        proj_id = blockIdx.x / gn1;
-        pid_n   = blockIdx.x - proj_id * gn1;
-    } else {
-        proj_id = blockIdx.z;
-        gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, 40u, pid_m, pid_n);
-    }
+    const uint32_t proj_id = blockIdx.z;
+    uint32_t pid_m, pid_n;
+    gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, 40u, pid_m, pid_n);
     const uint32_t block_m     = pid_m * BM;
     const uint32_t block_n     = pid_n * BN;
     const uint32_t warp_id     = threadIdx.x >> 5;
@@ -4139,8 +4155,8 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
                             const float2 out_lo = make_float2(fmaf(lo0, cs_c.x, hi0 * cs_s.x),  fmaf(lo1, cs_c.y, hi1 * cs_s.y));
                             const float2 out_hi = make_float2(fmaf(-lo0, cs_s.x, hi0 * cs_c.x), fmaf(-lo1, cs_s.y, hi1 * cs_c.y));
                             if (dst_align8) {
-                                tc_stg_cs_f2(dst + dst_head + j,       out_lo);
-                                tc_stg_cs_f2(dst + dst_head + 32u + j, out_hi);
+                                *reinterpret_cast<float2*>(dst + dst_head + j)       = out_lo;
+                                *reinterpret_cast<float2*>(dst + dst_head + 32u + j) = out_hi;
                             } else {
                                 dst[dst_head + j]       = out_lo.x;
                                 dst[dst_head + j + 1u]  = out_lo.y;
@@ -4179,7 +4195,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
                             if (vec_bhtd && col_base + 2u <= C) {
                                 const uint32_t h_idx = (D == 64u) ? (col_base >> 6) : (col_base / D);
                                 const uint32_t d_idx = (D == 64u) ? (col_base & 63u) : (col_base - h_idx * D);
-                                tc_stg_cs_f2(dst + ((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx, v2);
+                                *reinterpret_cast<float2*>(dst + ((size_t(b_idx) * H + h_idx) * T + t_idx) * D + d_idx) = v2;
                             } else {
                                 const float vs[2] = {v2.x, v2.y};
                                 #pragma unroll
@@ -4193,7 +4209,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
                                 }
                             }
                         } else if (vec_btc && col_base + 2u <= C) {
-                            tc_stg_cs_f2(dst + size_t(row) * C + col_base, v2);
+                            *reinterpret_cast<float2*>(dst + size_t(row) * C + col_base) = v2;
                         } else {
                             const float vs[2] = {v2.x, v2.y};
                             #pragma unroll
