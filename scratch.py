@@ -669,22 +669,32 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 			if x.device == "cuda":
 				N_tok = B * T
 				arch = device_info[3] if isinstance(device_info, tuple) else 80
+				tc_fa_bwd = bool(use_fp16_gemm) and (75 <= arch < 80) and (D == 64)
 				if use_fp16_gemm and 75 <= arch < 80:
-					if D == 64:
-						bwd_slots.insert(4, ('qdo_meta', (B * H * ((T + 31) // 32),), np.uint32))
 					qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
+					qslot = ('gemm_quant', (align_up(qkv_qb, 64),), np.uint8)
 					if qkv_qb > ((N_tok * C * 4) & ~15):
-						qslot = ('gemm_quant', (align_up(qkv_qb, 64),), np.uint8)
 						fwd_slots.append(qslot)
-						bwd_slots.append(qslot)
+					bwd_slots.append(qslot)
+					if tc_fa_bwd:
+						dqkv_qb = align_up(N_tok * 3 * C * 2, 16) + align_up(N_tok * 4, 16) + align_up(3 * C * 4, 16)
+						kv_span = 2 * align_up(N_tok * C * 4, 64) + 2 * align_up(N_tok * H * 4, 64)
+						if dqkv_qb > kv_span:
+							bwd_slots.insert(4, ('dqkv_pad', (align_up(dqkv_qb - kv_span, 64),), np.uint8))
 			fwd = pack_slots(fwd_slots)
 			bwd = pack_slots(bwd_slots)
 			if x.device == "cuda":
 				bwd_configs = {}
 				if inputs[1].requires_grad or inputs[3].requires_grad or inputs[5].requires_grad:
 					bwd_configs["dw"] = get_cuda_gemm_config(M=C, N=C, K=N_tok, a_transpose=True, device_info=device_info, max_ws_splits=max(1, N_tok//C), use_fp16_gemm=use_fp16_gemm)
+					if tc_fa_bwd:
+						n3_pad = 3 * ((C + 127) // 128) * 128
+						dw3_conf = get_cuda_gemm_config(M=C, N=n3_pad, K=N_tok, a_transpose=True, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True)
+						bwd_configs["dw3_swz"] = (dw3_conf["swizzle_cfg"] >> 2) if False else (dw3_conf["swizzle_cfg"] & 0x3F)
 				if x.requires_grad:
 					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N_tok, N=C, K=C, b_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm)
+					if tc_fa_bwd:
+						bwd_configs["dx_norm_3c"] = get_cuda_gemm_config(M=N_tok, N=C, K=3 * C, b_transpose=True, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True)
 				bwd.gemm_configs = bwd_configs
 		else:
 			fwd = pack_slots([

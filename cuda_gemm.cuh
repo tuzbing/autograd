@@ -806,7 +806,8 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     const __half* __restrict__ A, const __half* __restrict__ B,
     const float* __restrict__ sa, const float* __restrict__ sb,
     void* C_out, uint32_t M, uint32_t N, uint32_t K,
-    uint32_t flags, uint32_t out_bf16, uint32_t ldc = 0u, uint32_t lda = 0u, uint32_t ldb = 0u
+    uint32_t flags, uint32_t out_bf16, uint32_t ldc = 0u, uint32_t lda = 0u, uint32_t ldb = 0u,
+    uint8_t* smem_override = nullptr, uint32_t pid_m_in = ~0u, uint32_t pid_n_in = ~0u
 ) {
     constexpr uint32_t BK_H         = 32u;
     constexpr uint32_t WARPS_M_TC   = BM / 64u;
@@ -822,11 +823,12 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
 
     if (threadIdx.x >= MATH_THREADS) return;
     extern __shared__ __align__(16) uint8_t smem_bytes_raw[];
+    uint8_t* const smem_ptr = smem_override ? smem_override : smem_bytes_raw;
     float acc[4][4][4] = {0.f};
     {
         const uint32_t tid = threadIdx.x;
-        uint32_t pid_m, pid_n;
-        gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, flags >> 2, pid_m, pid_n);
+        uint32_t pid_m = pid_m_in, pid_n = pid_n_in;
+        if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, flags >> 2, pid_m, pid_n);
         const uint32_t block_m      = pid_m * BM;
         const uint32_t block_n      = pid_n * BN;
         const uint32_t total_kt     = (K + BK_H - 1u) / BK_H;
@@ -835,7 +837,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         const uint32_t k_end        = min(K, k_start + kt_per_split * BK_H);
         if (block_m >= M || block_n >= N || k_start >= k_end) return;
 
-        const uint32_t smem_u32    = static_cast<uint32_t>(__cvta_generic_to_shared(smem_bytes_raw));
+        const uint32_t smem_u32    = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
         const uint32_t warp_id     = tid >> 5;
         const uint32_t lane_id     = tid & 31u;
         const uint32_t warp_m_base = (warp_id / WARPS_N_TC) * 64u;
@@ -1033,10 +1035,11 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     }
 
     // 尾声反量化：acc * sa[gm] * sb[gn] -> FP32 / BF16 写出
-    uint32_t pid_m, pid_n;
-    gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, flags >> 2, pid_m, pid_n);
+    uint32_t pid_m = pid_m_in, pid_n = pid_n_in;
+    if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, flags >> 2, pid_m, pid_n);
     const uint32_t block_m     = pid_m * BM;
     const uint32_t block_n     = pid_n * BN;
+    if (block_m >= M || block_n >= N) return;
     const uint32_t tid_epi     = threadIdx.x;
     const uint32_t warp_id     = tid_epi >> 5;
     const uint32_t lane_id     = tid_epi & 31u;
