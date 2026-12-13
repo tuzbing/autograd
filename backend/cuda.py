@@ -414,10 +414,45 @@ class CudaBackend(Backend):
 		C = x.shape[-1]
 		H = wgu.shape[-1] // 2
 		eps_bits = f32_bits(out.op.op.eps)
+		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False))
 		hidden = scratch["hidden"]
+		out_conf = scratch.gemm_configs["out"]
 
 		gamma_id = norm_weight.storage.ptr.buffer_id if norm_weight is not None else 0
 		gamma_off = norm_weight.storage.ptr.offset if norm_weight is not None else 0
+
+		if use_fp16_gemm:
+			H2 = H * 2
+			q_buf = scratch["gemm_quant"] if "gemm_quant" in scratch._views else scratch["gu"]
+			q_id, xq_off = q_buf.ptr.buffer_id, q_buf.ptr.offset
+			sx_off = xq_off + ((N * C * 2 + 15) & ~15)
+			wgu_q_off = sx_off + ((N * 4 + 15) & ~15)
+			swgu_off = wgu_q_off + ((C * H2 * 2 + 15) & ~15)
+
+			self.ctx.dispatch("rmsnorm_forward_kernel",
+				[x.storage.ptr.buffer_id, gamma_id, q_id],
+				[x.storage.ptr.offset, gamma_off, xq_off],
+				[N, C | 0x80000000, eps_bits], (N + 3) // 4, 1, 1, 128)
+			self.ctx.dispatch("fp16_quant_colwise_kernel",
+				[wgu.storage.ptr.buffer_id, q_id, q_id],
+				[wgu.storage.ptr.offset, wgu_q_off, swgu_off],
+				[C, H2, H2], (H2 + 15) // 16, 1, 1, 256)
+			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
+				[q_id, q_id, hidden.ptr.buffer_id],
+				[xq_off, wgu_q_off, hidden.ptr.offset],
+				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256)
+
+			sb_off = xq_off + ((H * C * 2 + 15) & ~15)
+			self.ctx.dispatch("fp16_quant_colwise_kernel",
+				[wdown.storage.ptr.buffer_id, q_id, q_id],
+				[wdown.storage.ptr.offset, xq_off, sb_off],
+				[H, C, C], (C + 15) // 16, 1, 1, 256)
+			self._dispatch_hgemm(out_conf,
+				hidden.ptr.buffer_id, hidden.ptr.offset,
+				q_id, xq_off, 0, 0, q_id, sb_off,
+				out.storage.ptr.buffer_id, out.storage.ptr.offset,
+				N, C, H, accum=0)
+			return
 
 		# 1. X_norm = RMSNorm(x) -> out.storage
 		self.ctx.dispatch("rmsnorm_forward_kernel",
@@ -426,38 +461,12 @@ class CudaBackend(Backend):
 			[N, C, eps_bits], (N+3)//4, 1, 1, 128)
 
 		# 2. HIDDEN = SiLU(X_norm @ W_gate) * (X_norm @ W_up) -> hidden
-		if "c_fwd_tile" in scratch.gemm_configs:
-			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
-				[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id],
-				[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset],
-				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256)
-
-			gu = scratch["gu"]
-			c_tile = scratch.gemm_configs["c_fwd_tile"]
-			out_cfgs = scratch.gemm_configs["out"]
-			wdq_off = gu.ptr.offset
-			for c0 in range(0, C, c_tile):
-				c_sub = min(c_tile, C - c0)
-				sb_off = wdq_off + ((H * c_sub * 2 + 15) & ~15)
-				self.ctx.dispatch("fp16_quant_colwise_kernel",
-					[wdown.storage.ptr.buffer_id, gu.ptr.buffer_id, gu.ptr.buffer_id],
-					[wdown.storage.ptr.offset + c0 * 4, wdq_off, sb_off],
-					[H, c_sub, C], (c_sub + 31) // 32, 1, 1, 256)
-				self._dispatch_hgemm(out_cfgs[c_sub],
-					hidden.ptr.buffer_id, hidden.ptr.offset,
-					gu.ptr.buffer_id, wdq_off,
-					0, 0, gu.ptr.buffer_id, sb_off,
-					out.storage.ptr.buffer_id, out.storage.ptr.offset + c0 * 4,
-					N, c_sub, H, accum=0, ldc=C)
-			return
-
 		self.ctx.dispatch("fused_wgu_swiglu_128_kernel",
 			[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id],
 			[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset],
 			[N, H, C], (H+63)//64, (N + 127) // 128, 1, 256)
 
 		# 3. OUT = HIDDEN @ Wdown -> out.storage
-		out_conf = scratch.gemm_configs["out"]
 		self._dispatch_gemm(out_conf,
 			hidden.ptr.buffer_id, hidden.ptr.offset,
 			wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
@@ -688,14 +697,18 @@ class CudaBackend(Backend):
 		k_id, k_off = k_buf if isinstance(k_buf, tuple) else (k_buf.ptr.buffer_id, k_buf.ptr.offset)
 		v_id, v_off = v_buf if isinstance(v_buf, tuple) else (v_buf.ptr.buffer_id, v_buf.ptr.offset)
 
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
 		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and xnorm_buf is not None
+		qkv_fp16 = use_tc_qkv and use_tc_fa
+		q_id, q_off = (k_id, k_off + N * C * 2) if qkv_fp16 else (out_id, out_off)
+		q_flag = 2 if qkv_fp16 else 1
 		fuse_rope = use_tc_qkv and D == 64
 		if use_tc_qkv:
 			xn_id, xn_off = xnorm_buf if isinstance(xnorm_buf, tuple) else (xnorm_buf.ptr.buffer_id, xnorm_buf.ptr.offset)
 			self._dispatch_fused_rms_fa_qkv_tc(
 				x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin,
-				xn_id, xn_off, out_id, out_off, k_id, k_off, v_id, v_off,
-				B, T, C, H, eps_bits, 1, fuse_rope)
+				xn_id, xn_off, q_id, q_off, k_id, k_off, v_id, v_off,
+				B, T, C, H, eps_bits, q_flag, fuse_rope)
 		else:
 			self.ctx.dispatch("fused_rms_fa_qkv_128_kernel",
 				[x.storage.ptr.buffer_id, wq.storage.ptr.buffer_id, bq.storage.ptr.buffer_id,
@@ -712,11 +725,10 @@ class CudaBackend(Backend):
 				[out_off, k_off, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 				[B, H, T, D, 2], (total_pairs + 255) // 256, 1, 1, 256)
 
-		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
 		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
-			[out_id, k_id, v_id, out_id, 0],
-			[out_off, k_off, v_off, out_off, 0],
-			[B, H, T, C, is_causal, 0, 1], 
+			[q_id, k_id, v_id, out_id, 0],
+			[q_off, k_off, v_off, out_off, 0],
+			[B, H, T, C, is_causal, 0, q_flag],
 			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
 
 	def cuda_fused_rms_fa_forward(self, inputs, outputs, scratch=None):
@@ -732,7 +744,9 @@ class CudaBackend(Backend):
 		total_pairs = N*H*(D//2)
 		q, k, v = scratch["q"], scratch["k"], scratch["v"]
 
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
 		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80
+		q_flag = 2 if (use_tc_qkv and use_tc_fa) else 0
 		fuse_rope = use_tc_qkv and D == 64
 		if use_tc_qkv:
 			q_buf = scratch["gemm_quant"] if (scratch is not None and "gemm_quant" in scratch._views) else out.storage
@@ -740,7 +754,7 @@ class CudaBackend(Backend):
 				x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin,
 				q_buf.ptr.buffer_id, q_buf.ptr.offset,
 				q.ptr.buffer_id, q.ptr.offset, k.ptr.buffer_id, k.ptr.offset, v.ptr.buffer_id, v.ptr.offset,
-				B, T, C, H, eps_bits, 0, fuse_rope)
+				B, T, C, H, eps_bits, q_flag, fuse_rope)
 		else:
 			self.ctx.dispatch("fused_rms_fa_qkv_128_kernel",
 				[x.storage.ptr.buffer_id, wq.storage.ptr.buffer_id, bq.storage.ptr.buffer_id,
@@ -757,11 +771,10 @@ class CudaBackend(Backend):
 				[q.ptr.offset, k.ptr.offset, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 				[B, H, T, D, 0], (total_pairs + 255) // 256, 1, 1, 256)
 
-		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
 		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.storage.ptr.buffer_id, 0],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.storage.ptr.offset, 0],
-			[B, H, T, C, is_causal, 0, 0], 
+			[B, H, T, C, is_causal, 0, q_flag],
 			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
 
 	def cuda_fused_rms_fa_backward(self, inputs, outputs, scratch=None):
@@ -816,13 +829,18 @@ class CudaBackend(Backend):
 		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
-			[B, H, T, C, is_causal, 1, 0], 
+			[B, H, T, C, is_causal, 1, 0],
 			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
-
-		self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
-			[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
-			[dk.ptr.offset, out.grad.storage.ptr.offset, d_val.ptr.offset],
-			[B, H, T, C], (N * H + 3) // 4, 1, 1, 128)
+		if use_tc_fa:
+			self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
+				[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
+				[dk.ptr.offset, out.grad.storage.ptr.offset, d_val.ptr.offset],
+				[B, H, T, C | 0x80000000], (T + 31) // 32, B * H, 1, 128)
+		else:
+			self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
+				[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
+				[dk.ptr.offset, out.grad.storage.ptr.offset, d_val.ptr.offset],
+				[B, H, T, C], (N * H + 3) // 4, 1, 1, 128)
 
 		# 3. 注意力反向写出紧凑 [B, T, C] 布局的 dQ_rot, dK_rot, dV，并原地执行反向 RoPE
 		bwd_gz = 1 if D == 64 else 2

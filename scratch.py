@@ -489,32 +489,23 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 			N = prod(x.shape[:-1])
 			C = x.shape[-1]
 			H2 = wgu.shape[-1]
-			arch = device_info[3] if isinstance(device_info, tuple) else 80
-			use_hgemm_fwd = bool(use_fp16_gemm and 75 <= arch < 80)
 
-			fwd = pack_slots([
+			fwd_slots = [
 				('gu', gu_shape, x.dtype),
 				('hidden', hidden_shape, x.dtype),
-			])
-			if use_hgemm_fwd:
+			]
+			if use_fp16_gemm:
 				gu_cap = (N * H2 * 4) & ~15
-				max_cf = max(1, (gu_cap - 32) // (H * 2 + 4))
-				c_fwd_tile = min(C, (max_cf // 128) * 128 if max_cf >= 128 else max(1, (max_cf // 8) * 8))
-				cf_sizes = sorted({min(c_fwd_tile, C - c0) for c0 in range(0, C, c_fwd_tile)})
-				fwd.gemm_configs = {
-					"c_fwd_tile": c_fwd_tile,
-					"out": {
-						c_sub: get_cuda_gemm_config(
-							M=N, N=c_sub, K=H, device_info=device_info,
-							use_fp16_gemm=True, prequant_fp16=True, ldc=C
-						)
-						for c_sub in cf_sizes
-					},
-				}
-			else:
-				fwd.gemm_configs = {
-					"out": get_cuda_gemm_config(M=N, N=C, K=H, device_info=device_info, use_fp16_gemm=use_fp16_gemm),
-				}
+				fwd_qb = fp16_quant_bytes(N, C, N) + fp16_quant_bytes(C, H2, H2)
+				if fwd_qb > gu_cap:
+					fwd_slots.append(('gemm_quant', (align_up(fwd_qb, 64),), np.uint8))
+			fwd = pack_slots(fwd_slots)
+			fwd.gemm_configs = {
+				"out": get_cuda_gemm_config(
+					M=N, N=C, K=H, device_info=device_info,
+					use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm
+				),
+			}
 
 			bwd_slots = [
 				('gu', gu_shape, x.dtype),
@@ -527,7 +518,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 			if recompute_fla:
 				bwd_configs["recompute_fla"] = get_cuda_gemm_config(M=N, N=C, K=C, device_info=device_info, fused_linear_add=True, use_fp16_gemm=use_fp16_gemm)
 			work_floats = N * (H - C) if recompute_fla else N * H
-			if use_hgemm_fwd:
+
+			if use_fp16_gemm:
 				def _bal_tile(raw_t, full_v):
 					if raw_t < full_v and raw_t >= 128:
 						r128 = (raw_t // 128) * 128
@@ -678,6 +670,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				N_tok = B * T
 				arch = device_info[3] if isinstance(device_info, tuple) else 80
 				if use_fp16_gemm and 75 <= arch < 80:
+					if D == 64:
+						bwd_slots.insert(4, ('qdo_meta', (B * H * ((T + 31) // 32),), np.uint32))
 					qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
 					if qkv_qb > ((N_tok * C * 4) & ~15):
 						qslot = ('gemm_quant', (align_up(qkv_qb, 64),), np.uint8)
