@@ -859,20 +859,6 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
             ? swz_h_kmajor_u4(warp_n_base + lane_id, 0u)
             : swz_h_mnmajor_u4(lane_id & 7u, (warp_n_base >> 3) + (lane_id >> 3))) << 4;
 
-        union Half8U4 { uint4 u4; __half h[8]; };
-        uint4 ldg_a[A_LDG], ldg_b[B_LDG];
-
-        auto store_ab_smem = [&](uint32_t ws) {
-            const uint32_t as_w = a_sts_base + ws * (STAGE_A_U4 * 16u);
-            const uint32_t bs_w = b_sts_base + ws * (STAGE_B_U4 * 16u);
-            #pragma unroll
-            for (uint32_t it = 0u; it < A_LDG; ++it)
-                tc_sts_v4(as_w + it * (MATH_THREADS * 16u), ldg_a[it]);
-            #pragma unroll
-            for (uint32_t it = 0u; it < B_LDG; ++it)
-                tc_sts_v4(bs_w + it * (MATH_THREADS * 16u), ldg_b[it]);
-        };
-
         auto compute_stage = [&](uint32_t rs) {
             const uint32_t as_r = smem_u32 + rs * (STAGE_A_U4 * 16u);
             const uint32_t bs_r = smem_u32 + (2u * STAGE_A_U4 + rs * STAGE_B_U4) * 16u;
@@ -907,73 +893,8 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
             }
         };
 
-        auto load_ab_slow = [&](uint32_t kt) {
-            const uint32_t t = threadIdx.x;
-            #pragma unroll
-            for (uint32_t it = 0u; it < A_LDG; ++it) {
-                const uint32_t lin = t + it * MATH_THREADS;
-                if constexpr (A_TRANS) {
-                    const uint32_t gk = kt + lin / BM_U4, gm = block_m + (lin % BM_U4) * 8u;
-                    const size_t base = size_t(gk) * a_stride + gm;
-                    if (a_vec_ok && gk < k_end && gm + 8u <= M) {
-                        ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(A + base));
-                    } else {
-                        Half8U4 t; t.u4 = make_uint4(0u, 0u, 0u, 0u);
-                        if (gk < k_end) {
-                            #pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j) if (gm + j < M) t.h[j] = A[base + j];
-                        }
-                        ldg_a[it] = t.u4;
-                    }
-                } else {
-                    const uint32_t gm = block_m + (lin >> 2), gk = kt + ((lin & 3u) << 3);
-                    const size_t base = size_t(gm) * a_stride + gk;
-                    if (a_vec_ok && gm < M && gk + 8u <= k_end) {
-                        ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(A + base));
-                    } else {
-                        Half8U4 t; t.u4 = make_uint4(0u, 0u, 0u, 0u);
-                        if (gm < M) {
-                            #pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j) if (gk + j < k_end) t.h[j] = A[base + j];
-                        }
-                        ldg_a[it] = t.u4;
-                    }
-                }
-            }
-            #pragma unroll
-            for (uint32_t it = 0u; it < B_LDG; ++it) {
-                const uint32_t lin = t + it * MATH_THREADS;
-                if constexpr (!B_TRANS) {
-                    const uint32_t gk = kt + lin / BN_U4, gn = block_n + (lin % BN_U4) * 8u;
-                    const size_t base = size_t(gk) * b_stride + gn;
-                    if (b_vec_ok && gk < k_end && gn + 8u <= N) {
-                        ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(B + base));
-                    } else {
-                        Half8U4 t; t.u4 = make_uint4(0u, 0u, 0u, 0u);
-                        if (gk < k_end) {
-                            #pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j) if (gn + j < N) t.h[j] = B[base + j];
-                        }
-                        ldg_b[it] = t.u4;
-                    }
-                } else {
-                    const uint32_t gn = block_n + (lin >> 2), gk = kt + ((lin & 3u) << 3);
-                    const size_t base = size_t(gn) * b_stride + gk;
-                    if (b_vec_ok && gn < N && gk + 8u <= k_end) {
-                        ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(B + base));
-                    } else {
-                        Half8U4 t; t.u4 = make_uint4(0u, 0u, 0u, 0u);
-                        if (gn < N) {
-                            #pragma unroll
-                            for (uint32_t j = 0u; j < 8u; ++j) if (gk + j < k_end) t.h[j] = B[base + j];
-                        }
-                        ldg_b[it] = t.u4;
-                    }
-                }
-            }
-        };
-
         if (full_tile) {
+            uint4 ldg_a[A_LDG], ldg_b[B_LDG];
             const __half* a_ptr = A_TRANS
                 ? (A + size_t(k_start + tid / BM_U4) * a_stride + block_m + (tid % BM_U4) * 8u)
                 : (A + size_t(block_m + (tid >> 2)) * a_stride + k_start + ((tid & 3u) << 3));
@@ -1006,6 +927,16 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                     b_ptr += BK_H;
                 }
             };
+            auto store_ab_smem = [&](uint32_t ws) {
+                const uint32_t as_w = a_sts_base + ws * (STAGE_A_U4 * 16u);
+                const uint32_t bs_w = b_sts_base + ws * (STAGE_B_U4 * 16u);
+                #pragma unroll
+                for (uint32_t it = 0u; it < A_LDG; ++it)
+                    tc_sts_v4(as_w + it * (MATH_THREADS * 16u), ldg_a[it]);
+                #pragma unroll
+                for (uint32_t it = 0u; it < B_LDG; ++it)
+                    tc_sts_v4(bs_w + it * (MATH_THREADS * 16u), ldg_b[it]);
+            };
 
             fetch_next_ab();
             store_ab_smem(0u);
@@ -1023,21 +954,80 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                 }
             }
         } else {
-            load_ab_slow(k_start);
-            store_ab_smem(0u);
-            __syncthreads();
-
-            uint32_t stg = 0u;
+            union Half8U4 { uint4 u4; __half h[8]; };
             for (uint32_t kt = k_start; kt < k_end; kt += BK_H) {
-                const uint32_t next_kt = kt + BK_H;
-                const bool has_next = (next_kt < k_end);
-                if (has_next) load_ab_slow(next_kt);
-                compute_stage(stg);
-                if (has_next) {
-                    stg ^= 1u;
-                    store_ab_smem(stg);
-                    __syncthreads();
+                {
+                    const uint32_t t = threadIdx.x;
+                    #pragma unroll
+                    for (uint32_t it = 0u; it < A_LDG; ++it) {
+                        const uint32_t lin = t + it * MATH_THREADS;
+                        uint4 va;
+                        if constexpr (A_TRANS) {
+                            const uint32_t gk = kt + lin / BM_U4, gm = block_m + (lin % BM_U4) * 8u;
+                            const size_t base = size_t(gk) * a_stride + gm;
+                            if (a_vec_ok && gk < k_end && gm + 8u <= M) {
+                                va = __ldg(reinterpret_cast<const uint4*>(A + base));
+                            } else {
+                                Half8U4 tmp; tmp.u4 = make_uint4(0u, 0u, 0u, 0u);
+                                if (gk < k_end) {
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < 8u; ++j) if (gm + j < M) tmp.h[j] = A[base + j];
+                                }
+                                va = tmp.u4;
+                            }
+                        } else {
+                            const uint32_t gm = block_m + (lin >> 2), gk = kt + ((lin & 3u) << 3);
+                            const size_t base = size_t(gm) * a_stride + gk;
+                            if (a_vec_ok && gm < M && gk + 8u <= k_end) {
+                                va = __ldg(reinterpret_cast<const uint4*>(A + base));
+                            } else {
+                                Half8U4 tmp; tmp.u4 = make_uint4(0u, 0u, 0u, 0u);
+                                if (gm < M) {
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < 8u; ++j) if (gk + j < k_end) tmp.h[j] = A[base + j];
+                                }
+                                va = tmp.u4;
+                            }
+                        }
+                        tc_sts_v4(a_sts_base + it * (MATH_THREADS * 16u), va);
+                    }
+                    #pragma unroll
+                    for (uint32_t it = 0u; it < B_LDG; ++it) {
+                        const uint32_t lin = t + it * MATH_THREADS;
+                        uint4 vb;
+                        if constexpr (!B_TRANS) {
+                            const uint32_t gk = kt + lin / BN_U4, gn = block_n + (lin % BN_U4) * 8u;
+                            const size_t base = size_t(gk) * b_stride + gn;
+                            if (b_vec_ok && gk < k_end && gn + 8u <= N) {
+                                vb = __ldg(reinterpret_cast<const uint4*>(B + base));
+                            } else {
+                                Half8U4 tmp; tmp.u4 = make_uint4(0u, 0u, 0u, 0u);
+                                if (gk < k_end) {
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < 8u; ++j) if (gn + j < N) tmp.h[j] = B[base + j];
+                                }
+                                vb = tmp.u4;
+                            }
+                        } else {
+                            const uint32_t gn = block_n + (lin >> 2), gk = kt + ((lin & 3u) << 3);
+                            const size_t base = size_t(gn) * b_stride + gk;
+                            if (b_vec_ok && gn < N && gk + 8u <= k_end) {
+                                vb = __ldg(reinterpret_cast<const uint4*>(B + base));
+                            } else {
+                                Half8U4 tmp; tmp.u4 = make_uint4(0u, 0u, 0u, 0u);
+                                if (gn < N) {
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < 8u; ++j) if (gk + j < k_end) tmp.h[j] = B[base + j];
+                                }
+                                vb = tmp.u4;
+                            }
+                        }
+                        tc_sts_v4(b_sts_base + it * (MATH_THREADS * 16u), vb);
+                    }
                 }
+                __syncthreads();
+                compute_stage(0u);
+                __syncthreads();
             }
         }
     }

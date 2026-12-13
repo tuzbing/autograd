@@ -105,6 +105,7 @@ class CudaContext {
 	            {"fused_wgu_swiglu_tc_h16_kernel",            (const void*)&fused_wgu_swiglu_tc_h16_kernel},
 	            {"fused_rms_fa_qkv_128_kernel",               (const void*)&fused_rms_fa_qkv_128_kernel},
 	            {"fused_rms_fa_qkv_tc_128_kernel",            (const void*)&fused_rms_fa_qkv_tc_128_kernel},
+	            {"qkv_rmsnorm_quant_kernel",                  (const void*)&qkv_rmsnorm_quant_kernel},
 	            {"cuda_sgemm_nn_128x64_kernel",               (const void*)&cuda_sgemm_nn_128x64_kernel},
                 {"cuda_sgemm_nt_128x64_kernel",               (const void*)&cuda_sgemm_nt_128x64_kernel},
                 {"cuda_sgemm_tn_128x64_kernel",               (const void*)&cuda_sgemm_tn_128x64_kernel},

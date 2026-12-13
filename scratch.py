@@ -543,9 +543,10 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				tail7_bytes = align_up(N * 4, 16) + align_up(max(H2, C) * 4, 16) + align_up(C * H2 * 2, 16)
 				meta_bytes = sx_bytes + sz_bytes + tail7_bytes
 				need_total = max(max(1024 + xq_bytes, max(N, H) * 4) + meta_bytes, xnorm_bytes + tail7_bytes)
-				if need_total > work_bytes:
+				qkv_qb = (fp16_quant_bytes(N, C, N) + 3 * fp16_quant_bytes(C, C, C)) if recompute_fla else 0
+				if need_total > work_bytes or qkv_qb > ((N * H * 4) & ~15):
 					work_cap = 1024 + xq_bytes
-					bwd_slots.append(('gemm_quant', (align_up(work_cap + meta_bytes, 64),), np.uint8))
+					bwd_slots.append(('gemm_quant', (align_up(max(work_cap + meta_bytes, qkv_qb), 64),), np.uint8))
 					wf_eff = work_floats
 				else:
 					work_cap = work_bytes - meta_bytes
@@ -658,12 +659,12 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 		H = op.n_head
 		D = C // H 
 		if x.device in ("mps", "cuda"):
-			fwd = pack_slots([
+			fwd_slots = [
 				('q', (B, H, T, D), x.dtype),
 				('k', (B, H, T, D), x.dtype),
 				('v', (B, H, T, D), x.dtype),
-			])
-			bwd = pack_slots([
+			]
+			bwd_slots = [
 				('k', (B, H, T, D), x.dtype),
 				('v', (B, H, T, D), x.dtype),
 				('lse', (B, H, T), x.dtype),
@@ -672,9 +673,19 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				('dq', (B, H, T, D), x.dtype),
 				('dk', (B, H, T, D), x.dtype),
 				('dv', (B, H, T, D), x.dtype),
-			])
+			]
 			if x.device == "cuda":
 				N_tok = B * T
+				arch = device_info[3] if isinstance(device_info, tuple) else 80
+				if use_fp16_gemm and 75 <= arch < 80:
+					qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
+					if qkv_qb > ((N_tok * C * 4) & ~15):
+						qslot = ('gemm_quant', (align_up(qkv_qb, 64),), np.uint8)
+						fwd_slots.append(qslot)
+						bwd_slots.append(qslot)
+			fwd = pack_slots(fwd_slots)
+			bwd = pack_slots(bwd_slots)
+			if x.device == "cuda":
 				bwd_configs = {}
 				if inputs[1].requires_grad or inputs[3].requires_grad or inputs[5].requires_grad:
 					bwd_configs["dw"] = get_cuda_gemm_config(M=C, N=C, K=N_tok, a_transpose=True, device_info=device_info, max_ws_splits=max(1, N_tok//C), use_fp16_gemm=use_fp16_gemm)
@@ -780,7 +791,9 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 					('fa_v', (B, H, T, D), x.dtype),
 				]
 				if x.device == "cuda" and use_fp16_gemm:
-					fla_slots.append(('fa_xnorm', (B, T, C), x.dtype))
+					N_tok = B * T
+					qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
+					fla_slots.append(('fa_xnorm', (align_up(max(N_tok * C * 4, qkv_qb), 64),), np.uint8))
 				bwd = pack_slots(fla_slots)
 			elif act.op is not None and type(act.op.op).__name__ == "FusedRMSNormGQAOp":
 				B, T, C = x.shape
