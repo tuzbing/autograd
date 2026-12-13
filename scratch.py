@@ -677,10 +677,13 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 						fwd_slots.append(qslot)
 					bwd_slots.append(qslot)
 					if tc_fa_bwd:
+						num_q_tiles = (T + 31) // 32
+						meta_bytes = align_up(B * H * num_q_tiles * 4, 64)
+						bwd_slots.insert(4, ('qdo_meta', (B * H * num_q_tiles,), np.uint32))
 						dqkv_qb = align_up(N_tok * 3 * C * 2, 16) + align_up(N_tok * 4, 16) + align_up(3 * C * 4, 16)
-						kv_span = 2 * align_up(N_tok * C * 4, 64) + 2 * align_up(N_tok * H * 4, 64)
+						kv_span = 2 * align_up(N_tok * C * 4, 64) + 2 * align_up(N_tok * H * 4, 64) + meta_bytes
 						if dqkv_qb > kv_span:
-							bwd_slots.insert(4, ('dqkv_pad', (align_up(dqkv_qb - kv_span, 64),), np.uint8))
+							bwd_slots.insert(2, ('dqkv_pad', (align_up(dqkv_qb - kv_span, 64),), np.uint8))
 			fwd = pack_slots(fwd_slots)
 			bwd = pack_slots(bwd_slots)
 			if x.device == "cuda":
