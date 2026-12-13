@@ -2356,48 +2356,147 @@ __global__ __launch_bounds__(256, 3) void cuda_sgemm_tn_kernel(
     cuda_sgemm_64x64x8_impl<true, false, false>(A, B, nullptr, nullptr, C_out, M, N, K, accumulate, out_bf16);
 }
 
-__global__ void fp16_quant_colwise_kernel(
+__global__ __launch_bounds__(256, 2) void fp16_quant_colwise_kernel(
     const float* __restrict__ src,
     __half* __restrict__ q_out,
     float* __restrict__ sb_out,
     uint32_t rows, uint32_t cols, uint32_t src_ld
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
-    const uint32_t tx  = threadIdx.x & 31u;
-    const uint32_t ty  = threadIdx.x >> 5;
-    const uint32_t col = blockIdx.x * 32u + tx;
+    if (rows == 0u || cols == 0u) return;
+    const uint32_t col_base = (gridDim.x - 1u - blockIdx.x) * 16u;
+    if (col_base >= cols) return;
 
-    uint32_t amax_bits = 0u;
-    if (col < cols) {
-        for (uint32_t r = ty; r < rows; r += 8u) {
-            amax_bits = max(amax_bits, __float_as_uint(__ldg(&src[size_t(r) * src_ld + col])) & 0x7fffffffu);
+    const uint32_t tid = threadIdx.x;
+    __shared__ uint32_t sm_max[8][16];
+    __shared__ alignas(16) float sm_qs[16];
+
+    const bool vec4 = ((src_ld & 3u) == 0u) && ((cols & 3u) == 0u) && (col_base + 16u <= cols) &&
+                      ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(q_out) & 7u) == 0u);
+
+    if (vec4) {
+        constexpr uint32_t kRegChunks = 16u;
+        const uint32_t tx             = tid & 3u;
+        const uint32_t ty             = tid >> 2;
+        const uint32_t col4           = (col_base >> 2) + tx;
+        const uint32_t src_ld4        = src_ld >> 2;
+        const uint32_t dst_ld4        = cols >> 2;
+        const float4* src4            = reinterpret_cast<const float4*>(src);
+        const uint32_t total_chunks   = (rows + 63u) >> 6;
+        const uint32_t reg_chunks     = min(total_chunks, kRegChunks);
+
+        float4 rv[kRegChunks];
+        uint32_t am0 = 0u, am1 = 0u, am2 = 0u, am3 = 0u;
+
+        #pragma unroll
+        for (uint32_t k = 0u; k < kRegChunks; ++k) {
+            const uint32_t r = k * 64u + ty;
+            if (r < rows) {
+                const float4 v = __ldg(src4 + size_t(r) * src_ld4 + col4);
+                rv[k] = v;
+                am0 = max(am0, __float_as_uint(v.x) & 0x7fffffffu);
+                am1 = max(am1, __float_as_uint(v.y) & 0x7fffffffu);
+                am2 = max(am2, __float_as_uint(v.z) & 0x7fffffffu);
+                am3 = max(am3, __float_as_uint(v.w) & 0x7fffffffu);
+            }
         }
+        for (uint32_t r = kRegChunks * 64u + ty; r < rows; r += 64u) {
+            const float4 v = __ldg(src4 + size_t(r) * src_ld4 + col4);
+            am0 = max(am0, __float_as_uint(v.x) & 0x7fffffffu);
+            am1 = max(am1, __float_as_uint(v.y) & 0x7fffffffu);
+            am2 = max(am2, __float_as_uint(v.z) & 0x7fffffffu);
+            am3 = max(am3, __float_as_uint(v.w) & 0x7fffffffu);
+        }
+
+        #pragma unroll
+        for (int mask = 16; mask >= 4; mask >>= 1) {
+            am0 = max(am0, __shfl_xor_sync(0xffffffffu, am0, mask));
+            am1 = max(am1, __shfl_xor_sync(0xffffffffu, am1, mask));
+            am2 = max(am2, __shfl_xor_sync(0xffffffffu, am2, mask));
+            am3 = max(am3, __shfl_xor_sync(0xffffffffu, am3, mask));
+        }
+        if ((tid & 31u) < 4u) {
+            const uint32_t w = tid >> 5;
+            sm_max[w][tx * 4u + 0u] = am0;
+            sm_max[w][tx * 4u + 1u] = am1;
+            sm_max[w][tx * 4u + 2u] = am2;
+            sm_max[w][tx * 4u + 3u] = am3;
+        }
+        __syncthreads();
+        if (tid < 16u) {
+            uint32_t m = sm_max[0][tid];
+            #pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) m = max(m, sm_max[w][tid]);
+            float q_s = 0.0f, inv_s = 0.0f;
+            const uint32_t exp_u = m >> 23;
+            if (exp_u != 0u && exp_u != 255u) {
+                const int s = tc_exp_shift(m);
+                q_s   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
+                inv_s = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
+            }
+            sm_qs[tid] = q_s;
+            sb_out[col_base + tid] = inv_s;
+        }
+        __syncthreads();
+
+        const float4 qs4 = *reinterpret_cast<const float4*>(&sm_qs[tx * 4u]);
+        uint2* dst2      = reinterpret_cast<uint2*>(q_out);
+
+        for (uint32_t k = total_chunks; k > reg_chunks; ) {
+            --k;
+            const uint32_t r = k * 64u + ty;
+            if (r < rows) {
+                const float4 v = __ldg(src4 + size_t(r) * src_ld4 + col4);
+                const __half2 h0 = __floats2half2_rn(v.x * qs4.x, v.y * qs4.y);
+                const __half2 h1 = __floats2half2_rn(v.z * qs4.z, v.w * qs4.w);
+                dst2[size_t(r) * dst_ld4 + col4] = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+            }
+        }
+        #pragma unroll
+        for (uint32_t k = 0u; k < kRegChunks; ++k) {
+            const uint32_t r = k * 64u + ty;
+            if (r < rows) {
+                const __half2 h0 = __floats2half2_rn(rv[k].x * qs4.x, rv[k].y * qs4.y);
+                const __half2 h1 = __floats2half2_rn(rv[k].z * qs4.z, rv[k].w * qs4.w);
+                dst2[size_t(r) * dst_ld4 + col4] = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+            }
+        }
+        return;
     }
 
-    __shared__ uint32_t smem_max[8][32];
-    __shared__ float smem_scale[32];
-    smem_max[ty][tx] = amax_bits;
+    const uint32_t tx_s = tid & 15u;
+    const uint32_t ty_s = tid >> 4;
+    const uint32_t col  = col_base + tx_s;
+    uint32_t am = 0u;
+    if (col < cols) {
+        for (uint32_t r = ty_s; r < rows; r += 16u) {
+            am = max(am, __float_as_uint(__ldg(&src[size_t(r) * src_ld + col])) & 0x7fffffffu);
+        }
+    }
+    am = max(am, __shfl_xor_sync(0xffffffffu, am, 16));
+    if ((tid & 31u) < 16u) sm_max[tid >> 5][tx_s] = am;
     __syncthreads();
-
-    if (ty == 0u) {
-        uint32_t m = smem_max[0][tx];
+    if (tid < 16u) {
+        uint32_t m = sm_max[0][tid];
         #pragma unroll
-        for (uint32_t w = 1u; w < 8u; ++w) m = max(m, smem_max[w][tx]);
-        float q_scale = 0.f, inv_scale = 0.f;
+        for (uint32_t w = 1u; w < 8u; ++w) m = max(m, sm_max[w][tid]);
+        float q_s = 0.0f, inv_s = 0.0f;
         const uint32_t exp_u = m >> 23;
         if (exp_u != 0u && exp_u != 255u) {
             const int s = tc_exp_shift(m);
-            q_scale   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
-            inv_scale = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
+            q_s   = __uint_as_float(static_cast<uint32_t>(127 + s) << 23);
+            inv_s = __uint_as_float(static_cast<uint32_t>(127 - s) << 23);
         }
-        smem_scale[tx] = q_scale;
-        if (col < cols) sb_out[col] = inv_scale;
+        sm_qs[tid] = q_s;
+        if (col_base + tid < cols) sb_out[col_base + tid] = inv_s;
     }
     __syncthreads();
-
     if (col < cols) {
-        const float s = smem_scale[tx];
-        for (uint32_t r = ty; r < rows; r += 8u) {
+        const float s = sm_qs[tx_s];
+        for (uint32_t r = ty_s; r < rows; r += 16u) {
             q_out[size_t(r) * cols + col] = __float2half_rn(__ldg(&src[size_t(r) * src_ld + col]) * s);
         }
     }

@@ -414,10 +414,45 @@ class CudaBackend(Backend):
 		C = x.shape[-1]
 		H = wgu.shape[-1] // 2
 		eps_bits = f32_bits(out.op.op.eps)
+		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False))
 		hidden = scratch["hidden"]
+		out_conf = scratch.gemm_configs["out"]
 
 		gamma_id = norm_weight.storage.ptr.buffer_id if norm_weight is not None else 0
 		gamma_off = norm_weight.storage.ptr.offset if norm_weight is not None else 0
+
+		if use_fp16_gemm:
+			H2 = H * 2
+			q_buf = scratch["gemm_quant"] if "gemm_quant" in scratch._views else scratch["gu"]
+			q_id, xq_off = q_buf.ptr.buffer_id, q_buf.ptr.offset
+			sx_off = xq_off + ((N * C * 2 + 15) & ~15)
+			wgu_q_off = sx_off + ((N * 4 + 15) & ~15)
+			swgu_off = wgu_q_off + ((C * H2 * 2 + 15) & ~15)
+
+			self.ctx.dispatch("rmsnorm_forward_kernel",
+				[x.storage.ptr.buffer_id, gamma_id, q_id],
+				[x.storage.ptr.offset, gamma_off, xq_off],
+				[N, C | 0x80000000, eps_bits], (N + 3) // 4, 1, 1, 128)
+			self.ctx.dispatch("fp16_quant_colwise_kernel",
+				[wgu.storage.ptr.buffer_id, q_id, q_id],
+				[wgu.storage.ptr.offset, wgu_q_off, swgu_off],
+				[C, H2, H2], (H2 + 15) // 16, 1, 1, 256)
+			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
+				[q_id, q_id, hidden.ptr.buffer_id],
+				[xq_off, wgu_q_off, hidden.ptr.offset],
+				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256)
+
+			sb_off = xq_off + ((H * C * 2 + 15) & ~15)
+			self.ctx.dispatch("fp16_quant_colwise_kernel",
+				[wdown.storage.ptr.buffer_id, q_id, q_id],
+				[wdown.storage.ptr.offset, xq_off, sb_off],
+				[H, C, C], (C + 15) // 16, 1, 1, 256)
+			self._dispatch_hgemm(out_conf,
+				hidden.ptr.buffer_id, hidden.ptr.offset,
+				q_id, xq_off, 0, 0, q_id, sb_off,
+				out.storage.ptr.buffer_id, out.storage.ptr.offset,
+				N, C, H, accum=0)
+			return
 
 		# 1. X_norm = RMSNorm(x) -> out.storage
 		self.ctx.dispatch("rmsnorm_forward_kernel",
@@ -426,38 +461,12 @@ class CudaBackend(Backend):
 			[N, C, eps_bits], (N+3)//4, 1, 1, 128)
 
 		# 2. HIDDEN = SiLU(X_norm @ W_gate) * (X_norm @ W_up) -> hidden
-		if "c_fwd_tile" in scratch.gemm_configs:
-			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
-				[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id],
-				[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset],
-				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256)
-
-			gu = scratch["gu"]
-			c_tile = scratch.gemm_configs["c_fwd_tile"]
-			out_cfgs = scratch.gemm_configs["out"]
-			wdq_off = gu.ptr.offset
-			for c0 in range(0, C, c_tile):
-				c_sub = min(c_tile, C - c0)
-				sb_off = wdq_off + ((H * c_sub * 2 + 15) & ~15)
-				self.ctx.dispatch("fp16_quant_colwise_kernel",
-					[wdown.storage.ptr.buffer_id, gu.ptr.buffer_id, gu.ptr.buffer_id],
-					[wdown.storage.ptr.offset + c0 * 4, wdq_off, sb_off],
-					[H, c_sub, C], (c_sub + 31) // 32, 1, 1, 256)
-				self._dispatch_hgemm(out_cfgs[c_sub],
-					hidden.ptr.buffer_id, hidden.ptr.offset,
-					gu.ptr.buffer_id, wdq_off,
-					0, 0, gu.ptr.buffer_id, sb_off,
-					out.storage.ptr.buffer_id, out.storage.ptr.offset + c0 * 4,
-					N, c_sub, H, accum=0, ldc=C)
-			return
-
 		self.ctx.dispatch("fused_wgu_swiglu_128_kernel",
 			[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id],
 			[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset],
 			[N, H, C], (H+63)//64, (N + 127) // 128, 1, 256)
 
 		# 3. OUT = HIDDEN @ Wdown -> out.storage
-		out_conf = scratch.gemm_configs["out"]
 		self._dispatch_gemm(out_conf,
 			hidden.ptr.buffer_id, hidden.ptr.offset,
 			wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset,
