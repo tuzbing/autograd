@@ -670,6 +670,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				N_tok = B * T
 				arch = device_info[3] if isinstance(device_info, tuple) else 80
 				if use_fp16_gemm and 75 <= arch < 80:
+					if D == 64:
+						bwd_slots.insert(4, ('qdo_meta', (B * H * ((T + 31) // 32),), np.uint32))
 					qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
 					if qkv_qb > ((N_tok * C * 4) & ~15):
 						qslot = ('gemm_quant', (align_up(qkv_qb, 64),), np.uint8)
