@@ -1038,23 +1038,21 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     uint32_t pid_m = pid_m_in, pid_n = pid_n_in;
     if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, flags >> 2, pid_m, pid_n);
     const uint32_t block_m     = pid_m * BM;
-    const uint32_t block_n     = pid_n * BN;
+    uint32_t block_n           = pid_n * BN;
     if (block_m >= M || block_n >= N) return;
     const uint32_t tid_epi     = threadIdx.x;
     const uint32_t warp_id     = tid_epi >> 5;
     const uint32_t lane_id     = tid_epi & 31u;
     const uint32_t warp_m_base = (warp_id / WARPS_N_TC) * 64u;
     const uint32_t warp_n_base = (warp_id % WARPS_N_TC) * 32u;
+    const uint32_t gid         = lane_id >> 2;
+    const uint32_t tid_in_grp  = lane_id & 3u;
 
-    const uint32_t c_stride   = ldc ? ldc : N;
-    const bool accumulate     = (flags & 1u) != 0u;
-    const bool use_ws         = ((flags >> 1) & 1u) != 0u;
-    const bool split_atomic   = (gridDim.z > 1u) && !use_ws;
-    const bool c_div2         = ((c_stride & 1u) == 0u);
-    const bool c_align8       = ((reinterpret_cast<uintptr_t>(C_out) & 7u) == 0u);
-    const bool c_align4       = ((reinterpret_cast<uintptr_t>(C_out) & 3u) == 0u);
-    const uint32_t gid        = lane_id >> 2;
-    const uint32_t tid_in_grp = lane_id & 3u;
+    const bool accumulate      = (flags & 1u) != 0u;
+    const bool use_ws          = ((flags >> 1) & 1u) != 0u;
+    const bool split_atomic    = (gridDim.z > 1u) && !use_ws;
+    const bool split_3proj     = (A_TRANS && !B_TRANS) && ((out_bf16 & 2u) != 0u);
+    out_bf16 &= 1u;
 
     float2 sb_reg[4] = {make_float2(1.f, 1.f), make_float2(1.f, 1.f),
                         make_float2(1.f, 1.f), make_float2(1.f, 1.f)};
@@ -1072,6 +1070,17 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     }
 
     const size_t ws_base = use_ws ? (size_t(blockIdx.z) * size_t(M) * size_t(N)) : 0u;
+    if (split_3proj) {
+        const uint32_t proj_id = block_n / M;
+        block_n -= proj_id * M;
+        N = M;
+        C_out = static_cast<uint8_t*>(C_out) + size_t(proj_id) * size_t(M) * size_t(M) * ((out_bf16 && !use_ws) ? 2u : 4u);
+    }
+    const uint32_t c_stride = ldc ? ldc : N;
+    const bool c_div2       = ((c_stride & 1u) == 0u);
+    const bool c_align8     = ((reinterpret_cast<uintptr_t>(C_out) & 7u) == 0u);
+    const bool c_align4     = ((reinterpret_cast<uintptr_t>(C_out) & 3u) == 0u);
+
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
         #pragma unroll

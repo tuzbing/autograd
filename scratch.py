@@ -691,9 +691,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				if inputs[1].requires_grad or inputs[3].requires_grad or inputs[5].requires_grad:
 					bwd_configs["dw"] = get_cuda_gemm_config(M=C, N=C, K=N_tok, a_transpose=True, device_info=device_info, max_ws_splits=max(1, N_tok//C), use_fp16_gemm=use_fp16_gemm)
 					if tc_fa_bwd:
-						n3_pad = 3 * ((C + 127) // 128) * 128
-						dw3_conf = get_cuda_gemm_config(M=C, N=n3_pad, K=N_tok, a_transpose=True, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True)
-						bwd_configs["dw3_swz"] = (dw3_conf["swizzle_cfg"] >> 2) if False else (dw3_conf["swizzle_cfg"] & 0x3F)
+						bwd_configs["dw_hgemm"] = get_cuda_gemm_config(M=C, N=C, K=N_tok, a_transpose=True, device_info=device_info, max_ws_splits=max(1, N_tok // C), use_fp16_gemm=True, prequant_fp16=True)
+						bwd_configs["dw_hgemm_3c"] = get_cuda_gemm_config(M=C, N=3 * C, K=N_tok, a_transpose=True, device_info=device_info, max_ws_splits=max(1, N_tok // (3 * C)), use_fp16_gemm=True, prequant_fp16=True)
 				if x.requires_grad:
 					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N_tok, N=C, K=C, b_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm)
 					if tc_fa_bwd:

@@ -129,14 +129,14 @@ class CudaBackend(Backend):
 		ldb_val = int(ldb)
 		if conf["use_ws"]:
 			flags = (1 << 1) | (conf["swizzle_cfg"] << 2)
-			u32_ws = [M, N, K, flags, N, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, 0, N, lda_val, ldb_val]
+			u32_ws = [M, N, K, flags, N, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, int(out_bf16) & ~1, N, lda_val, ldb_val]
 			self.ctx.dispatch(conf["kernel"],
 				[a_id, b_id, sa_id, sb_id, ws_id], [a_off, b_off, sa_off, sb_off, ws_off],
 				u32_ws, gx, gy, gz, conf["block_x"], conf["smem_bytes"])
 			count = M * N
 			self.ctx.dispatch("splitk_reduce_accum_kernel",
 				[ws_id, c_id], [ws_off, c_off],
-				[count, sk, int(bool(accum)), int(out_bf16 or 0)],
+				[count, sk, int(bool(accum)), int(out_bf16 or 0) & 1],
 				(count + 255) // 256, 1, 1, 256)
 			return
 		if sk > 1 and not accum:
@@ -896,20 +896,28 @@ class CudaBackend(Backend):
 					[x.storage.ptr.buffer_id, 0, q_id],
 					[x.storage.ptr.offset, 0, q_base],
 					[N, C | 0xC0000000, eps_bits], (N + 3) // 4, 1, 1, 128)
-				bf16_mask = (
-					(int(wq.requires_grad and np.dtype(wq.grad.storage.dtype) == np.dtype(np.uint16)) << 0)
-					| (int(wk.requires_grad and np.dtype(wk.grad.storage.dtype) == np.dtype(np.uint16)) << 1)
-					| (int(wv.requires_grad and np.dtype(wv.grad.storage.dtype) == np.dtype(np.uint16)) << 2)
-				)
-				dwq_id, dwq_off = (wq.grad.storage.ptr.buffer_id, wq.grad.storage.ptr.offset) if wq.requires_grad else (0, 0)
-				dwk_id, dwk_off = (wk.grad.storage.ptr.buffer_id, wk.grad.storage.ptr.offset) if wk.requires_grad else (0, 0)
-				dwv_id, dwv_off = (wv.grad.storage.ptr.buffer_id, wv.grad.storage.ptr.offset) if wv.requires_grad else (0, 0)
-				tiles_n = (C + 127) // 128
-				dw_flags = 4 | int(bool(accumulate)) | (bf16_mask << 8) | (scratch.gemm_configs["dw3_swz"] << 12)
-				self.ctx.dispatch("fused_rms_fa_qkv_tc_128_kernel",
-					[q_id, dqkv_id, q_id, 0, 0, 0, 0, dwq_id, dwk_id, dwv_id, 0, 0],
-					[q_base, dqkv_off, sz_off, 0, 0, 0, 0, dwq_off, dwk_off, dwv_off, 0, 0],
-					[B, T, C, H, dw_flags], 3 * tiles_n, tiles_n, 1, 256)
+				dw_bf16 = int(np.dtype(wq.grad.storage.dtype) == np.dtype(np.uint16)) if wq.requires_grad else 0
+				cc_bytes = C * C * (2 if dw_bf16 else 4)
+				if (wq.requires_grad and wk.requires_grad and wv.requires_grad and (C & 127) == 0
+						and dw_bf16 == int(np.dtype(wk.grad.storage.dtype) == np.dtype(np.uint16)) == int(np.dtype(wv.grad.storage.dtype) == np.dtype(np.uint16))
+						and wq.grad.storage.ptr.buffer_id == wk.grad.storage.ptr.buffer_id == wv.grad.storage.ptr.buffer_id
+						and wk.grad.storage.ptr.offset == wq.grad.storage.ptr.offset + cc_bytes
+						and wv.grad.storage.ptr.offset == wk.grad.storage.ptr.offset + cc_bytes):
+					self._dispatch_hgemm(scratch.gemm_configs["dw_hgemm_3c"],
+						q_id, q_base, dqkv_id, dqkv_off, q_id, sz_off, 0, 0,
+						wq.grad.storage.ptr.buffer_id, wq.grad.storage.ptr.offset,
+						C, 3 * C, N, accum=accumulate, out_bf16=dw_bf16 | 2,
+						ws_id=dq.ptr.buffer_id, ws_off=dq.ptr.offset)
+				else:
+					dw_conf = scratch.gemm_configs["dw_hgemm"]
+					for idx, weight in enumerate((wq, wk, wv)):
+						if weight.requires_grad:
+							w_bf16 = int(np.dtype(weight.grad.storage.dtype) == np.dtype(np.uint16))
+							self._dispatch_hgemm(dw_conf,
+								q_id, q_base, dqkv_id, dqkv_off + idx * C * 2, q_id, sz_off, 0, 0,
+								weight.grad.storage.ptr.buffer_id, weight.grad.storage.ptr.offset,
+								C, C, N, accum=accumulate, ldb=3 * C, out_bf16=w_bf16,
+								ws_id=dq.ptr.buffer_id, ws_off=dq.ptr.offset)
 
 			if x.requires_grad:
 				self.ctx.dispatch("qkv_rmsnorm_quant_kernel",
