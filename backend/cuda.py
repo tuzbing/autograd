@@ -124,12 +124,12 @@ class CudaBackend(Backend):
 		gy = conf["grid_y"]
 		gz = conf["grid_z"]
 		sk = conf["split_k"]
-		ldc_val = int(ldc or N)
+		ldc_val = int(ldc)
 		lda_val = int(lda)
 		ldb_val = int(ldb)
 		if conf["use_ws"]:
 			flags = (1 << 1) | (conf["swizzle_cfg"] << 2)
-			u32_ws = [M, N, K, flags, N, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, int(out_bf16) & ~1, N, lda_val, ldb_val]
+			u32_ws = [M, N, K, flags, 0, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, int(out_bf16) & ~1, 0, lda_val, ldb_val]
 			self.ctx.dispatch(conf["kernel"],
 				[a_id, b_id, sa_id, sb_id, ws_id], [a_off, b_off, sa_off, sb_off, ws_off],
 				u32_ws, gx, gy, gz, conf["block_x"], conf["smem_bytes"])

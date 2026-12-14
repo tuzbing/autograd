@@ -1074,6 +1074,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         const uint32_t proj_id = block_n / M;
         block_n -= proj_id * M;
         N = M;
+        ldc = M;
         C_out = static_cast<uint8_t*>(C_out) + size_t(proj_id) * size_t(M) * size_t(M) * ((out_bf16 && !use_ws) ? 2u : 4u);
     }
     const uint32_t c_stride = ldc ? ldc : N;

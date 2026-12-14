@@ -4500,18 +4500,21 @@ __global__ __launch_bounds__(256, 2) void qkv_rmsnorm_quant_kernel(
                         ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
                         ((reinterpret_cast<uintptr_t>(slot_ptr) & 7u) == 0u);
 
-    if (vec4_w && C <= 768u) {
-        const uint32_t tx        = tid & 3u;
-        const uint32_t ty        = tid >> 2;
-        const uint32_t col4      = (col_base >> 2) + tx;
-        const uint32_t c4_stride = C >> 2;
-        const size_t step4       = size_t(64u) * c4_stride;
-        const float4* p4         = reinterpret_cast<const float4*>(src) + size_t(ty) * c4_stride + col4;
-        float4 rv[12];
+    if (vec4_w) {
+        constexpr uint32_t kRegChunks = 12u;
+        const uint32_t tx             = tid & 3u;
+        const uint32_t ty             = tid >> 2;
+        const uint32_t col4           = (col_base >> 2) + tx;
+        const uint32_t c4_stride      = C >> 2;
+        const uint32_t total_chunks   = (C + 63u) >> 6;
+        const size_t step4            = size_t(64u) * c4_stride;
+        const float4* src4            = reinterpret_cast<const float4*>(src) + col4;
+        const float4* p4              = src4 + size_t(ty) * c4_stride;
+        float4 rv[kRegChunks];
         uint32_t am0 = 0u, am1 = 0u, am2 = 0u, am3 = 0u;
         #pragma unroll
-        for (uint32_t k = 0u; k < 12u; ++k, p4 += step4) {
-            if (ty + k * 64u < C) { 
+        for (uint32_t k = 0u; k < kRegChunks; ++k, p4 += step4) {
+            if (ty + k * 64u < C) {
                 const float4 v = __ldg(p4);
                 rv[k] = v;
                 am0 = max(am0, __float_as_uint(v.x) & 0x7fffffffu);
@@ -4519,6 +4522,13 @@ __global__ __launch_bounds__(256, 2) void qkv_rmsnorm_quant_kernel(
                 am2 = max(am2, __float_as_uint(v.z) & 0x7fffffffu);
                 am3 = max(am3, __float_as_uint(v.w) & 0x7fffffffu);
             }
+        }
+        for (uint32_t r = ty + kRegChunks * 64u; r < C; r += 64u, p4 += step4) {
+            const float4 v = __ldg(p4);
+            am0 = max(am0, __float_as_uint(v.x) & 0x7fffffffu);
+            am1 = max(am1, __float_as_uint(v.y) & 0x7fffffffu);
+            am2 = max(am2, __float_as_uint(v.z) & 0x7fffffffu);
+            am3 = max(am3, __float_as_uint(v.w) & 0x7fffffffu);
         }
         #pragma unroll
         for (int mask = 16; mask >= 4; mask >>= 1) {
@@ -4551,13 +4561,26 @@ __global__ __launch_bounds__(256, 2) void qkv_rmsnorm_quant_kernel(
         }
         __syncthreads();
         const float4 qs4 = *reinterpret_cast<const float4*>(&sm_qs[tx * 4u]);
-        uint2* q_u2      = reinterpret_cast<uint2*>(slot_ptr) + size_t(ty) * c4_stride + col4;
+        uint2* dst2      = reinterpret_cast<uint2*>(slot_ptr) + col4;
+        for (uint32_t k = total_chunks; k > kRegChunks; ) {
+            --k;
+            const uint32_t r = ty + k * 64u;
+            if (r < C) {
+                const float4 v   = __ldg(src4 + size_t(r) * c4_stride);
+                const __half2 h0 = __floats2half2_rn(v.x * qs4.x, v.y * qs4.y);
+                const __half2 h1 = __floats2half2_rn(v.z * qs4.z, v.w * qs4.w);
+                dst2[size_t(r) * c4_stride] = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+            }
+        }
         #pragma unroll
-        for (uint32_t k = 0u; k < 12u; ++k, q_u2 += step4) {
-            if (ty + k * 64u < C) {
+        for (uint32_t k = 0u; k < kRegChunks; ++k) {
+            const uint32_t r = ty + k * 64u;
+            if (r < C) {
                 const __half2 h0 = __floats2half2_rn(rv[k].x * qs4.x, rv[k].y * qs4.y);
                 const __half2 h1 = __floats2half2_rn(rv[k].z * qs4.z, rv[k].w * qs4.w);
-                *q_u2 = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+                dst2[size_t(r) * c4_stride] = make_uint2(
+                    *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
             }
         }
         return;
