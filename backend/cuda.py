@@ -824,23 +824,22 @@ class CudaBackend(Backend):
 				[q.ptr.offset, k.ptr.offset, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 				[B, H, T, D, 0], (total_pairs + 255) // 256, 1, 1, 256)
 
-		# 2. 重算 O（复用 dk）与 LSE，计算 d_val = sum(O * dO)
+		# 2. 重算 O 与 LSE，并在 use_tc_fa 下单趟融合计算 d_val = sum(O * dO) 及 Q_q / dO_q 打包
 		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
-		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
-			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
-			[q.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
-			[B, H, T, C, is_causal, 1, 0],
-			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
 		if use_tc_fa:
-			self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
-				[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
-				[dk.ptr.offset, out.grad.storage.ptr.offset, d_val.ptr.offset],
-				[B, H, T, C | 0x80000000], (T + 31) // 32, B * H, 1, 128)
+			self.ctx.dispatch("flash_attn_fwd_tc_kernel",
+				[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.grad.storage.ptr.buffer_id, lse.ptr.buffer_id],
+				[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.grad.storage.ptr.offset, lse.ptr.offset],
+				[B, H, T, C, is_causal, 2, 0], (T + 63) // 64, B * H, 1, 128)
 		else:
+			self.ctx.dispatch("flash_attn_fwd_kernel",
+				[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
+				[q.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
+				[B, H, T, C, is_causal, 1, 0], (T + 31) // 32, B * H, 1, 256)
 			self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
 				[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
 				[dk.ptr.offset, out.grad.storage.ptr.offset, d_val.ptr.offset],
-				[B, H, T, C], (N * H + 3) // 4, 1, 1, 128)
+				[B, H, T, C], (N * H + 3) // 4, 1, 1, 128)  
 
 		# 3. 注意力反向写出紧凑 [B, T, C] 布局的 dQ_rot, dK_rot, dV，并原地执行反向 RoPE
 		bwd_gz = 1 if D == 64 else 2
@@ -1008,59 +1007,25 @@ class CudaBackend(Backend):
 		else:
 			scale_bits = f32_bits(grad_scale)
 			rs_id, rs_off = row_scale.storage.ptr.buffer_id, row_scale.storage.ptr.offset
-		ignore_bits = int(out_loss.op.op.ignore_index) & 0xFFFFFFFF
-		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False)) and (75 <= self._device_info[3] < 80)
-		if use_fp16_gemm:
-			q_buf = scratch["gemm_quant"]
-			q_id = q_buf.ptr.buffer_id
-			pmax_off = q_buf.ptr.offset
-			xq_off = pmax_off + 1024
-			full_xq = not scratch.gemm_configs.get("has_dw_fp32", False)
-			xq_rows = N if full_xq else chunk_rows
-			wq_off = xq_off + ((xq_rows * C * 2 + 15) & ~15)
-			sx_off = wq_off + ((V * C * 2 + 15) & ~15)
-			sw_off = sx_off + ((max(chunk_rows, C) * 4 + 15) & ~15)
-			sdl_off = sw_off + ((max(V, C) * 4 + 15) & ~15)
-			self._quantize_fp16_tensor(
-				w.storage.ptr.buffer_id, w.storage.ptr.offset,
-				q_id, pmax_off, wq_off, sw_off, V * C, max(V, C))
-			if full_xq:
-				self._quantize_fp16_tensor(
-					x.storage.ptr.buffer_id, x.storage.ptr.offset,
-					q_id, pmax_off, xq_off, sx_off, N * C, max(chunk_rows, C))
-			if need_grad:
-				sdl_len = max(chunk_rows, V)
-				sdl_bits = f32_bits(grad_scale / (float(N) * 16384.0))
-				self.ctx.dispatch("fill_scalar_kernel2", [q_id], [sdl_off], [sdl_len, sdl_bits, 4], (sdl_len + 255) // 256, 1, 1, 256)
 
+		ignore_bits = int(out_loss.op.op.ignore_index) & 0xFFFFFFFF
 		for row_base in range(0, N, chunk_rows):
 			rows = min(chunk_rows, N - row_base)
 			x_off = x.storage.ptr.offset + row_base * C * itemsize
 
 			# 1. logits = X_chunk [rows, C] @ W^T [V, C]
 			logits_conf = scratch.gemm_configs[("logits", rows)]
-			if use_fp16_gemm:
-				xq_cur_off = (xq_off + row_base * C * 2) if full_xq else xq_off
-				if not full_xq:
-					self._quantize_fp16_tensor(
-						x.storage.ptr.buffer_id, x_off,
-						q_id, pmax_off, xq_off, sx_off, rows * C, max(rows, C))
-				self._dispatch_hgemm(logits_conf,
-					q_id, xq_cur_off, q_id, wq_off, q_id, sx_off, q_id, sw_off,
-					logits.ptr.buffer_id, logits.ptr.offset,
-					rows, V, C, accum=0)
-			else:
-				self._dispatch_gemm(logits_conf,
-					x.storage.ptr.buffer_id, x_off,
-					w.storage.ptr.buffer_id, w.storage.ptr.offset,
-					logits.ptr.buffer_id, logits.ptr.offset,
-					rows, V, C, accum=0)
+			self._dispatch_gemm(logits_conf,
+				x.storage.ptr.buffer_id, x_off,
+				w.storage.ptr.buffer_id, w.storage.ptr.offset,
+				logits.ptr.buffer_id, logits.ptr.offset,
+				rows, V, C, accum=0)
 
 			# 2. 单趟在线归约 row_loss / lse，并在需要梯度时原地覆写 dlogits
 			self.ctx.dispatch("fused_linear_ce_logits_to_dlogits_kernel",
 				[logits.ptr.buffer_id, targets.storage.ptr.buffer_id, row_loss.ptr.buffer_id, lse.ptr.buffer_id, rs_id],
 				[logits.ptr.offset, targets.storage.ptr.offset, row_loss.ptr.offset, lse.ptr.offset, rs_off],
-				[rows, V, row_base, N, scale_bits, int(need_grad)|(int(use_fp16_gemm) << 1), ignore_bits],
+				[rows, V, row_base, N, scale_bits, int(need_grad), ignore_bits],
 				rows, 1, 1, 256)
 
 			if not need_grad:
@@ -1071,18 +1036,11 @@ class CudaBackend(Backend):
 				dx_off = x.grad.storage.ptr.offset + row_base * C * itemsize
 				accum_x = int(x.op is None and accumulate)
 				dx_conf = scratch.gemm_configs[("dx", rows)]
-				if use_fp16_gemm:
-					self._dispatch_hgemm(dx_conf,
-						logits.ptr.buffer_id, logits.ptr.offset, q_id, wq_off,
-						q_id, sdl_off, q_id, sw_off,
-						x.grad.storage.ptr.buffer_id, dx_off,
-						rows, C, V, accum=accum_x, lda=2 * V)
-				else:
-					self._dispatch_gemm(dx_conf,
-						logits.ptr.buffer_id, logits.ptr.offset,
-						w.storage.ptr.buffer_id, w.storage.ptr.offset,
-						x.grad.storage.ptr.buffer_id, dx_off,
-						rows, C, V, accum=accum_x)
+				self._dispatch_gemm(dx_conf,
+					logits.ptr.buffer_id, logits.ptr.offset,
+					w.storage.ptr.buffer_id, w.storage.ptr.offset,
+					x.grad.storage.ptr.buffer_id, dx_off,
+					rows, C, V, accum=accum_x)
 
 			# 4. dW += dlogits^T [V, rows] @ X_chunk [rows, C]
 			# FP32 或单分块 BF16 直接寄存器级一次写出；仅多分块 BF16 延迟至二阶段保证全 N 行 FP32 累加精度
@@ -1091,18 +1049,11 @@ class CudaBackend(Backend):
 				accum_w = int((row_base != 0) if dw_fp32 is not None else (accumulate or row_base != 0))
 				dw_conf = scratch.gemm_configs[("dw", rows)]
 				out_bf16 = int(dw_bf16 and dw_fp32 is None)
-				if use_fp16_gemm:
-					self._dispatch_hgemm(dw_conf,
-						logits.ptr.buffer_id, logits.ptr.offset, q_id, xq_cur_off,
-						q_id, sdl_off, q_id, sx_off,
-						dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
-						V, C, rows, accum=accum_w, lda=2 * V, out_bf16=out_bf16)
-				else:
-					self._dispatch_gemm(dw_conf,
-						logits.ptr.buffer_id, logits.ptr.offset,
-						x.storage.ptr.buffer_id, x_off,
-						dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
-						V, C, rows, accum=accum_w, out_bf16=out_bf16)
+				self._dispatch_gemm(dw_conf,
+					logits.ptr.buffer_id, logits.ptr.offset,
+					x.storage.ptr.buffer_id, x_off,
+					dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
+					V, C, rows, accum=accum_w, out_bf16=out_bf16)
 
 		# 5. 归约所有 token 的 row_loss 输出标量 loss
 		self.ctx.dispatch("fused_linear_ce_reduce_kernel",

@@ -1489,6 +1489,134 @@ __device__ __forceinline__ void flash_attn_fwd_tc_impl(
         if (next_kb < key_limit) __syncthreads();
     }
 
+    if constexpr (!IN_FP16) {
+        if (write_lse == 2u) {
+            if (tid_grp == 0u) {
+                if (gq0 < T) lse_out[size_t(bh) * T + gq0] = (l0 > 0.0f) ? fmaf(m0, LN2, logf(l0)) : 0.0f;
+                if (gq1 < T) lse_out[size_t(bh) * T + gq1] = (l1 > 0.0f) ? fmaf(m1, LN2, logf(l1)) : 0.0f;
+            }
+            const uint32_t num_q_tiles = (T + 31u) >> 5;
+            const size_t lse_bytes     = (size_t(B) * H * T * 4u + 63u) & ~size_t(63u);
+            float* d_val               = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(lse_out) + lse_bytes);
+            uint32_t* qdo_meta         = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(d_val) + lse_bytes);
+            float* q_buf               = const_cast<float*>(q);
+            float2* os_f2              = reinterpret_cast<float2*>(smem_kv);
+            const float4* os_f4        = reinterpret_cast<const float4*>(smem_kv);
+            uint32_t* s_max_u          = reinterpret_cast<uint32_t*>(smem_kv);
+            float* s_scale             = reinterpret_cast<float*>(s_max_u + 8u);
+
+            #pragma unroll 1
+            for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                const uint32_t q_tile   = blockIdx.x * 2u + sub;
+                const uint32_t sub_base = q_tile * 32u;
+                if (sub_base >= T) break;
+                const uint32_t tile_rows = min(32u, T - sub_base);
+
+                __syncthreads();
+                if ((warp_id >> 1) == sub) {
+                    const uint32_t r0  = (warp_id & 1u) * 16u + gid;
+                    const uint32_t r1  = r0 + 8u;
+                    const float inv0   = (l0 > 0.0f) ? (INV_P_SCALE / l0) : 0.0f;
+                    const float inv1   = (l1 > 0.0f) ? (INV_P_SCALE / l1) : 0.0f;
+                    const uint32_t swz = gid << 2;
+                    #pragma unroll
+                    for (int dn = 0; dn < 8; ++dn) {
+                        const uint32_t c2 = ((uint32_t(dn) << 2) | tid_grp) ^ swz;
+                        os_f2[(r0 << 5) | c2] = make_float2(o_acc[dn][0] * inv0, o_acc[dn][1] * inv0);
+                        os_f2[(r1 << 5) | c2] = make_float2(o_acc[dn][2] * inv1, o_acc[dn][3] * inv1);
+                    }
+                }
+                __syncthreads();
+
+                float4 ldg_q[4], ldg_do[4];
+                uint32_t uq = 0u, udo = 0u;
+                #pragma unroll
+                for (uint32_t step = 0u; step < 4u; ++step) {
+                    const uint32_t idx4 = tid + step * 128u;
+                    const uint32_t r    = idx4 >> 4;
+                    const uint32_t c16  = idx4 & 15u;
+                    float4 qv  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    float4 dov = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    float dot  = 0.0f;
+                    if (r < tile_rows) {
+                        const uint32_t gq    = sub_base + r;
+                        const uint32_t c     = c16 << 2;
+                        const size_t btc_off = ((size_t(b) * T + gq) * H + h) * 64u + c;
+                        const float4 ov      = os_f4[(r << 4) | (c16 ^ ((r & 7u) << 1))];
+                        dov                  = fa_load_f4(out + btc_off);
+                        const size_t q_off   = q_is_bthd ? btc_off : ((size_t(bh) * T + gq) * 64u + c);
+                        qv                   = fa_load_f4(q_buf + q_off);
+                        dot                  = fa_dot4(ov, dov, 0.0f);
+                    }
+                    #pragma unroll
+                    for (int mask = 8; mask > 0; mask >>= 1) {
+                        dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+                    }
+                    if (c16 == 0u && r < tile_rows) {
+                        d_val[size_t(bh) * T + sub_base + r] = dot;
+                    }
+                    ldg_q[step]  = qv;
+                    ldg_do[step] = dov;
+                    uq  = max(uq,  tc_f4_amax_bits(qv));
+                    udo = max(udo, tc_f4_amax_bits(dov));
+                }
+                #pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) {
+                    uq  = max(uq,  __shfl_xor_sync(0xffffffffu, uq,  mask));
+                    udo = max(udo, __shfl_xor_sync(0xffffffffu, udo, mask));
+                }
+                __syncthreads();
+                if (lane == 0u) {
+                    s_max_u[warp_id]      = uq;
+                    s_max_u[4u + warp_id] = udo;
+                }
+                __syncthreads();
+
+                if (tid == 0u) {
+                    const uint32_t max_q  = max(max(s_max_u[0], s_max_u[1]), max(s_max_u[2], s_max_u[3]));
+                    const uint32_t max_do = max(max(s_max_u[4], s_max_u[5]), max(s_max_u[6], s_max_u[7]));
+                    const bool has_q      = ((max_q  >> 23) != 0u) && ((max_q  >> 23) != 255u);
+                    const bool has_do     = ((max_do >> 23) != 0u) && ((max_do >> 23) != 255u);
+                    int8_t sq_enc = 127, sdo_enc = 127;
+                    float scale_q = 0.0f, scale_do = 0.0f;
+                    if (has_q) {
+                        const int sq = tc_exp_shift(max_q);
+                        sq_enc       = static_cast<int8_t>(sq);
+                        scale_q      = __uint_as_float(static_cast<uint32_t>(127 + sq) << 23);
+                    }
+                    if (has_do) {
+                        const int sdo = tc_exp_shift(max_do);
+                        sdo_enc       = static_cast<int8_t>(sdo);
+                        scale_do      = __uint_as_float(static_cast<uint32_t>(127 + sdo) << 23);
+                    }
+                    s_scale[0] = scale_q;
+                    s_scale[1] = scale_do;
+                    qdo_meta[size_t(bh) * num_q_tiles + q_tile] =
+                        static_cast<uint32_t>(static_cast<uint8_t>(sq_enc)) |
+                        (static_cast<uint32_t>(static_cast<uint8_t>(sdo_enc)) << 8);
+                }
+                __syncthreads();
+
+                const float scale_q  = s_scale[0];
+                const float scale_do = s_scale[1];
+                __half* tile_h       = reinterpret_cast<__half*>(q_buf) + (size_t(bh) * T + sub_base) * 128u;
+                uint2* q_u2          = reinterpret_cast<uint2*>(tile_h);
+                uint2* do_u2         = reinterpret_cast<uint2*>(tile_h + tile_rows * 64u);
+                #pragma unroll
+                for (uint32_t step = 0u; step < 4u; ++step) {
+                    const uint32_t idx4 = tid + step * 128u;
+                    const uint32_t r    = idx4 >> 4;
+                    if (r < tile_rows) {
+                        const uint32_t c16   = idx4 & 15u;
+                        q_u2[r * 16u + c16]  = tc_pack_half4(ldg_q[step],  scale_q);
+                        do_u2[r * 16u + c16] = tc_pack_half4(ldg_do[step], scale_do);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     const bool out_align8 = ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
     if (gq0 < T) {
         const float inv0 = (l0 > 0.0f) ? (INV_P_SCALE / l0) : 0.0f;
@@ -2899,12 +3027,7 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
     const int32_t ignore_idx = static_cast<int32_t>(ignore_index_bits);
     const bool valid = (target != ignore_idx) && (target >= 0) && (static_cast<uint32_t>(target) < V);
     const bool vec4 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
-    const bool do_grad = (need_grad & 1u) != 0u;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
-    const bool out_fp16 = (need_grad & 2u) != 0u;
-#else
-    const bool out_fp16 = false;
-#endif 
+    const bool do_grad = (need_grad != 0u);
 
     if (!valid) {
         if (tid == 0u) {
@@ -2912,17 +3035,7 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
             lse[global_row] = 0.0f;
         }
         if (do_grad) {
-            if (out_fp16) {
-                uint16_t* out_u16 = reinterpret_cast<uint16_t*>(row_ptr);
-                if ((reinterpret_cast<uintptr_t>(out_u16) & 7u) == 0u) {
-                    const uint32_t v4 = V >> 2;
-                    uint2* out_u2 = reinterpret_cast<uint2*>(out_u16);
-                    for (uint32_t i = tid; i < v4; i += 256u) out_u2[i] = make_uint2(0u, 0u);
-                    for (uint32_t c = (v4 << 2) + tid; c < V; c += 256u) out_u16[c] = 0u;
-                } else {
-                    for (uint32_t c = tid; c < V; c += 256u) out_u16[c] = 0u;
-                }
-            } else if (vec4) {
+            if (vec4) {
                 uint32_t v4 = V >> 2;
                 float4* row4 = reinterpret_cast<float4*>(row_ptr);
                 const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2936,7 +3049,6 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
     }
 
     constexpr uint32_t kRegChunks = 4u;
-    constexpr float LOG2E         = 1.4426950408889634f;
     const uint32_t v4             = V >> 2;
     const uint32_t total_chunks   = (v4 + 255u) >> 8;
     float4 rv[kRegChunks];
@@ -2951,49 +3063,23 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
             local_sum += expf(x - local_max);
         }
     };
-    auto update_online4_ex2 = [&](const float4& v) {
-        const float vmax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
-        if (vmax > local_max) {
-            local_sum = isfinite(local_max) ? (local_sum * exp2f((local_max - vmax) * LOG2E)) : 0.0f;
-            local_max = vmax;
-        }
-        if (isfinite(local_max)) {
-            local_sum += exp2f((v.x - local_max) * LOG2E) + exp2f((v.y - local_max) * LOG2E)
-                       + exp2f((v.z - local_max) * LOG2E) + exp2f((v.w - local_max) * LOG2E);
-        }
-    };
 
     if (vec4) {
         const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-        if (out_fp16) {
-            #pragma unroll
-            for (uint32_t k = 0u; k < kRegChunks; ++k) {
-                const uint32_t i = k * 256u + tid;
-                if (i < v4) {
-                    const float4 v = row4[i];
-                    rv[k] = v;
-                    update_online4_ex2(v);
-                }
-            }
-            for (uint32_t i = kRegChunks * 256u + tid; i < v4; i += 256u) {
-                update_online4_ex2(row4[i]);
-            }
-        } else {
-            #pragma unroll
-            for (uint32_t k = 0u; k < kRegChunks; ++k) {
-                const uint32_t i = k * 256u + tid;
-                if (i < v4) {
-                    const float4 v = row4[i];
-                    rv[k] = v;
-                    update_online(v.x); update_online(v.y);
-                    update_online(v.z); update_online(v.w);
-                }
-            }
-            for (uint32_t i = kRegChunks * 256u + tid; i < v4; i += 256u) {
+        #pragma unroll
+        for (uint32_t k = 0u; k < kRegChunks; ++k) {
+            const uint32_t i = k * 256u + tid;
+            if (i < v4) {
                 const float4 v = row4[i];
+                rv[k] = v;
                 update_online(v.x); update_online(v.y);
                 update_online(v.z); update_online(v.w);
             }
+        }
+        for (uint32_t i = kRegChunks * 256u + tid; i < v4; i += 256u) {
+            const float4 v = row4[i];
+            update_online(v.x); update_online(v.y);
+            update_online(v.z); update_online(v.w);
         }
         for (uint32_t c = (v4 << 2) + tid; c < V; c += 256u) update_online(row_ptr[c]);
     } else {
@@ -3016,9 +3102,7 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
     __syncthreads();
 
     const float row_max = smem_stats[0];
-    float adj_sum = (local_sum > 0.0f)
-        ? (local_sum * (out_fp16 ? exp2f((local_max - row_max) * LOG2E) : expf(local_max - row_max)))
-        : 0.0f;
+    float adj_sum = (local_sum > 0.0f) ? (local_sum * expf(local_max - row_max)) : 0.0f;
     float warp_sum = warp_allreduce_sum(adj_sum);
     if (lane == 0u) smem_sum[warp_id] = warp_sum;
     __syncthreads();
@@ -3039,7 +3123,7 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
                 smem_stats[2] = host_scale;
             }
             lse[global_row] = lse_val;
-            smem_stats[1] = out_fp16 ? (-log2f(bsum)) : (1.0f / bsum);
+            smem_stats[1] = 1.0f / bsum;
         }
     }
     if (!do_grad) return;
@@ -3066,67 +3150,6 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
         }
         return make_float4(p0, p1, p2, p3);
     };
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
-    if (out_fp16) {
-        __half* out_h     = reinterpret_cast<__half*>(row_ptr);
-        const float q_mul = row_scale ? (__ldg(&row_scale[global_row]) * float(total_rows) * 16384.0f) : 16384.0f;
-        const bool zero_q = (q_mul == 0.0f);
-        const float sgn_q = (q_mul < 0.0f) ? -1.0f : 1.0f;
-        const float sh_l2 = zero_q ? -INFINITY : ((row_scale ? log2f(fabsf(q_mul)) : 14.0f) + inv_sum);
-        auto pack_dlogits4 = [&](uint32_t i, const float4& v) -> uint2 {
-            if (zero_q) return make_uint2(0u, 0u);
-            float qp0 = sgn_q * exp2f(fmaf(v.x - row_max, LOG2E, sh_l2));
-            float qp1 = sgn_q * exp2f(fmaf(v.y - row_max, LOG2E, sh_l2));
-            float qp2 = sgn_q * exp2f(fmaf(v.z - row_max, LOG2E, sh_l2));
-            float qp3 = sgn_q * exp2f(fmaf(v.w - row_max, LOG2E, sh_l2));
-            if (i == tgt_i4) {
-                if (tgt_ln4 == 0u) qp0 -= q_mul;
-                else if (tgt_ln4 == 1u) qp1 -= q_mul;
-                else if (tgt_ln4 == 2u) qp2 -= q_mul;
-                else qp3 -= q_mul;
-            }
-            const __half2 h0 = __floats2half2_rn(qp0, qp1);
-            const __half2 h1 = __floats2half2_rn(qp2, qp3);
-            return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
-        };
-        if (vec4) {
-            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
-            uint2* out_u2      = reinterpret_cast<uint2*>(out_h);
-            #pragma unroll
-            for (uint32_t k = 0u; k < kRegChunks; ++k) {
-                const uint32_t i = k * 256u + tid;
-                if (i < v4) out_u2[i] = pack_dlogits4(i, rv[k]);
-            }
-            for (uint32_t ep = kRegChunks; ep < total_chunks; ep <<= 1) {
-                const uint32_t ep_end = min(total_chunks, ep << 1);
-                for (uint32_t k = ep; k < ep_end; ++k) {
-                    const uint32_t i = k * 256u + tid;
-                    if (i < v4) out_u2[i] = pack_dlogits4(i, row4[i]);
-                }
-                if (ep_end < total_chunks) __syncthreads();
-            }
-            if ((V & 3u) != 0u) __syncthreads();
-            if (c_rem < V) {
-                float qp = zero_q ? 0.0f : (sgn_q * exp2f(fmaf(vc_rem - row_max, LOG2E, sh_l2)));
-                if (c_rem == u_target) qp -= q_mul;
-                out_h[c_rem] = __float2half_rn(qp);
-            }
-        } else {
-            for (uint32_t base_c = 0u; base_c < V; base_c += 256u) {
-                const uint32_t c = base_c + tid;
-                const float vc = (c < V) ? row_ptr[c] : 0.0f;
-                __syncthreads();
-                if (c < V) {
-                    float qp = zero_q ? 0.0f : (sgn_q * exp2f(fmaf(vc - row_max, LOG2E, sh_l2)));
-                    if (c == u_target) qp -= q_mul;
-                    out_h[c] = __float2half_rn(qp);
-                }
-            }
-        }
-        return;
-    }
-#endif
 
     if (vec4) {
         float4* row4 = reinterpret_cast<float4*>(row_ptr);

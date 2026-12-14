@@ -240,8 +240,6 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 			fwd.gemm_configs = configs
 			bwd = None
 		elif x.device == "cuda":
-			arch = device_info[3] if isinstance(device_info, tuple) else 80
-			ce_tc_fp16 = bool(use_fp16_gemm) and (75 <= arch < 80)
 			dw_bf16 = w.requires_grad and str(getattr(w, "grad_dtype", "")).lower() in ("bf16", "bfloat16")
 			mlp_node = x.op.inputs[1].op if (x.op is not None and x.op.op.op_name == "Add" and len(x.op.inputs) == 2) else None
 			mlp_bwd_bytes = 0
@@ -250,11 +248,6 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 				mlp_bwd_bytes = align_up(N * 2 * H * 4, 64) + align_up(N * H * 4, 64)
 			ce_base_bytes = 2 * align_up(N * 4, 64) + align_up(logits_rows * V * 4, 64)
 			has_dw_fp32 = bool(dw_bf16 and N > logits_rows and ce_base_bytes + align_up(V * C * 4, 64) <= mlp_bwd_bytes)
-			if ce_tc_fp16 and not has_dw_fp32:
-				r2 = max(1, min(1024, logits_budget_elements // V, N))
-				q2 = 1024 + align_up(N * C * 2, 16) + align_up(V * C * 2, 16) + align_up(max(r2, C) * 4, 16) + align_up(max(V, C) * 4, 16) + align_up(max(r2, V) * 4, 16)
-				if r2 > logits_rows and 2 * align_up(N * 4, 64) + align_up(r2 * V * 4, 64) + align_up(q2, 64) <= mlp_bwd_bytes:
-					logits_rows = r2
 			slots = [
 				('row_loss', (N, 1), x.dtype),
 				('lse',      (N, 1), x.dtype),
@@ -262,23 +255,14 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 			]
 			if has_dw_fp32:
 				slots.append(('dw_fp32', (V, C), np.float32))
-			if ce_tc_fp16:
-				xq_rows = logits_rows if has_dw_fp32 else N
-				quant_bytes = (1024
-					+ align_up(xq_rows * C * 2, 16)
-					+ align_up(V * C * 2, 16)
-					+ align_up(max(logits_rows, C) * 4, 16)
-					+ align_up(max(V, C) * 4, 16)
-					+ align_up(max(logits_rows, V) * 4, 16))
-				slots.append(('gemm_quant', (align_up(quant_bytes, 64),), np.uint8))
 			configs = {"has_dw_fp32": has_dw_fp32}
 			row_sizes = [logits_rows] + ([N % logits_rows] if N % logits_rows else [])
 			for rows in row_sizes:
-				configs[("logits", rows)] = get_cuda_gemm_config(M=rows, N=V, K=C, b_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm)
+				configs[("logits", rows)] = get_cuda_gemm_config(M=rows, N=V, K=C, b_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm)
 				if x.requires_grad:
-					configs[("dx", rows)] = get_cuda_gemm_config(M=rows, N=C, K=V, b_transpose=False, device_info=device_info, use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm)
+					configs[("dx", rows)] = get_cuda_gemm_config(M=rows, N=C, K=V, b_transpose=False, device_info=device_info, use_fp16_gemm=use_fp16_gemm)
 				if w.requires_grad:
-					configs[("dw", rows)] = get_cuda_gemm_config(M=V, N=C, K=rows, a_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm)
+					configs[("dw", rows)] = get_cuda_gemm_config(M=V, N=C, K=rows, a_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm)
 
 			if w.requires_grad and N > logits_rows and not has_dw_fp32:
 				capacity = logits_rows * V
