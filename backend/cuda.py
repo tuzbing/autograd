@@ -124,19 +124,19 @@ class CudaBackend(Backend):
 		gy = conf["grid_y"]
 		gz = conf["grid_z"]
 		sk = conf["split_k"]
-		ldc_val = int(ldc or N)
+		ldc_val = int(ldc)
 		lda_val = int(lda)
 		ldb_val = int(ldb)
 		if conf["use_ws"]:
 			flags = (1 << 1) | (conf["swizzle_cfg"] << 2)
-			u32_ws = [M, N, K, flags, N, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, 0, N, lda_val, ldb_val]
+			u32_ws = [M, N, K, flags, 0, lda_val, ldb_val] if out_bf16 is None else [M, N, K, flags, int(out_bf16) & ~1, 0, lda_val, ldb_val]
 			self.ctx.dispatch(conf["kernel"],
 				[a_id, b_id, sa_id, sb_id, ws_id], [a_off, b_off, sa_off, sb_off, ws_off],
 				u32_ws, gx, gy, gz, conf["block_x"], conf["smem_bytes"])
 			count = M * N
 			self.ctx.dispatch("splitk_reduce_accum_kernel",
 				[ws_id, c_id], [ws_off, c_off],
-				[count, sk, int(bool(accum)), int(out_bf16 or 0)],
+				[count, sk, int(bool(accum)), int(out_bf16 or 0) & 1],
 				(count + 255) // 256, 1, 1, 256)
 			return
 		if sk > 1 and not accum:
@@ -854,6 +854,86 @@ class CudaBackend(Backend):
 			[B, H, T, C, is_causal], 
 			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, bwd_gz, 128 if use_tc_fa else 256)
 
+		if use_tc_fa:
+			need_db = any(b.requires_grad for b in (bq, bk, bv))
+			need_dw = any(w.requires_grad for w in (wq, wk, wv))
+			dqkv_id, dqkv_off = k.ptr.buffer_id, k.ptr.offset
+			dqkv_bytes = (N * 3 * C * 2 + 15) & ~15
+			sd_bytes = (N * 4 + 15) & ~15
+			sd_off = dqkv_off + dqkv_bytes
+			db_off = sd_off + sd_bytes
+			if need_db:
+				self.ctx.memset_zero(dqkv_id, db_off, 3 * C * 4)
+			proj_stride_f32 = (dk.ptr.offset - dq.ptr.offset) // 4
+			self.ctx.dispatch("rope_qk_inplace_kernel",
+				[dq.ptr.buffer_id, dqkv_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
+				[dq.ptr.offset, dqkv_off, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
+				[B, H, T, proj_stride_f32, 4 if need_db else 3], (N + 7) // 8, 1, 1, 256)
+
+			if need_db:
+				for idx, bias in enumerate((bq, bk, bv)):
+					if bias.requires_grad:
+						accum_b = int(bias.op is None and bool(accumulate))
+						db_bf16 = int(np.dtype(bias.grad.storage.dtype) == np.dtype(np.uint16))
+						vb = int((C % 4 == 0) and not db_bf16 and (bias.grad.storage.ptr.offset % 16 == 0))
+						nw = (C >> 2) if vb else C
+						self.ctx.dispatch("add_residual_backward_kernel",
+							[dqkv_id, bias.grad.storage.ptr.buffer_id, 0],
+							[db_off + idx * C * 4, bias.grad.storage.ptr.offset, 0],
+							[C, vb, accum_b, 0, db_bf16, 0], (nw + 255) // 256, 1, 1, 256)
+
+			q_id, q_base = q_buf.ptr.buffer_id, q_buf.ptr.offset
+			sx_off = q_base + ((N * C * 2 + 15) & ~15)
+			sz_off = sx_off + ((N * 4 + 15) & ~15)
+			wqkv_off = sz_off + ((C * 4 + 15) & ~15)
+			sw_qkv_off = wqkv_off + ((C * 3 * C * 2 + 15) & ~15)
+
+			if need_dw:
+				self.ctx.dispatch("swiglu_backward_h16_kernel",
+					[q_id, dqkv_id, q_id], [sx_off, sd_off, sz_off],
+					[N, C | 0x80000000], 1, 1, 1, 256)
+				self.ctx.dispatch("rmsnorm_forward_kernel",
+					[x.storage.ptr.buffer_id, 0, q_id],
+					[x.storage.ptr.offset, 0, q_base],
+					[N, C | 0xC0000000, eps_bits], (N + 3) // 4, 1, 1, 128)
+				dw_bf16 = int(np.dtype(wq.grad.storage.dtype) == np.dtype(np.uint16)) if wq.requires_grad else 0
+				cc_bytes = C * C * (2 if dw_bf16 else 4)
+				if (wq.requires_grad and wk.requires_grad and wv.requires_grad and (C & 127) == 0
+						and dw_bf16 == int(np.dtype(wk.grad.storage.dtype) == np.dtype(np.uint16)) == int(np.dtype(wv.grad.storage.dtype) == np.dtype(np.uint16))
+						and wq.grad.storage.ptr.buffer_id == wk.grad.storage.ptr.buffer_id == wv.grad.storage.ptr.buffer_id
+						and wk.grad.storage.ptr.offset == wq.grad.storage.ptr.offset + cc_bytes
+						and wv.grad.storage.ptr.offset == wk.grad.storage.ptr.offset + cc_bytes):
+					self._dispatch_hgemm(scratch.gemm_configs["dw_hgemm_3c"],
+						q_id, q_base, dqkv_id, dqkv_off, q_id, sz_off, 0, 0,
+						wq.grad.storage.ptr.buffer_id, wq.grad.storage.ptr.offset,
+						C, 3 * C, N, accum=accumulate, out_bf16=dw_bf16 | 2,
+						ws_id=dq.ptr.buffer_id, ws_off=dq.ptr.offset)
+				else:
+					dw_conf = scratch.gemm_configs["dw_hgemm"]
+					for idx, weight in enumerate((wq, wk, wv)):
+						if weight.requires_grad:
+							w_bf16 = int(np.dtype(weight.grad.storage.dtype) == np.dtype(np.uint16))
+							self._dispatch_hgemm(dw_conf,
+								q_id, q_base, dqkv_id, dqkv_off + idx * C * 2, q_id, sz_off, 0, 0,
+								weight.grad.storage.ptr.buffer_id, weight.grad.storage.ptr.offset,
+								C, C, N, accum=accumulate, ldb=3 * C, out_bf16=w_bf16,
+								ws_id=dq.ptr.buffer_id, ws_off=dq.ptr.offset)
+
+			if x.requires_grad:
+				self.ctx.dispatch("qkv_rmsnorm_quant_kernel",
+					[0, wq.storage.ptr.buffer_id, wk.storage.ptr.buffer_id, wv.storage.ptr.buffer_id, q_id],
+					[0, wq.storage.ptr.offset, wk.storage.ptr.offset, wv.storage.ptr.offset, wqkv_off],
+					[N, C | 0x80000000, 0], (C + 7) // 8, 1, 1, 256)
+				dx_conf = scratch.gemm_configs["dx_norm_3c"]
+				self._dispatch_hgemm(dx_conf,
+					dqkv_id, dqkv_off, q_id, wqkv_off, dqkv_id, sd_off, q_id, sw_qkv_off,
+					q.ptr.buffer_id, q.ptr.offset, N, C, 3 * C, accum=0)
+				accum_x = int(x.op is not None or bool(accumulate))
+				self.ctx.dispatch("rmsnorm_backward_kernel",
+					[x.storage.ptr.buffer_id, q.ptr.buffer_id, 0, x.grad.storage.ptr.buffer_id, 0],
+					[x.storage.ptr.offset, q.ptr.offset, 0, x.grad.storage.ptr.offset, 0],
+					[N, C, eps_bits, accum_x], (N + 3) // 4, 1, 1, 128)
+			return
 		self.ctx.dispatch("rope_qk_inplace_kernel",
 			[dq.ptr.buffer_id, dk.ptr.buffer_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
 			[dq.ptr.offset, dk.ptr.offset, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
@@ -1090,7 +1170,7 @@ class CudaBackend(Backend):
 		if numel <= 0:
 			return
 		grad_bf16 = int(np.dtype(g_storage.dtype) == np.dtype(np.uint16))
-		n_groups = (numel + 255) // 256
+		n_groups = min(int(prod(partial.shape)), (numel + 255) // 256)
 		self.ctx.dispatch("grad_norm_sq_kernel",
 			[g_storage.ptr.buffer_id, partial.ptr.buffer_id],
 			[g_storage.ptr.offset, partial.ptr.offset],
