@@ -1009,25 +1009,25 @@ class CudaBackend(Backend):
 			scale_bits = f32_bits(grad_scale)
 			rs_id, rs_off = row_scale.storage.ptr.buffer_id, row_scale.storage.ptr.offset
 		ignore_bits = int(out_loss.op.op.ignore_index) & 0xFFFFFFFF
-		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False))
+		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False)) and (75 <= self._device_info[3] < 80)
 		if use_fp16_gemm:
 			q_buf = scratch["gemm_quant"]
 			q_id = q_buf.ptr.buffer_id
 			pmax_off = q_buf.ptr.offset
 			xq_off = pmax_off + 1024
-			wq_off = xq_off + ((chunk_rows * C * 2 + 15) & ~15)
+			full_xq = not scratch.gemm_configs.get("has_dw_fp32", False)
+			xq_rows = N if full_xq else chunk_rows
+			wq_off = xq_off + ((xq_rows * C * 2 + 15) & ~15)
 			sx_off = wq_off + ((V * C * 2 + 15) & ~15)
 			sw_off = sx_off + ((max(chunk_rows, C) * 4 + 15) & ~15)
 			sdl_off = sw_off + ((max(V, C) * 4 + 15) & ~15)
-			w_cnt, w_sw_len = V * C, max(V, C)
-			w_part = min(256, max(1, ((w_cnt + 3) // 4 + 255) // 256))
-			self.ctx.dispatch("fp16_amax_reduce_kernel",
-				[w.storage.ptr.buffer_id, q_id], [w.storage.ptr.offset, pmax_off],
-				[w_cnt], w_part, 1, 1, 256)
-			self.ctx.dispatch("fp16_quant_tensor_kernel",
-				[w.storage.ptr.buffer_id, q_id, q_id, q_id],
-				[w.storage.ptr.offset, pmax_off, wq_off, sw_off],
-				[w_cnt, w_part, w_sw_len], min(1024, max(1, (max((w_cnt + 3) // 4, w_sw_len) + 255) // 256)), 1, 1, 256)
+			self._quantize_fp16_tensor(
+				w.storage.ptr.buffer_id, w.storage.ptr.offset,
+				q_id, pmax_off, wq_off, sw_off, V * C, max(V, C))
+			if full_xq:
+				self._quantize_fp16_tensor(
+					x.storage.ptr.buffer_id, x.storage.ptr.offset,
+					q_id, pmax_off, xq_off, sx_off, N * C, max(chunk_rows, C))
 			if need_grad:
 				sdl_len = max(chunk_rows, V)
 				sdl_bits = f32_bits(grad_scale / (float(N) * 16384.0))
@@ -1040,17 +1040,13 @@ class CudaBackend(Backend):
 			# 1. logits = X_chunk [rows, C] @ W^T [V, C]
 			logits_conf = scratch.gemm_configs[("logits", rows)]
 			if use_fp16_gemm:
-				x_cnt, x_sx_len = rows * C, max(rows, C)
-				x_part = min(256, max(1, ((x_cnt + 3) // 4 + 255) // 256))
-				self.ctx.dispatch("fp16_amax_reduce_kernel",
-					[x.storage.ptr.buffer_id, q_id], [x_off, pmax_off],
-					[x_cnt], x_part, 1, 1, 256)
-				self.ctx.dispatch("fp16_quant_tensor_kernel",
-					[x.storage.ptr.buffer_id, q_id, q_id, q_id],
-					[x_off, pmax_off, xq_off, sx_off],
-					[x_cnt, x_part, x_sx_len], min(1024, max(1, (max((x_cnt + 3) // 4, x_sx_len) + 255) // 256)), 1, 1, 256)
+				xq_cur_off = (xq_off + row_base * C * 2) if full_xq else xq_off
+				if not full_xq:
+					self._quantize_fp16_tensor(
+						x.storage.ptr.buffer_id, x_off,
+						q_id, pmax_off, xq_off, sx_off, rows * C, max(rows, C))
 				self._dispatch_hgemm(logits_conf,
-					q_id, xq_off, q_id, wq_off, q_id, sx_off, q_id, sw_off,
+					q_id, xq_cur_off, q_id, wq_off, q_id, sx_off, q_id, sw_off,
 					logits.ptr.buffer_id, logits.ptr.offset,
 					rows, V, C, accum=0)
 			else:
@@ -1097,7 +1093,7 @@ class CudaBackend(Backend):
 				out_bf16 = int(dw_bf16 and dw_fp32 is None)
 				if use_fp16_gemm:
 					self._dispatch_hgemm(dw_conf,
-						logits.ptr.buffer_id, logits.ptr.offset, q_id, xq_off,
+						logits.ptr.buffer_id, logits.ptr.offset, q_id, xq_cur_off,
 						q_id, sdl_off, q_id, sx_off,
 						dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
 						V, C, rows, accum=accum_w, lda=2 * V, out_bf16=out_bf16)
