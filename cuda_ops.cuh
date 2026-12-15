@@ -2899,7 +2899,8 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
     const int32_t ignore_idx = static_cast<int32_t>(ignore_index_bits);
     const bool valid = (target != ignore_idx) && (target >= 0) && (static_cast<uint32_t>(target) < V);
     const bool vec4 = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u);
-    const bool do_grad = (need_grad != 0u);
+    const bool do_grad = (need_grad & 1u) != 0u;
+    const bool out_fp16 = (need_grad & 2u) != 0u;
 
     if (!valid) {
         if (tid == 0u) {
@@ -2907,7 +2908,10 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
             lse[global_row] = 0.0f;
         }
         if (do_grad) {
-            if (vec4) {
+            if (out_fp16) {
+                uint16_t* out_u16 = reinterpret_cast<uint16_t*>(row_ptr);
+                for (uint32_t c = tid; c < V; c += 256u) out_u16[c] = 0u;
+            } else if (vec4) {
                 uint32_t v4 = V >> 2;
                 float4* row4 = reinterpret_cast<float4*>(row_ptr);
                 const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3022,6 +3026,48 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
         }
         return make_float4(p0, p1, p2, p3);
     };
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+    if (out_fp16) {
+        __half* out_h     = reinterpret_cast<__half*>(row_ptr);
+        const float q_mul = row_scale ? (__ldg(&row_scale[global_row]) * float(total_rows) * 16384.0f) : 16384.0f;
+        if (vec4) {
+            const float4* row4 = reinterpret_cast<const float4*>(row_ptr);
+            uint2* out_u2      = reinterpret_cast<uint2*>(out_h);
+            #pragma unroll
+            for (uint32_t k = 0u; k < kRegChunks; ++k) {
+                const uint32_t i = k * 256u + tid;
+                if (i < v4) out_u2[i] = tc_pack_half4(grad4_from_v(i, rv[k]), q_mul);
+            }
+            for (uint32_t ep = kRegChunks; ep < total_chunks; ep <<= 1) {
+                const uint32_t ep_end = min(total_chunks, ep << 1);
+                for (uint32_t k = ep; k < ep_end; ++k) {
+                    const uint32_t i = k * 256u + tid;
+                    if (i < v4) out_u2[i] = tc_pack_half4(grad4_from_v(i, row4[i]), q_mul);
+                }
+                if (ep_end < total_chunks) __syncthreads();
+            }
+            if ((V & 3u) != 0u) __syncthreads();
+            if (c_rem < V) {
+                float p = expf(vc_rem - row_max) * inv_sum;
+                if (c_rem == u_target) p -= 1.0f;
+                out_h[c_rem] = __float2half_rn(p * q_mul);
+            }
+        } else {
+            for (uint32_t base_c = 0u; base_c < V; base_c += 256u) {
+                const uint32_t c = base_c + tid;
+                const float vc = (c < V) ? row_ptr[c] : 0.0f;
+                __syncthreads();
+                if (c < V) {
+                    float p = expf(vc - row_max) * inv_sum;
+                    if (c == u_target) p -= 1.0f;
+                    out_h[c] = __float2half_rn(p * q_mul);
+                }
+            }
+        }
+        return;
+    }
+#endif
 
     if (vec4) {
         float4* row4 = reinterpret_cast<float4*>(row_ptr);
