@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -24,13 +23,6 @@ namespace py = pybind11;
                                      cudaGetErrorString(err__));               \
         }                                                                      \
 	} while (0)
-
-struct CudaGraphExec {
-	cudaGraphExec_t exec = nullptr;
-	~CudaGraphExec() {
-		if (exec) cudaGraphExecDestroy(exec);
-	}
-};
 
 class CudaContext {
 	private:
@@ -163,44 +155,6 @@ class CudaContext {
         	CUDA_CHECK(cudaStreamSynchronize(stream_));
         }
 
-		void begin_capture() {
-        	CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-        }
-
-        std::shared_ptr<CudaGraphExec> end_capture() {
-        	cudaGraph_t graph = nullptr;
-        	CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
-        	auto holder = std::make_shared<CudaGraphExec>();
-#if CUDART_VERSION >= 12000
-        	cudaError_t err = cudaGraphInstantiate(&holder->exec, graph, 0);
-#else
-        	cudaError_t err = cudaGraphInstantiate(&holder->exec, graph, nullptr, nullptr, 0);
-#endif
-        	cudaGraphDestroy(graph);
-        	CUDA_CHECK(err);
-        	return holder;
-        }
-
-        void abort_capture() {
-        	cudaGraph_t graph = nullptr;
-        	cudaStreamEndCapture(stream_, &graph);
-        	if (graph) cudaGraphDestroy(graph);
-        }
-
-        void launch_graph(const std::shared_ptr<CudaGraphExec>& holder) {
-        	if (holder && holder->exec) {
-        		CUDA_CHECK(cudaGraphLaunch(holder->exec, stream_));
-        	}
-        }
-
-        void copy_d2d_async(uintptr_t dst_id, size_t dst_off, uintptr_t src_id, size_t src_off, size_t nbytes) {
-        	if (nbytes == 0) return;
-        	CUDA_CHECK(cudaMemcpyAsync(
-        		reinterpret_cast<char*>(dst_id) + dst_off,
-        		reinterpret_cast<const char*>(src_id) + src_off,
-        		nbytes, cudaMemcpyDeviceToDevice, stream_));
-        }
-
         void dispatch(const std::string& name,
         			  const std::vector<uintptr_t>& buf_ids,
         			  const std::vector<size_t>& offsets,
@@ -284,7 +238,6 @@ static CudaContext& get_ctx() {
 }
 
 PYBIND11_MODULE(cuda_ext, m) {
-	py::class_<CudaGraphExec, std::shared_ptr<CudaGraphExec>>(m, "CudaGraphExec");
     py::class_<CudaContext>(m, "CudaContext")
         .def("max_buffer_length", &CudaContext::max_buffer_length)
         .def("num_sms", &CudaContext::num_sms)
@@ -295,11 +248,6 @@ PYBIND11_MODULE(cuda_ext, m) {
         .def("begin_pass", &CudaContext::begin_pass)
         .def("end_pass", &CudaContext::end_pass)
         .def("synchronize", &CudaContext::synchronize)
-        .def("begin_capture", &CudaContext::begin_capture)
-        .def("end_capture", &CudaContext::end_capture)
-        .def("abort_capture", &CudaContext::abort_capture)
-        .def("launch_graph", &CudaContext::launch_graph)
-        .def("copy_d2d_async", &CudaContext::copy_d2d_async)
         .def("dispatch", &CudaContext::dispatch,
              py::arg("name"), py::arg("buf_ids"), py::arg("offsets"), py::arg("u32_args"),
              py::arg("grid_x"), py::arg("grid_y"), py::arg("grid_z"), py::arg("block_x"),
