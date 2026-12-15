@@ -136,8 +136,7 @@ __device__ __forceinline__ void mbar_init(uint64_t* bar, uint32_t expected) {
 __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 #if __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    uint64_t state;
-    asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(state) : "r"(addr) : "memory"); (void)state;
+    asm volatile("{\n\t .reg .b64 st;\n\t mbarrier.arrive.shared.b64 st, [%0];\n\t }\n" :: "r"(addr) : "memory");
 #endif
 }
 
@@ -1183,12 +1182,6 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
     const bool persistent     = (gridDim.y == 1u && gridDim.z == 1u);
     const uint32_t split_k    = persistent ? (1u << ((swz_cfg >> 12) & 3u)) : gridDim.z;
 
-    const uint32_t grid_m       = (M + BM - 1u) / BM;
-    const uint32_t grid_n       = (N + BN - 1u) / BN;
-    const uint32_t mn_tiles     = grid_m * grid_n;
-    const uint32_t total_tiles  = mn_tiles * split_k;
-    const uint32_t total_kt     = (K + BK - 1u) / BK;
-    const uint32_t kt_per_split = (total_kt + split_k - 1u) / split_k;
     const uint32_t cs_rows      = half_cs ? (BM >> 1) : BM;
     const uint32_t epi_passes   = half_cs ? 2u : 1u;
 
@@ -1217,6 +1210,12 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
 
     auto next_tile = [&](uint32_t& iter, uint32_t& block_m, uint32_t& block_n,
                          uint32_t& split_id, uint32_t& k_start, uint32_t& k_end) -> bool {
+        const uint32_t grid_m       = (M + BM - 1u) / BM;
+        const uint32_t grid_n       = (N + BN - 1u) / BN;
+        const uint32_t mn_tiles     = grid_m * grid_n;
+        const uint32_t total_tiles  = mn_tiles * split_k;
+        const uint32_t total_kt     = (K + BK - 1u) / BK;
+        const uint32_t kt_per_split = (total_kt + split_k - 1u) / split_k;
         uint32_t pid_m, pid_n;
         if (persistent) {
             const uint32_t tile_id = blockIdx.x + (iter++) * gridDim.x;
@@ -1255,42 +1254,47 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
         while (next_tile(iter, block_m, block_n, split_id, k_start, k_end)) {
             if (block_m >= M || block_n >= N || k_start >= k_end) continue;
 
+            uint32_t rem_kt = (k_end - k_start + BK - 1u) / BK;
             float acc[8][8] = {0.f};
-            for (uint32_t kt = k_start; kt < k_end; kt += BK) {
+            for (; rem_kt > 0u; --rem_kt) {
                 mbar_wait_parity(&full_bar[stg], phase);
                 const float4* As_stg = ab_base + stg * STAGE_AB_F4;
                 const float4* Bs_stg = As_stg + STAGE_A_F4;
 
                 if constexpr (A_TRANS && !B_TRANS) {
-                    float4 fa[2][2], fb[2][2];
-                    fa[0][0] = As_stg[swz_mnmajor_f4(0u, m_vec0, BM_VEC)];
-                    fa[0][1] = As_stg[swz_mnmajor_f4(0u, m_vec1, BM_VEC)];
-                    fb[0][0] = Bs_stg[swz_mnmajor_f4(0u, n_vec0, BN_VEC)];
-                    fb[0][1] = Bs_stg[swz_mnmajor_f4(0u, n_vec1, BN_VEC)];
+                    #pragma unroll 1
+                    for (uint32_t c4 = 0u; c4 < 4u; ++c4) {
+                        const uint32_t kb = c4 << 2;
+                        float4 fa[2][2], fb[2][2];
+                        fa[0][0] = As_stg[swz_mnmajor_f4(kb, m_vec0, BM_VEC)];
+                        fa[0][1] = As_stg[swz_mnmajor_f4(kb, m_vec1, BM_VEC)];
+                        fb[0][0] = Bs_stg[swz_mnmajor_f4(kb, n_vec0, BN_VEC)];
+                        fb[0][1] = Bs_stg[swz_mnmajor_f4(kb, n_vec1, BN_VEC)];
 
-                    #pragma unroll
-                    for (int k = 0; k < 16; ++k) {
-                        if (k < 15) {
-                            const uint32_t nk = uint32_t(k + 1);
-                            const int nb = (k + 1) & 1;
-                            fa[nb][0] = As_stg[swz_mnmajor_f4(nk, m_vec0, BM_VEC)];
-                            fa[nb][1] = As_stg[swz_mnmajor_f4(nk, m_vec1, BM_VEC)];
-                            fb[nb][0] = Bs_stg[swz_mnmajor_f4(nk, n_vec0, BN_VEC)];
-                            fb[nb][1] = Bs_stg[swz_mnmajor_f4(nk, n_vec1, BN_VEC)];
-                        }
-                        const int cb = k & 1;
-                        const float av[8] = {fa[cb][0].x, fa[cb][0].y, fa[cb][0].z, fa[cb][0].w,
-                                             fa[cb][1].x, fa[cb][1].y, fa[cb][1].z, fa[cb][1].w};
-                        const float bv[8] = {fb[cb][0].x, fb[cb][0].y, fb[cb][0].z, fb[cb][0].w,
-                                             fb[cb][1].x, fb[cb][1].y, fb[cb][1].z, fb[cb][1].w};
                         #pragma unroll
-                        for (int i = 0; i < 8; ++i)
+                        for (uint32_t sk = 0u; sk < 4u; ++sk) {
+                            if (sk < 3u) {
+                                const uint32_t nk = kb + sk + 1u;
+                                const uint32_t nb = (sk + 1u) & 1u;
+                                fa[nb][0] = As_stg[swz_mnmajor_f4(nk, m_vec0, BM_VEC)];
+                                fa[nb][1] = As_stg[swz_mnmajor_f4(nk, m_vec1, BM_VEC)];
+                                fb[nb][0] = Bs_stg[swz_mnmajor_f4(nk, n_vec0, BN_VEC)];
+                                fb[nb][1] = Bs_stg[swz_mnmajor_f4(nk, n_vec1, BN_VEC)];
+                            }
+                            const uint32_t cb = sk & 1u;
+                            const float av[8] = {fa[cb][0].x, fa[cb][0].y, fa[cb][0].z, fa[cb][0].w,
+                                                 fa[cb][1].x, fa[cb][1].y, fa[cb][1].z, fa[cb][1].w};
+                            const float bv[8] = {fb[cb][0].x, fb[cb][0].y, fb[cb][0].z, fb[cb][0].w,
+                                                 fb[cb][1].x, fb[cb][1].y, fb[cb][1].z, fb[cb][1].w};
                             #pragma unroll
-                            for (int j = 0; j < 8; ++j)
-                                acc[i][j] = __fmaf_rn(av[i], bv[j], acc[i][j]);
+                            for (int i = 0; i < 8; ++i)
+                                #pragma unroll
+                                for (int j = 0; j < 8; ++j)
+                                    acc[i][j] = __fmaf_rn(av[i], bv[j], acc[i][j]);
+                        }
                     }
                 } else if constexpr (!A_TRANS && !B_TRANS) {
-                    #pragma unroll
+                    #pragma unroll 1
                     for (uint32_t c4 = 0u; c4 < 4u; ++c4) {
                         float4 a0[4], a1[4];
                         #pragma unroll
@@ -1322,7 +1326,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                         }
                     }
                 } else { // !A_TRANS && B_TRANS (NT)
-                    #pragma unroll
+                    #pragma unroll 1
                     for (uint32_t c4 = 0u; c4 < 4u; ++c4) {
                         float4 b0[4], b1[4];
                         #pragma unroll
@@ -1353,6 +1357,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                                     acc[ib + i][j + 4] = __fmaf_rn(ah[i].w, b1[j].w, acc[ib + i][j + 4]);
                                 }
                             }
+                            if (half_m == 0) asm volatile("" ::: "memory");
                         }
                     }
                 }
@@ -1406,7 +1411,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                 float4* As_stg = ab_base + stg * STAGE_AB_F4;
                 float4* Bs_stg = As_stg + STAGE_A_F4;
 
-                #pragma unroll
+                #pragma unroll 2
                 for (uint32_t it = 0u; it < A_ITERS; ++it) {
                     const uint32_t lin = ltid + it * LOAD_THREADS;
                     if constexpr (A_TRANS) {
@@ -1442,7 +1447,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                     }
                 }
 
-                #pragma unroll
+                #pragma unroll 2
                 for (uint32_t it = 0u; it < B_ITERS; ++it) {
                     const uint32_t lin = ltid + it * LOAD_THREADS;
                     if constexpr (!B_TRANS) {
@@ -2005,6 +2010,9 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
 #define SGEMM_128_BOUNDS __launch_bounds__(256, 2)
 #define SGEMM_64_BOUNDS  __launch_bounds__(128, 2)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 860) && (__CUDA_ARCH__ < 900)
+#define SGEMM_128_BOUNDS __launch_bounds__(384, 1)
+#define SGEMM_64_BOUNDS  __launch_bounds__(256, 1)
 #else
 #define SGEMM_128_BOUNDS __launch_bounds__(384, 1)
 #define SGEMM_64_BOUNDS  __launch_bounds__(256, 2)
