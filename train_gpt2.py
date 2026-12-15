@@ -152,7 +152,7 @@ def parse_args():
     return args
 
 
-def approximate_allocated_bytes(runtime, model, optimizer, input_ids, labels):
+def approximate_allocated_bytes(runtime, model, optimizer, input_ids, labels, micro_loss_buf=None):
     storages = {}
 
     def add_storage(storage):
@@ -170,6 +170,8 @@ def approximate_allocated_bytes(runtime, model, optimizer, input_ids, labels):
     add_storage(runtime.unified_arena)
     add_storage(input_ids.storage)
     add_storage(labels.storage)
+    if micro_loss_buf is not None:
+        add_storage(micro_loss_buf.storage)
     for param in model.parameters():
         add_storage(param.storage)
         if param.grad is not None:
@@ -294,6 +296,10 @@ def main():
     runtime.build_topo(loss)
     runtime.bind_memory()
     runtime.is_compiled = True
+    micro_loss_buf = None
+    if device == "cuda":
+        micro_loss_buf = Tensor((grad_accum_steps,), np.float32, device=device, requires_grad=False, init_val=None)
+        micro_loss_buf.storage = runtime.allocator.alloc(micro_loss_buf.shape, micro_loss_buf.dtype)
 
     start_step = 0
     if args.model_in:
@@ -435,8 +441,17 @@ def main():
                     grad_scale=1.0 / grad_accum_steps,
                     accumulate_parameter_grads=(micro_step > 0),
                 )
-                loss_val = float(backend.numpy_view(loss).reshape(-1)[0]) if device == "mps" else float(np.asarray(backend.copy_to_host(loss)).reshape(-1)[0])
-                micro_losses.append(loss_val)
+                if micro_loss_buf is not None:
+                    backend.ctx.copy_d2d_async(
+                        micro_loss_buf.storage.ptr.buffer_id,
+                        micro_loss_buf.storage.ptr.offset + micro_step * 4,
+                        loss.storage.ptr.buffer_id,
+                        loss.storage.ptr.offset,
+                        4,
+                    )
+                else:
+                    loss_val = float(backend.numpy_view(loss).reshape(-1)[0]) if device == "mps" else float(np.asarray(backend.copy_to_host(loss)).reshape(-1)[0])
+                    micro_losses.append(loss_val)
                 try:
                     x_data, y_data, dataloader_state = next(train_loader)
                 except StopIteration:
@@ -461,6 +476,8 @@ def main():
             optimizer.lr = effective_lr * lrm
             optimizer.weight_decay = get_weight_decay(progress)
             optimizer.step(grad_scale=clip_coef)
+            if micro_loss_buf is not None:
+                micro_losses = np.asarray(backend.copy_to_host(micro_loss_buf), dtype=np.float64).reshape(-1)[:micro_step + 1]
             backend.synchronize()
             dt = time.perf_counter() - t0
 
@@ -535,7 +552,7 @@ def main():
             save_optimizer(str(ckpt_path) + ".optim.npz", optimizer, model, backend, extra_meta={"dataloader_state": dataloader_state})
             print(f"Saved final checkpoint & optimizer: {ckpt_path}")
 
-        peak_mem = approximate_allocated_bytes(runtime, model, optimizer, input_ids, labels)
+        peak_mem = approximate_allocated_bytes(runtime, model, optimizer, input_ids, labels, micro_loss_buf)
         print(f"Peak memory usage: {peak_mem / 1024 / 1024:.2f} MiB")
         print(f"Total training time: {total_training_time / 60:.2f}m")
         if val_bpb is not None:

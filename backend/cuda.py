@@ -826,20 +826,16 @@ class CudaBackend(Backend):
 
 		# 2. 重算 O 与 LSE，并在 use_tc_fa 下单趟融合计算 d_val = sum(O * dO) 及 Q_q / dO_q 打包
 		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
-		if use_tc_fa:
-			self.ctx.dispatch("flash_attn_fwd_tc_kernel",
-				[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.grad.storage.ptr.buffer_id, lse.ptr.buffer_id],
-				[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.grad.storage.ptr.offset, lse.ptr.offset],
-				[B, H, T, C, is_causal, 2, 0], (T + 63) // 64, B * H, 1, 128)
-		else:
-			self.ctx.dispatch("flash_attn_fwd_kernel",
-				[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
-				[q.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
-				[B, H, T, C, is_causal, 1, 0], (T + 31) // 32, B * H, 1, 256)
-			self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
-				[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
-				[dk.ptr.offset, out.grad.storage.ptr.offset, d_val.ptr.offset],
-				[B, H, T, C], (N * H + 3) // 4, 1, 1, 128)  
+		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
+			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
+			[q.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
+			[B, H, T, C, is_causal, 1, 0],
+			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, 1, 128 if use_tc_fa else 256)
+		self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
+			[dk.ptr.buffer_id, out.grad.storage.ptr.buffer_id, d_val.ptr.buffer_id],
+			[dk.ptr.offset, out.grad.storage.ptr.offset, d_val.ptr.offset],
+			[B, H, T, C | (0x80000000 if use_tc_fa else 0)],
+			(T + 31) // 32 if use_tc_fa else (N * H + 3) // 4, B * H if use_tc_fa else 1, 1, 128) 
 
 		# 3. 注意力反向写出紧凑 [B, T, C] 布局的 dQ_rot, dK_rot, dV，并原地执行反向 RoPE
 		bwd_gz = 1 if D == 64 else 2

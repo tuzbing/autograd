@@ -5,12 +5,11 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 
-# from storage import CPUAllocator, MetalAllocator, MetalBackend
-# from backend import CPUBackend, MetalBackend, MetalBackend
 from op import MatMulOp
 from tensor import Tensor
 from scratch import ScratchViews, plan_node_scratch
 from device import Device
+from utils import f32_bits
 
 VIEW_OPS = ['View', 'Reshape', 'Permute', 'Transpose']
 METAL_SCRATCH_OPS = ["FlashAttentionOp", 'FusedRMSNormMLPOp', 'FusedRMSNormFlashAttentionOp', 'FusedLinearAddOp', 'FusedLinearCrossEntropyOp', 
@@ -87,6 +86,8 @@ class Runtime:
 
 		self.memory_plan = None
 		self.arena_bytes = 0
+		self.use_cuda_graph = (device == "cuda")
+		self._cuda_graphs = {}
 
 	def backward(self, loss, grad_scale=1.0, accumulate_parameter_grads=False):
 		self.loss = loss
@@ -273,6 +274,7 @@ class Runtime:
 		return None
 
 	def bind_memory(self):
+		self._cuda_graphs.clear()
 		self.node_to_clear_grads = {node: [] for node in self.topo}
 		execute_seqs = []
 		cleared = set()
@@ -720,6 +722,7 @@ class Runtime:
 		return self.memory_plan
 
 	def bind_memory_new(self, arena=None):
+		self._cuda_graphs.clear()
 		if self.memory_plan is None:
 			self.plan_memory()
 		print(f"[ARENA-BIND] required={self.arena_bytes} provided={arena is not None}", flush=True,)
@@ -803,6 +806,35 @@ class Runtime:
 			views[name] = self.allocator.view(storage, off, shape, dtype)
 		return ScratchViews(views, layout.gemm_configs)
 
+	def _run_cuda_pass(self, gkey, body_fn):
+		ctx = self.backend.ctx
+		rc = getattr(self.backend, "_recomputed_attention_cache", None)
+		if gkey not in self._cuda_graphs:
+			self.backend.begin_pass()
+			body_fn()
+			self.backend.end_pass()
+			self._cuda_graphs[gkey] = None
+			return
+		graph_exec = self._cuda_graphs[gkey]
+		if graph_exec is None:
+			if rc:
+				rc.clear()
+			ctx.synchronize()
+			try:
+				ctx.begin_capture()
+				body_fn()
+			except Exception:
+				try:
+					ctx.abort_capture()
+				except Exception:
+					pass
+				raise
+			graph_exec = ctx.end_capture()
+			self._cuda_graphs[gkey] = graph_exec
+		elif rc:
+			rc.clear()
+		ctx.launch_graph(graph_exec)
+
 	def execute(self):
 		cache = getattr(self.backend, "_rollout_cache", None)
 		if (cache is not None and self.unified_arena is not None
@@ -811,6 +843,12 @@ class Runtime:
 			self.backend._rollout_cache_dirty = True
 			
 		if self.forward_only:
+			if self.use_cuda_graph and self.allocator.device == "cuda":
+				self._run_cuda_pass(
+					("fwd_only", bool(self.use_fp16_gemm)),
+					lambda: [node.forward(node.inputs, node.outputs) for node in self.topo],
+				)
+				return
 			self.backend.begin_pass()
 			for node in self.topo:
 				node.forward(node.inputs, node.outputs)
@@ -825,14 +863,22 @@ class Runtime:
 			self.backward_graph()
 			return
 
+		def _train_body():
+			# Forward Pass
+			for node in self.topo:
+				node.forward(node.inputs, node.outputs)
+			self.backend.fill(self.loss.grad, self.grad_scale)
+			# Backward Pass
+			for node in reversed(self.topo):
+				node.backward(node.inputs, node.outputs)
+
+		if self.use_cuda_graph and self.allocator.device == "cuda":
+			gkey = ("train", bool(self.accumulate_parameter_grads), f32_bits(self.grad_scale), bool(self.use_fp16_gemm))
+			self._run_cuda_pass(gkey, _train_body)
+			return
+
 		self.backend.begin_pass()
-		# Forward
-		for node in self.topo:
-			node.forward(node.inputs, node.outputs)
-		self.backend.fill(self.loss.grad, self.grad_scale)
-		# Backward
-		for node in reversed(self.topo):
-			node.backward(node.inputs, node.outputs)
+		_train_body()
 		self.backend.end_pass()
 
 	def zero_grad(self):
@@ -846,6 +892,10 @@ class Runtime:
 					self.backend.fill(t.grad, 0)
 
 	def forward(self):
+		if self.use_cuda_graph and self.allocator.device == "cuda":
+			gkey = ("fwd", bool(self.accumulate_parameter_grads), f32_bits(self.grad_scale), bool(self.use_fp16_gemm))
+			self._run_cuda_pass(gkey, lambda: [node.forward(node.inputs, node.outputs) for node in self.topo])
+			return
 		self.backend.begin_pass()
 		for node in self.topo:
 			node.forward(node.inputs, node.outputs)
