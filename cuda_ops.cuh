@@ -285,7 +285,7 @@ __global__ __launch_bounds__(128, 4) void rmsnorm_forward_kernel(
                       ((reinterpret_cast<uintptr_t>(out) & (out_fp16 ? 7u : 15u)) == 0u) &&
                       (!gamma || (reinterpret_cast<uintptr_t>(gamma) & 15u) == 0u);
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (out_fp16 && vec4) {
         constexpr uint32_t kRegC4 = 6u;
         const uint32_t c4         = C >> 2;
@@ -387,7 +387,7 @@ __global__ __launch_bounds__(128, 4) void rmsnorm_forward_kernel(
 
     const float inv_rms = rsqrtf(warp_allreduce_sum(sum_sq) / float(C) + eps);
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (out_fp16) {
         float* sx_out = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(out) + ((size_t(N) * C * 2u + 15u) & ~size_t(15u)));
         float q_s = 0.0f;
@@ -590,8 +590,8 @@ __global__ void swiglu_backward_h16_kernel(
     float* __restrict__ sdgu,
     uint32_t rows, uint32_t H
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
-    const uint32_t tid = threadIdx.x;                                   // <--- 以下修改
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    const uint32_t tid = threadIdx.x;
     if (H & 0x80000000u) {
         const uint32_t C = H & 0x7fffffffu;
         uint32_t amax = 0u;
@@ -1009,7 +1009,7 @@ __global__ __launch_bounds__(256, 2) void rope_qk_inplace_kernel(
     const float* __restrict__ sin_table,
     uint32_t B, uint32_t H, uint32_t T, uint32_t D, uint32_t mode
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (mode >= 3u) {
         const uint32_t N        = B * T;
         const uint32_t C        = H * 64u;
@@ -1244,7 +1244,7 @@ __device__ __forceinline__ uint32_t swz_fa_d64_u4(uint32_t r, uint32_t c8) {
     return (r << 3) | (c8 ^ (r & 7u));
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
 __device__ __forceinline__ uint4 fa_load_half8_u4(const __half* p) {
     if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
         return __ldg(reinterpret_cast<const uint4*>(p));
@@ -1536,7 +1536,7 @@ __global__ __launch_bounds__(128, 3) void flash_attn_fwd_tc_kernel(
     uint32_t B, uint32_t H, uint32_t T, uint32_t C,
     uint32_t is_causal, uint32_t write_lse, uint32_t q_bthd
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (B == 0u || H == 0u || T == 0u || C == 0u || (C % H) != 0u || (C / H) != 64u) return;
 
     // 8 KiB 单级共享内存 (3~4 CTAs/SM <= 32 KiB，完整保留 64 KiB L1)：序言暂存 Qs[64][64]，主循环复用为 Ks[32][64] + Vs[32][64]
@@ -1830,7 +1830,7 @@ __global__ void flash_attn_bwd_prepare_kernel(
     if (B == 0u || H == 0u || T == 0u || C == 0u || (C % H) != 0u) return;
     const uint32_t D = C / H;
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (tc_prep && D == 64u) {
         const uint32_t q_tile = blockIdx.x;
         const uint32_t bh     = blockIdx.y;
@@ -1971,7 +1971,7 @@ __global__ __launch_bounds__(128, 2) void flash_attn_bwd_tc_kernel(
     const float* __restrict__ d_val,
     uint32_t B, uint32_t H, uint32_t T, uint32_t C, uint32_t is_causal
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     (void)dO;
     if (B == 0u || H == 0u || T == 0u || C == 0u || (C % H) != 0u) return;
     const uint32_t D = C / H;
@@ -3027,7 +3027,7 @@ __global__ __launch_bounds__(256, 4) void fused_linear_ce_logits_to_dlogits_kern
         return make_float4(p0, p1, p2, p3);
     };
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (out_fp16) {
         __half* out_h     = reinterpret_cast<__half*>(row_ptr);
         const float q_mul = row_scale ? (__ldg(&row_scale[global_row]) * float(total_rows) * 16384.0f) : 16384.0f;
@@ -3700,11 +3700,11 @@ __global__ SGEMM_128_BOUNDS void fused_linear_add_128_kernel(
     cuda_sgemm_pipe_impl<128u, 128u, 16u, false, false, true>(act, w, x, b, out, M, N, K, flags, 0u);
 }
 
-__global__ SGEMM_128_BOUNDS void fused_linear_add_tc_128_kernel(
+__global__ __launch_bounds__(256, 2) void fused_linear_add_tc_128_kernel(
     const float* x, const float* __restrict__ act, const float* __restrict__ w,
     const float* __restrict__ b, float* out, uint32_t M, uint32_t N, uint32_t K, uint32_t flags
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (M > 0u && N > 0u && K > 0u)
         cuda_tc_fp16_sm75_impl<128u, 128u, false, false, true>(act, w, x, b, out, M, N, K, flags, 0u);
 #else
@@ -3740,7 +3740,7 @@ __device__ __forceinline__ void fused_wgu_swiglu_tc_128_impl(
     void* __restrict__ hidden,
     uint32_t M, uint32_t H, uint32_t K
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr uint32_t BM         = 128u;
     constexpr uint32_t BH         = 64u;
     constexpr uint32_t BK_H       = 32u;
@@ -4260,7 +4260,7 @@ __global__ __launch_bounds__(256, 2) void qkv_rmsnorm_quant_kernel(
     uint8_t* __restrict__ q_buf,
     uint32_t N, uint32_t C, uint32_t eps_bits
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (C & 0x80000000u) {
         C &= 0x7fffffffu;
         if (C == 0u) return;
@@ -4625,7 +4625,7 @@ __global__ __launch_bounds__(256, 2) void qkv_rmsnorm_quant_kernel(
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
 template <bool OUT_FP16>
 __device__ __forceinline__ void fused_rms_fa_qkv_tc_epi(
     const float (&acc)[4][4][4],
@@ -4858,7 +4858,7 @@ __global__ __launch_bounds__(256, 2) void fused_rms_fa_qkv_tc_128_kernel(
     const float* __restrict__ rope_sin,
     uint32_t B, uint32_t T, uint32_t C, uint32_t H, uint32_t q_bthd
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr uint32_t BM         = 128u;
     constexpr uint32_t BN         = 128u;
     constexpr uint32_t BK_H       = 32u;

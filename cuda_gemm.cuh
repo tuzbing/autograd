@@ -137,14 +137,14 @@ __device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
 #if __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
     uint64_t state;
-    asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(state) : "r"(addr) : "memory");
+    asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(state) : "r"(addr) : "memory"); (void)state;
 #endif
 }
 
 __device__ __forceinline__ void cp_async_mbar_arrive(uint64_t* bar) {
 #if __CUDA_ARCH__ >= 800
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    asm volatile("cp.async.mbarrier.arrive.shared.b64 [%0];\n" :: "r"(addr) : "memory");
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" :: "r"(addr) : "memory");
 #endif
 }
 
@@ -182,7 +182,7 @@ __device__ __forceinline__ uint32_t swz_kmajor_f4(uint32_t idx, uint32_t c4) {
     return ((idx << 2) ^ ((idx >> 2) & 4u)) | (c4 ^ (((idx >> 1) ^ (idx >> 2)) & 3u));
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
 __device__ __forceinline__ void tc_ldmatrix_x4_addr(uint32_t (&r)[4], uint32_t addr) {
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
@@ -1216,7 +1216,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
     __syncthreads();
 
     auto next_tile = [&](uint32_t& iter, uint32_t& block_m, uint32_t& block_n,
-                         uint32_t& split_id, uint32_t& k_start, uint32_t& k_end) __device__ __forceinline__ -> bool {
+                         uint32_t& split_id, uint32_t& k_start, uint32_t& k_end) -> bool {
         uint32_t pid_m, pid_n;
         if (persistent) {
             const uint32_t tile_id = blockIdx.x + (iter++) * gridDim.x;
@@ -1481,7 +1481,7 @@ __device__ __forceinline__ void cuda_sgemm_pipe_impl(
                 if (a_vec_ok && b_vec_ok) {
                     cp_async_mbar_arrive(&full_bar[stg]);
                 } else {
-                    if (a_vec_ok || b_vec_ok) cp_async_wait_all();
+                    if (a_vec_ok || b_vec_ok) { cp_async_commit_group(); cp_async_wait_all(); }
                     mbar_arrive(&full_bar[stg]);
                 }
                 if (++stg == num_stages) { stg = 0u; phase ^= 1u; }
@@ -2031,11 +2031,11 @@ __global__ SGEMM_128_BOUNDS void cuda_sgemm_tn_128_kernel(
     cuda_sgemm_pipe_impl<128u, 128u, 16u, true, false, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, out_bf16);
 }
 
-__global__ SGEMM_128_BOUNDS void cuda_sgemm_nn_tc_128_kernel(
+__global__ __launch_bounds__(256, 2) void cuda_sgemm_nn_tc_128_kernel(
     const float* __restrict__ A, const float* __restrict__ B, float* C_out,
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (M > 0u && N > 0u && K > 0u)
         cuda_tc_fp16_sm75_impl<128u, 128u, false, false, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, 0u);
 #else
@@ -2043,11 +2043,11 @@ __global__ SGEMM_128_BOUNDS void cuda_sgemm_nn_tc_128_kernel(
 #endif
 }
 
-__global__ SGEMM_128_BOUNDS void cuda_sgemm_nt_tc_128_kernel(
+__global__ __launch_bounds__(256, 2) void cuda_sgemm_nt_tc_128_kernel(
     const float* __restrict__ A, const float* __restrict__ B, float* C_out,
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (M > 0u && N > 0u && K > 0u)
         cuda_tc_fp16_sm75_impl<128u, 128u, false, true, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, 0u);
 #else
@@ -2055,11 +2055,11 @@ __global__ SGEMM_128_BOUNDS void cuda_sgemm_nt_tc_128_kernel(
 #endif
 }
 
-__global__ SGEMM_128_BOUNDS void cuda_sgemm_tn_tc_128_kernel(
+__global__ __launch_bounds__(256, 2) void cuda_sgemm_tn_tc_128_kernel(
     const float* __restrict__ A, const float* __restrict__ B, void* C_out,
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t out_bf16
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (M > 0u && N > 0u && K > 0u)
         cuda_tc_fp16_sm75_impl<128u, 128u, true, false, false>(A, B, nullptr, nullptr, C_out, M, N, K, flags, out_bf16);
 #else
@@ -2375,7 +2375,7 @@ __global__ __launch_bounds__(256, 2) void fp16_quant_colwise_kernel(
     float* __restrict__ sb_out,
     uint32_t rows, uint32_t cols, uint32_t src_ld
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (rows == 0u || cols == 0u) return;
     const uint32_t col_base = (gridDim.x - 1u - blockIdx.x) * 16u;
     if (col_base >= cols) return;
@@ -2523,7 +2523,7 @@ __global__ void fp16_amax_reduce_kernel(
     uint32_t* __restrict__ partial_max,                                                    
     uint32_t count                                                                       
 ) {                                                                                                    
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)                         
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)                        
     const uint32_t tid = threadIdx.x;                                                                  
     const uint32_t gid = blockIdx.x * 256u + tid;                                                     
     const uint32_t stride = gridDim.x * 256u;                                                          
@@ -2561,7 +2561,7 @@ __global__ void fp16_quant_tensor_kernel(
     float* __restrict__ s_out,                                                                         
     uint32_t count, uint32_t num_partials, uint32_t s_len                                              
 ) {                                                                                                    
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)                          
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)                       
     const uint32_t tid = threadIdx.x;                                                                  
     uint32_t m = (tid < num_partials) ? __ldg(&partial_max[tid]) : 0u;                                 
     #pragma unroll                                                                                    
@@ -2609,12 +2609,12 @@ __global__ void fp16_quant_tensor_kernel(
 #endif                                                                                 
 }                                                                                           
 
-__global__ SGEMM_128_BOUNDS void cuda_hgemm_nn_tc_128_kernel(
+__global__ __launch_bounds__(256, 2) void cuda_hgemm_nn_tc_128_kernel(
     const __half* __restrict__ A, const __half* __restrict__ B,
     const float* __restrict__ sa, const float* __restrict__ sb, float* C_out,
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (M > 0u && N > 0u && K > 0u)
         cuda_hgemm_tc_sm75_impl<128u, 128u, false, false>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
 #else
@@ -2623,12 +2623,12 @@ __global__ SGEMM_128_BOUNDS void cuda_hgemm_nn_tc_128_kernel(
 #endif
 }
 
-__global__ SGEMM_128_BOUNDS void cuda_hgemm_nt_tc_128_kernel(              
+__global__ __launch_bounds__(256, 2) void cuda_hgemm_nt_tc_128_kernel(              
     const __half* __restrict__ A, const __half* __restrict__ B,                           
     const float* __restrict__ sa, const float* __restrict__ sb, float* C_out,              
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {                                                                                          
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)               
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)              
     if (M > 0u && N > 0u && K > 0u)                                                              
         cuda_hgemm_tc_sm75_impl<128u, 128u, false, true>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
 #else                                                                                 
@@ -2637,12 +2637,12 @@ __global__ SGEMM_128_BOUNDS void cuda_hgemm_nt_tc_128_kernel(
 #endif                                                                               
 }                                                                                            
 
-__global__ SGEMM_128_BOUNDS void cuda_hgemm_tn_tc_128_kernel(                  
+__global__ __launch_bounds__(256, 2) void cuda_hgemm_tn_tc_128_kernel(                  
     const __half* __restrict__ A, const __half* __restrict__ B,                     
     const float* __restrict__ sa, const float* __restrict__ sb, void* C_out,             
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t out_bf16, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {                                                                                      
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ < 800)     
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)    
     if (M > 0u && N > 0u && K > 0u)                                                   
         cuda_hgemm_tc_sm75_impl<128u, 128u, true, false>(A, B, sa, sb, C_out, M, N, K, flags, out_bf16, ldc, lda, ldb); 
 #else                                                                                       

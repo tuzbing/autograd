@@ -669,8 +669,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1):
 			if x.device == "cuda":
 				N_tok = B * T
 				arch = device_info[3] if isinstance(device_info, tuple) else 80
-				tc_fa_bwd = bool(use_fp16_gemm) and (75 <= arch < 80) and (D == 64)
-				if use_fp16_gemm and 75 <= arch < 80:
+				tc_fa_bwd = bool(use_fp16_gemm) and (arch >= 75) and (D == 64)
+				if use_fp16_gemm and arch >= 75:
 					qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
 					qslot = ('gemm_quant', (align_up(qkv_qb, 64),), np.uint8)
 					if qkv_qb > ((N_tok * C * 4) & ~15):
