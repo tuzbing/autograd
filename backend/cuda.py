@@ -697,8 +697,8 @@ class CudaBackend(Backend):
 		k_id, k_off = k_buf if isinstance(k_buf, tuple) else (k_buf.ptr.buffer_id, k_buf.ptr.offset)
 		v_id, v_off = v_buf if isinstance(v_buf, tuple) else (v_buf.ptr.buffer_id, v_buf.ptr.offset)
 
-		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
-		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and xnorm_buf is not None
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and self._device_info[3] >= 75 and D == 64
+		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and self._device_info[3] >= 75 and xnorm_buf is not None
 		qkv_fp16 = use_tc_qkv and use_tc_fa
 		q_id, q_off = (k_id, k_off + N * C * 2) if qkv_fp16 else (out_id, out_off)
 		q_flag = 2 if qkv_fp16 else 1
@@ -744,8 +744,8 @@ class CudaBackend(Backend):
 		total_pairs = N*H*(D//2)
 		q, k, v = scratch["q"], scratch["k"], scratch["v"]
 
-		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
-		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and self._device_info[3] >= 75 and D == 64
+		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and self._device_info[3] >= 75
 		q_flag = 2 if (use_tc_qkv and use_tc_fa) else 0
 		fuse_rope = use_tc_qkv and D == 64
 		if use_tc_qkv:
@@ -799,7 +799,7 @@ class CudaBackend(Backend):
 		lse, d_val = scratch["lse"], scratch["d_val"]
 
 		# 1. 重算 Q, K, V 及前向 RoPE
-		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80
+		use_tc_qkv = getattr(self, "use_fp16_gemm", False) and self._device_info[3] >= 75
 		fuse_rope = use_tc_qkv and D == 64
 		if use_tc_qkv:
 			q_buf = scratch["gemm_quant"] if (scratch is not None and "gemm_quant" in scratch._views) else dk
@@ -825,7 +825,7 @@ class CudaBackend(Backend):
 				[B, H, T, D, 0], (total_pairs + 255) // 256, 1, 1, 256)
 
 		# 2. 重算 O（复用 dk）与 LSE，计算 d_val = sum(O * dO)
-		use_tc_fa = getattr(self, "use_fp16_gemm", False) and 75 <= self._device_info[3] < 80 and D == 64
+		use_tc_fa = getattr(self, "use_fp16_gemm", False) and self._device_info[3] >= 75 and D == 64
 		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
 			[q.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
