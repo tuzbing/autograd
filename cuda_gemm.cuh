@@ -224,6 +224,48 @@ __device__ __forceinline__ void tc_mma_m16n8k8(
     );
 }
 
+template <bool IS_BF16>
+__device__ __forceinline__ void tc_mma_m16n8k8_t(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) 
+{
+    if constexpr (IS_BF16) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile(
+            "mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a0), "r"(a1), "r"(b0)
+        );
+#else
+        (void)d; (void)a0; (void)a1; (void)b0;
+#endif
+    } else {
+        tc_mma_m16n8k8(d, a0, a1, b0);
+    }
+}
+
+__device__ __forceinline__ void cp_async_cg_16B(uint32_t smem_u32, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_u32), "l"(gmem_ptr) : "memory");
+#else
+    (void)smem_u32; (void)gmem_ptr;
+#endif
+}
+
+__device__ __forceinline__ void tc_mma_m16n8k16_bf16(
+    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#else
+    (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
 __device__ __forceinline__ uint32_t tc_f4_amax_bits(const float4& v) {
     uint32_t m0 = max(__float_as_uint(v.x) & 0x7fffffffu, __float_as_uint(v.y) & 0x7fffffffu);
     uint32_t m1 = max(__float_as_uint(v.z) & 0x7fffffffu, __float_as_uint(v.w) & 0x7fffffffu);
@@ -748,8 +790,7 @@ __device__ __forceinline__ void cuda_tc_fp16_sm75_impl(
                                     x0 += bf16_to_float(uint16_t(p & 0xffffu));
                                     x1 += bf16_to_float(uint16_t(p >> 16));
                                 }
-                                *reinterpret_cast<uint32_t*>(dst) =
-                                    uint32_t(float_to_bf16_rne(x0)) | (uint32_t(float_to_bf16_rne(x1)) << 16);
+                                *reinterpret_cast<uint32_t*>(dst) = pack_bf16x2(x0, x1);
                             } else {
                                 const float vs[2] = {v2.x, v2.y};
                                 #pragma unroll
@@ -800,13 +841,14 @@ __device__ __forceinline__ void tc_sts_v4(uint32_t addr, const uint4& v) {
     );
 }
 
-template <uint32_t BM, uint32_t BN, bool A_TRANS, bool B_TRANS>
+template <uint32_t BM, uint32_t BN, bool A_TRANS, bool B_TRANS, bool IS_BF16 = false>
 __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     const __half* __restrict__ A, const __half* __restrict__ B,
     const float* __restrict__ sa, const float* __restrict__ sb,
     void* C_out, uint32_t M, uint32_t N, uint32_t K,
     uint32_t flags, uint32_t out_bf16, uint32_t ldc = 0u, uint32_t lda = 0u, uint32_t ldb = 0u,
-    uint8_t* smem_override = nullptr, uint32_t pid_m_in = ~0u, uint32_t pid_n_in = ~0u
+    uint8_t* smem_override = nullptr, uint32_t pid_m_in = ~0u, uint32_t pid_n_in = ~0u,
+    const uint16_t* __restrict__ residual_bf16 = nullptr, const float* __restrict__ bias = nullptr
 ) {
     constexpr uint32_t BK_H         = 32u;
     constexpr uint32_t WARPS_M_TC   = BM / 64u;
@@ -827,7 +869,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     {
         const uint32_t tid = threadIdx.x;
         uint32_t pid_m = pid_m_in, pid_n = pid_n_in;
-        if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, flags >> 2, pid_m, pid_n);
+        if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, (flags & 0x3fffffffu) >> 2, pid_m, pid_n);
         const uint32_t block_m      = pid_m * BM;
         const uint32_t block_n      = pid_n * BN;
         const uint32_t total_kt     = (K + BK_H - 1u) / BK_H;
@@ -847,111 +889,203 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         const bool b_vec_ok  = ((reinterpret_cast<uintptr_t>(B) & 15u) == 0u) && ((b_stride & 7u) == 0u);
         const bool full_tile = a_vec_ok && b_vec_ok && (block_m + BM <= M) && (block_n + BN <= N) && (((k_end - k_start) & 31u) == 0u);
 
+        constexpr uint32_t NUM_STAGES = IS_BF16 ? 3u : 2u;
         const uint32_t a_sts_base = smem_u32 + ((A_TRANS
             ? swz_h_mnmajor_u4(tid / BM_U4, tid % BM_U4)
             : swz_h_kmajor_u4(tid >> 2, tid & 3u)) << 4);
-        const uint32_t b_sts_base = smem_u32 + (2u * STAGE_A_U4 * 16u) + ((B_TRANS
+        const uint32_t b_sts_base = smem_u32 + (NUM_STAGES * STAGE_A_U4 * 16u) + ((B_TRANS
             ? swz_h_kmajor_u4(tid >> 2, tid & 3u)
             : swz_h_mnmajor_u4(tid / BN_U4, tid % BN_U4)) << 4);
-        const uint32_t a_lds_off = (A_TRANS
-            ? swz_h_mnmajor_u4(lane_id & 7u, (warp_m_base >> 3) + (lane_id >> 3))
-            : swz_h_kmajor_u4(warp_m_base + lane_id, 0u)) << 4;
+        const uint32_t a_lds_off = (IS_BF16
+            ? (A_TRANS
+                ? swz_h_mnmajor_u4(((lane_id >> 4) << 3) | (lane_id & 7u), (warp_m_base >> 3) | ((lane_id >> 3) & 1u))
+                : swz_h_kmajor_u4(warp_m_base + (lane_id & 15u), lane_id >> 4))
+            : (A_TRANS
+                ? swz_h_mnmajor_u4(lane_id & 7u, (warp_m_base >> 3) + (lane_id >> 3))
+                : swz_h_kmajor_u4(warp_m_base + lane_id, 0u))) << 4;
         const uint32_t b_lds_off = (B_TRANS
             ? swz_h_kmajor_u4(warp_n_base + lane_id, 0u)
             : swz_h_mnmajor_u4(lane_id & 7u, (warp_n_base >> 3) + (lane_id >> 3))) << 4;
 
         auto compute_stage = [&](uint32_t rs) {
             const uint32_t as_r = smem_u32 + rs * (STAGE_A_U4 * 16u);
-            const uint32_t bs_r = smem_u32 + (2u * STAGE_A_U4 + rs * STAGE_B_U4) * 16u;
-            #pragma unroll
-            for (uint32_t ks = 0u; ks < 4u; ++ks) {
-                uint32_t fb[4], fa[4];
-                if constexpr (B_TRANS) {
-                    tc_ldmatrix_x4_addr(fb, bs_r + (b_lds_off ^ (ks * 16u)));
-                } else {
-                    tc_ldmatrix_x4_trans_addr(fb, bs_r + b_lds_off + ks * 2048u);
-                }
-                if constexpr (!A_TRANS) {
-                    tc_ldmatrix_x4_addr(fa, as_r + (a_lds_off ^ (ks * 16u)));
-                } else {
-                    tc_ldmatrix_x4_trans_addr(fa, as_r + a_lds_off + ks * 2048u);
-                }
+            const uint32_t bs_r = smem_u32 + (NUM_STAGES * STAGE_A_U4 + rs * STAGE_B_U4) * 16u;
+            if constexpr (IS_BF16) {
                 #pragma unroll
-                for (int ms = 0; ms < 2; ++ms)
+                for (uint32_t ki = 0u; ki < 2u; ++ki) {
+                    uint32_t fb0[4], fb1[4], fa[2][4];
+                    if constexpr (B_TRANS) {
+                        tc_ldmatrix_x4_addr(fb0, bs_r + (b_lds_off ^ ((ki * 2u) * 16u)));
+                        tc_ldmatrix_x4_addr(fb1, bs_r + (b_lds_off ^ ((ki * 2u + 1u) * 16u)));
+                    } else {
+                        tc_ldmatrix_x4_trans_addr(fb0, bs_r + b_lds_off + (ki * 2u) * 2048u);
+                        tc_ldmatrix_x4_trans_addr(fb1, bs_r + b_lds_off + (ki * 2u + 1u) * 2048u);
+                    }
+                    if constexpr (!A_TRANS) {
+                        tc_ldmatrix_x4_addr(fa[0], as_r + (a_lds_off ^ (ki * 32u)));
+                    } else {
+                        tc_ldmatrix_x4_trans_addr(fa[0], as_r + a_lds_off + ki * 4096u);
+                    }
                     #pragma unroll
-                    for (int nj = 0; nj < 4; ++nj)
-                        tc_mma_m16n8k8(acc[ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb[nj]);
-                if constexpr (!A_TRANS) {
-                    tc_ldmatrix_x4_addr(fa, as_r + (a_lds_off ^ (ks * 16u)) + 2048u);
-                } else {
-                    tc_ldmatrix_x4_trans_addr(fa, as_r + (a_lds_off ^ 64u) + ks * 2048u);
+                    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+                        if (mi < 3u) {
+                            if constexpr (!A_TRANS) {
+                                tc_ldmatrix_x4_addr(fa[(mi + 1u) & 1u], as_r + (a_lds_off ^ (ki * 32u)) + (mi + 1u) * 1024u);
+                            } else {
+                                tc_ldmatrix_x4_trans_addr(fa[(mi + 1u) & 1u], as_r + (a_lds_off ^ ((mi + 1u) * 32u)) + ki * 4096u);
+                            }
+                        }
+                        const uint32_t (&ca)[4] = fa[mi & 1u];
+                        #pragma unroll
+                        for (int nj = 0; nj < 4; ++nj)
+                            tc_mma_m16n8k16_bf16(acc[mi][nj], ca[0], ca[1], ca[2], ca[3], fb0[nj], fb1[nj]);
+                    }
                 }
+            } else {
                 #pragma unroll
-                for (int ms = 0; ms < 2; ++ms)
+                for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                    uint32_t fb[4], fa[4];
+                    if constexpr (B_TRANS) {
+                        tc_ldmatrix_x4_addr(fb, bs_r + (b_lds_off ^ (ks * 16u)));
+                    } else {
+                        tc_ldmatrix_x4_trans_addr(fb, bs_r + b_lds_off + ks * 2048u);
+                    }
+                    if constexpr (!A_TRANS) {
+                        tc_ldmatrix_x4_addr(fa, as_r + (a_lds_off ^ (ks * 16u)));
+                    } else {
+                        tc_ldmatrix_x4_trans_addr(fa, as_r + a_lds_off + ks * 2048u);
+                    }
                     #pragma unroll
-                    for (int nj = 0; nj < 4; ++nj)
-                        tc_mma_m16n8k8(acc[2 + ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb[nj]);
+                    for (int ms = 0; ms < 2; ++ms)
+                        #pragma unroll
+                        for (int nj = 0; nj < 4; ++nj)
+                            tc_mma_m16n8k8_t<false>(acc[ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb[nj]);
+                    if constexpr (!A_TRANS) {
+                        tc_ldmatrix_x4_addr(fa, as_r + (a_lds_off ^ (ks * 16u)) + 2048u);
+                    } else {
+                        tc_ldmatrix_x4_trans_addr(fa, as_r + (a_lds_off ^ 64u) + ks * 2048u);
+                    }
+                    #pragma unroll
+                    for (int ms = 0; ms < 2; ++ms)
+                        #pragma unroll
+                        for (int nj = 0; nj < 4; ++nj)
+                            tc_mma_m16n8k8_t<false>(acc[2 + ms][nj], fa[ms * 2], fa[ms * 2 + 1], fb[nj]);
+                }
             }
         };
 
         if (full_tile) {
-            uint4 ldg_a[A_LDG], ldg_b[B_LDG];
             const __half* a_ptr = A_TRANS
                 ? (A + size_t(k_start + tid / BM_U4) * a_stride + block_m + (tid % BM_U4) * 8u)
                 : (A + size_t(block_m + (tid >> 2)) * a_stride + k_start + ((tid & 3u) << 3));
             const __half* b_ptr = (!B_TRANS)
                 ? (B + size_t(k_start + tid / BN_U4) * b_stride + block_n + (tid % BN_U4) * 8u)
                 : (B + size_t(block_n + (tid >> 2)) * b_stride + k_start + ((tid & 3u) << 3));
-            auto fetch_next_ab = [&]() {
-                if constexpr (A_TRANS) {
-                    #pragma unroll
-                    for (uint32_t it = 0u; it < A_LDG; ++it) {
-                        ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(a_ptr));
-                        a_ptr += size_t(MATH_THREADS / BM_U4) * a_stride;
+            if constexpr (IS_BF16) {
+                auto issue_stage = [&](uint32_t ws) {
+                    const uint32_t as_w = a_sts_base + ws * (STAGE_A_U4 * 16u);
+                    const uint32_t bs_w = b_sts_base + ws * (STAGE_B_U4 * 16u);
+                    if constexpr (A_TRANS) {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < A_LDG; ++it) {
+                            cp_async_cg_16B(as_w + it * (MATH_THREADS * 16u), a_ptr);
+                            a_ptr += size_t(MATH_THREADS / BM_U4) * a_stride;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < A_LDG; ++it)
+                            cp_async_cg_16B(as_w + it * (MATH_THREADS * 16u), a_ptr + size_t(it * (MATH_THREADS >> 2)) * a_stride);
+                        a_ptr += BK_H;
                     }
-                } else {
+                    if constexpr (!B_TRANS) {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < B_LDG; ++it) {
+                            cp_async_cg_16B(bs_w + it * (MATH_THREADS * 16u), b_ptr);
+                            b_ptr += size_t(MATH_THREADS / BN_U4) * b_stride;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < B_LDG; ++it)
+                            cp_async_cg_16B(bs_w + it * (MATH_THREADS * 16u), b_ptr + size_t(it * (MATH_THREADS >> 2)) * b_stride);
+                        b_ptr += BK_H;
+                    }
+                };
+                const uint32_t num_kt = (k_end - k_start) >> 5;
+                issue_stage(0u);
+                cp_async_commit();
+                if (num_kt > 1u) issue_stage(1u);
+                cp_async_commit();
+                cp_async_wait<1>();
+                __syncthreads();
+
+                uint32_t rs = 0u, ws = 2u;
+                for (uint32_t kt_idx = 0u; kt_idx < num_kt; ++kt_idx) {
+                    if (kt_idx + 2u < num_kt) {
+                        issue_stage(ws);
+                        ws = (ws == 2u) ? 0u : (ws + 1u);
+                    }
+                    cp_async_commit();
+                    compute_stage(rs);
+                    if (kt_idx + 1u < num_kt) {
+                        rs = (rs == 2u) ? 0u : (rs + 1u);
+                        cp_async_wait<1>();
+                        __syncthreads();
+                    }
+                }
+                cp_async_wait<0>();
+            } else {
+                uint4 ldg_a[A_LDG], ldg_b[B_LDG];
+                auto fetch_next_ab = [&]() {
+                    if constexpr (A_TRANS) {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < A_LDG; ++it) {
+                            ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(a_ptr));
+                            a_ptr += size_t(MATH_THREADS / BM_U4) * a_stride;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < A_LDG; ++it)
+                            ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(a_ptr + size_t(it * (MATH_THREADS >> 2)) * a_stride));
+                        a_ptr += BK_H;
+                    }
+                    if constexpr (!B_TRANS) {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < B_LDG; ++it) {
+                            ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(b_ptr));
+                            b_ptr += size_t(MATH_THREADS / BN_U4) * b_stride;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t it = 0u; it < B_LDG; ++it)
+                            ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(b_ptr + size_t(it * (MATH_THREADS >> 2)) * b_stride));
+                        b_ptr += BK_H;
+                    }
+                };
+                auto store_ab_smem = [&](uint32_t ws) {
+                    const uint32_t as_w = a_sts_base + ws * (STAGE_A_U4 * 16u);
+                    const uint32_t bs_w = b_sts_base + ws * (STAGE_B_U4 * 16u);
                     #pragma unroll
                     for (uint32_t it = 0u; it < A_LDG; ++it)
-                        ldg_a[it] = __ldg(reinterpret_cast<const uint4*>(a_ptr + size_t(it * (MATH_THREADS >> 2)) * a_stride));
-                    a_ptr += BK_H;
-                }
-                if constexpr (!B_TRANS) {
-                    #pragma unroll
-                    for (uint32_t it = 0u; it < B_LDG; ++it) {
-                        ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(b_ptr));
-                        b_ptr += size_t(MATH_THREADS / BN_U4) * b_stride;
-                    }
-                } else {
+                        tc_sts_v4(as_w + it * (MATH_THREADS * 16u), ldg_a[it]);
                     #pragma unroll
                     for (uint32_t it = 0u; it < B_LDG; ++it)
-                        ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(b_ptr + size_t(it * (MATH_THREADS >> 2)) * b_stride));
-                    b_ptr += BK_H;
-                }
-            };
-            auto store_ab_smem = [&](uint32_t ws) {
-                const uint32_t as_w = a_sts_base + ws * (STAGE_A_U4 * 16u);
-                const uint32_t bs_w = b_sts_base + ws * (STAGE_B_U4 * 16u);
-                #pragma unroll
-                for (uint32_t it = 0u; it < A_LDG; ++it)
-                    tc_sts_v4(as_w + it * (MATH_THREADS * 16u), ldg_a[it]);
-                #pragma unroll
-                for (uint32_t it = 0u; it < B_LDG; ++it)
-                    tc_sts_v4(bs_w + it * (MATH_THREADS * 16u), ldg_b[it]);
-            };
+                        tc_sts_v4(bs_w + it * (MATH_THREADS * 16u), ldg_b[it]);
+                };
 
-            fetch_next_ab();
-            store_ab_smem(0u);
-            __syncthreads();
+                fetch_next_ab();
+                store_ab_smem(0u);
+                __syncthreads();
 
-            uint32_t stg = 0u;
-            for (uint32_t rem = (k_end - k_start) >> 5; rem > 0u; --rem) {
-                const bool has_next = (rem > 1u);
-                if (has_next) fetch_next_ab();
-                compute_stage(stg);
-                if (has_next) {
-                    stg ^= 1u;
-                    store_ab_smem(stg);
-                    __syncthreads();
+                uint32_t stg = 0u;
+                for (uint32_t rem = (k_end - k_start) >> 5; rem > 0u; --rem) {
+                    const bool has_next = (rem > 1u);
+                    if (has_next) fetch_next_ab();
+                    compute_stage(stg);
+                    if (has_next) {
+                        stg ^= 1u;
+                        store_ab_smem(stg);
+                        __syncthreads();
+                    }
                 }
             }
         } else {
@@ -1035,7 +1169,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
 
     // 尾声反量化：acc * sa[gm] * sb[gn] -> FP32 / BF16 写出
     uint32_t pid_m = pid_m_in, pid_n = pid_n_in;
-    if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, flags >> 2, pid_m, pid_n);
+    if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, (flags & 0x3fffffffu) >> 2, pid_m, pid_n);
     const uint32_t block_m     = pid_m * BM;
     uint32_t block_n           = pid_n * BN;
     if (block_m >= M || block_n >= N) return;
@@ -1051,19 +1185,42 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     const bool use_ws          = ((flags >> 1) & 1u) != 0u;
     const bool split_atomic    = (gridDim.z > 1u) && !use_ws;
     const bool split_3proj     = (A_TRANS && !B_TRANS) && ((out_bf16 & 2u) != 0u);
-    out_bf16 &= 1u;
+    if constexpr (IS_BF16) {
+        out_bf16 = (out_bf16 & 1u) | ((flags >> 30) & 1u);
+    } else {
+        out_bf16 &= 1u;
+    }
 
     float2 sb_reg[4] = {make_float2(1.f, 1.f), make_float2(1.f, 1.f),
                         make_float2(1.f, 1.f), make_float2(1.f, 1.f)};
-    if (sb) {
-        const bool sb_align8 = ((reinterpret_cast<uintptr_t>(sb) & 7u) == 0u) && ((N & 1u) == 0u);
-        #pragma unroll
-        for (int nj = 0; nj < 4; ++nj) {
-            const uint32_t gn = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_in_grp << 1);
-            if (gn < N) {
-                sb_reg[nj] = (sb_align8 && gn + 2u <= N)
-                    ? __ldg(reinterpret_cast<const float2*>(sb + gn))
-                    : make_float2(__ldg(&sb[gn]), (gn + 1u < N) ? __ldg(&sb[gn + 1u]) : 0.f);
+    if constexpr (!IS_BF16) {
+        if (sb) {
+            const bool sb_align8 = ((reinterpret_cast<uintptr_t>(sb) & 7u) == 0u) && ((N & 1u) == 0u);
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                const uint32_t gn = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_in_grp << 1);
+                if (gn < N) {
+                    sb_reg[nj] = (sb_align8 && gn + 2u <= N)
+                        ? __ldg(reinterpret_cast<const float2*>(sb + gn))
+                        : make_float2(__ldg(&sb[gn]), (gn + 1u < N) ? __ldg(&sb[gn + 1u]) : 0.f);
+                }
+            }
+        }
+    }
+
+    float2 bias_reg[4] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f),
+                          make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
+    if constexpr (IS_BF16) {
+        if (bias) {
+            const bool b_align8 = ((reinterpret_cast<uintptr_t>(bias) & 7u) == 0u) && ((N & 1u) == 0u);
+            #pragma unroll
+            for (int nj = 0; nj < 4; ++nj) {
+                const uint32_t gn = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_in_grp << 1);
+                if (gn < N) {
+                    bias_reg[nj] = (b_align8 && gn + 2u <= N)
+                        ? __ldg(reinterpret_cast<const float2*>(bias + gn))
+                        : make_float2(__ldg(&bias[gn]), (gn + 1u < N) ? __ldg(&bias[gn + 1u]) : 0.f);
+                }
             }
         }
     }
@@ -1087,17 +1244,38 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         for (int rh = 0; rh < 2; ++rh) {
             const uint32_t gm = block_m + warp_m_base + uint32_t(mi) * 16u + gid + uint32_t(rh) * 8u;
             if (gm < M) {
-                const float row_s = sa ? __ldg(&sa[gm]) : 1.f;
-                const int rb      = rh * 2;
+                float row_s = 1.f;
+                if constexpr (!IS_BF16) {
+                    if (sa) row_s = __ldg(&sa[gm]);
+                }
+                const int rb = rh * 2;
                 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
                     const uint32_t gn = block_n + warp_n_base + uint32_t(nj) * 8u + (tid_in_grp << 1);
                     if (gn < N) {
                         const bool full_col2 = (gn + 2u <= N);
-                        const float2 v2 = make_float2(
-                            acc[mi][nj][rb]     * (row_s * sb_reg[nj].x),
-                            acc[mi][nj][rb + 1] * (row_s * sb_reg[nj].y));
+                        float2 v2;
+                        if constexpr (IS_BF16) {
+                            v2 = make_float2(acc[mi][nj][rb] + bias_reg[nj].x,
+                                             acc[mi][nj][rb + 1] + bias_reg[nj].y);
+                        } else {
+                            v2 = make_float2(acc[mi][nj][rb] * (row_s * sb_reg[nj].x),
+                                             acc[mi][nj][rb + 1] * (row_s * sb_reg[nj].y));
+                        }
                         const size_t row_off = size_t(gm) * (use_ws ? size_t(N) : size_t(c_stride)) + gn;
+                        if constexpr (IS_BF16) {
+                            if (residual_bf16) {
+                                const uint16_t* rp = residual_bf16 + row_off;
+                                if (c_div2 && ((reinterpret_cast<uintptr_t>(residual_bf16) & 3u) == 0u) && full_col2) {
+                                    const uint32_t pr = __ldg(reinterpret_cast<const uint32_t*>(rp));
+                                    v2.x += bf16_to_float(uint16_t(pr & 0xffffu));
+                                    v2.y += bf16_to_float(uint16_t(pr >> 16));
+                                } else {
+                                    v2.x += bf16_to_float(__ldg(&rp[0]));
+                                    if (gn + 1u < N) v2.y += bf16_to_float(__ldg(&rp[1]));
+                                }
+                            }
+                        }
 
                         if (use_ws) {
                             float* dst = static_cast<float*>(C_out) + ws_base + row_off;
@@ -1116,8 +1294,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                                     x0 += bf16_to_float(uint16_t(p & 0xffffu));
                                     x1 += bf16_to_float(uint16_t(p >> 16));
                                 }
-                                *reinterpret_cast<uint32_t*>(dst) =
-                                    uint32_t(float_to_bf16_rne(x0)) | (uint32_t(float_to_bf16_rne(x1)) << 16);
+                                *reinterpret_cast<uint32_t*>(dst) = pack_bf16x2(x0, x1);
                             } else {
                                 float vs[2] = {v2.x, v2.y};
                                 #pragma unroll
@@ -2619,12 +2796,19 @@ __global__ void fp16_quant_tensor_kernel(
 
 __global__ __launch_bounds__(256, 2) void cuda_hgemm_nn_tc_128_kernel(
     const __half* __restrict__ A, const __half* __restrict__ B,
-    const float* __restrict__ sa, const float* __restrict__ sb, float* C_out,
+    const float* __restrict__ sa, const float* __restrict__ sb, void* C_out,
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
-    if (M > 0u && N > 0u && K > 0u)
+    if (M > 0u && N > 0u && K > 0u) {
+    #if __CUDA_ARCH__ >= 800
+        if (flags & 0x80000000u) {
+            cuda_hgemm_tc_sm75_impl<128u, 128u, false, false, true>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
+            return;
+        }
+#endif
         cuda_hgemm_tc_sm75_impl<128u, 128u, false, false>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
+    }
 #else
     (void)A; (void)B; (void)sa; (void)sb; (void)C_out;
     (void)M; (void)N; (void)K; (void)flags; (void)ldc; (void)lda; (void)ldb;
@@ -2633,12 +2817,19 @@ __global__ __launch_bounds__(256, 2) void cuda_hgemm_nn_tc_128_kernel(
 
 __global__ __launch_bounds__(256, 2) void cuda_hgemm_nt_tc_128_kernel(              
     const __half* __restrict__ A, const __half* __restrict__ B,                           
-    const float* __restrict__ sa, const float* __restrict__ sb, float* C_out,              
+    const float* __restrict__ sa, const float* __restrict__ sb, void* C_out,              
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {                                                                                          
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)              
-    if (M > 0u && N > 0u && K > 0u)                                                              
+    if (M > 0u && N > 0u && K > 0u) {
+#if __CUDA_ARCH__ >= 800
+        if (flags & 0x80000000u) {
+            cuda_hgemm_tc_sm75_impl<128u, 128u, false, true, true>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
+            return;
+        }
+#endif                                                     
         cuda_hgemm_tc_sm75_impl<128u, 128u, false, true>(A, B, sa, sb, C_out, M, N, K, flags, 0u, ldc, lda, ldb);
+    }
 #else                                                                                 
     (void)A; (void)B; (void)sa; (void)sb; (void)C_out;                           
     (void)M; (void)N; (void)K; (void)flags; (void)ldc; (void)lda; (void)ldb;
@@ -2651,8 +2842,15 @@ __global__ __launch_bounds__(256, 2) void cuda_hgemm_tn_tc_128_kernel(
     uint32_t M, uint32_t N, uint32_t K, uint32_t flags, uint32_t out_bf16, uint32_t ldc, uint32_t lda, uint32_t ldb
 ) {                                                                                      
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)    
-    if (M > 0u && N > 0u && K > 0u)                                                   
+    if (M > 0u && N > 0u && K > 0u) {
+#if __CUDA_ARCH__ >= 800
+        if (flags & 0x80000000u) {
+            cuda_hgemm_tc_sm75_impl<128u, 128u, true, false, true>(A, B, sa, sb, C_out, M, N, K, flags, out_bf16, ldc, lda, ldb);
+            return;
+        }
+#endif                                         
         cuda_hgemm_tc_sm75_impl<128u, 128u, true, false>(A, B, sa, sb, C_out, M, N, K, flags, out_bf16, ldc, lda, ldb); 
+    }
 #else                                                                                       
     (void)A; (void)B; (void)sa; (void)sb; (void)C_out;                                     
     (void)M; (void)N; (void)K; (void)flags; (void)out_bf16; (void)ldc; (void)lda; (void)ldb;           
