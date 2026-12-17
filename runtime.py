@@ -25,12 +25,12 @@ class MemoryPlanner:
 		self.offsets = {}
 		self.peak = 0
 
-	def alloc(self, tensor, align=256):
+	def alloc(self, tensor, align=256, itemsize=None):
 		t_id = id(tensor)
 		if t_id in self.offsets:
 			return
 
-		size = prod(tensor.shape) * np.dtype(tensor.dtype).itemsize
+		size = prod(tensor.shape) * (np.dtype(tensor.dtype).itemsize if itemsize is None else itemsize)
 		size = (size + align - 1) // align * align
 
 		# sort by offset
@@ -67,7 +67,7 @@ class Runtime:
 			cls._default_runtime = Runtime()
 		return cls._default_runtime
 
-	def __init__(self, device="cpu", forward_only=False, owns_params=True, use_fp16_gemm=True):
+	def __init__(self, device="cpu", forward_only=False, owns_params=True, use_fp16_gemm=True, use_bf16=False):
 		self.loss = None
 		self.topo = []
 		self.forward_only = forward_only
@@ -80,13 +80,22 @@ class Runtime:
 		self.need_scratch = (device == "cpu")
 		self.grad_scale = 1.0
 		self.accumulate_parameter_grads = False
-		self.use_fp16_gemm = use_fp16_gemm
-		self.backend.use_fp16_gemm = self.use_fp16_gemm
 		self.num_sms = getattr(self.backend, "_num_sms", 1)
-		self.device_info = getattr(self.backend, "_device_info", (self.num_sms, 4 * 1024 * 1024, 65536, 80))
+		self.device_info = getattr(self.backend, "_device_info", (self.num_sms, 4 * 1024 * 1024, 65536, 0))
+		self.use_bf16 = bool(use_bf16) and (device == "cuda") and (self.device_info[3] >= 80)
+		self.use_fp16_gemm = False if self.use_bf16 else use_fp16_gemm
+		self.backend.use_fp16_gemm = self.use_fp16_gemm
+		self.backend.use_bf16 = self.use_bf16
+		self.backend.num_sms = self.num_sms
 
 		self.memory_plan = None
 		self.arena_bytes = 0
+
+	def _arena_dtype(self, t, scratch_tensors=None):
+		if (self.use_bf16 and (scratch_tensors is None or t not in scratch_tensors)
+				and t.ndim >= 2 and np.dtype(t.dtype) == np.dtype(np.float32)):
+			return np.uint16
+		return t.dtype
 
 	def backward(self, loss, grad_scale=1.0, accumulate_parameter_grads=False):
 		self.loss = loss
@@ -94,8 +103,6 @@ class Runtime:
 		self.accumulate_parameter_grads = bool(accumulate_parameter_grads)
 		self.backend.accumulate_parameter_grads = self.accumulate_parameter_grads
 		self.backend.grad_scale = self.grad_scale
-		self.backend.use_fp16_gemm = self.use_fp16_gemm
-		self.backend.num_sms = self.num_sms
 		if not self.is_compiled:
 			self.build_topo(loss)
 			self.bind_memory()
@@ -154,40 +161,52 @@ class Runtime:
 
 		dfs(loss)
 
+		if self.use_bf16 and not all(
+			n.op.op_name in ("Gather", "Add", "FusedLinearAdd", "FusedRMSNormMLP", "FusedLinearCrossEntropy", *VIEW_OPS)
+			or (n.op.op_name == "FusedRMSNormFlashAttention" and n.inputs[0].shape[-1] == 64 * n.op.n_head)
+			for n in self.topo
+		):
+			raise RuntimeError("use_bf16 only supports fused GPT2 ops with head_dim=64")
+
 		metal_params = [t for t in leaves if self.owns_params and not self.forward_only and t.requires_grad and t.grad is not None 
 			and hasattr(self.allocator, "ctx") and np.dtype(t.dtype) == np.dtype(np.float32)]
 		metal_param_ids = {id(t) for t in metal_params}
 		if metal_params:
-			order = [t for t in metal_params if t.ndim > 1] + [t for t in metal_params if t.ndim <= 1]
 			align = 16
 			max_bytes = min(int(self.allocator.ctx.max_buffer_length()), ((2**32-1)*4)) // align * align
+			mat_params = [t for t in metal_params if t.ndim > 1]
+			vec_params = [t for t in metal_params if t.ndim <= 1]
+			param_groups = [(mat_params, np.uint16), (vec_params, np.float32)] if self.use_bf16 else [(mat_params + vec_params, np.float32)]
 			plans = []
-			current = []
-			cursor = 0
-			for t in order:
-				nbytes = prod(t.shape) * np.dtype(t.dtype).itemsize
-				offset = (cursor + align - 1) // align * align
-				if current and offset + nbytes > max_bytes:
-					plans.append((cursor, current))
-					current = []
-					cursor = 0
-					offset = 0
-				if nbytes > max_bytes:
-					raise RuntimeError(f"parameter needs {nbytes} bytes, exceeding Metal maxBufferLength {max_bytes}")
-				current.append((t, offset))
-				cursor = offset + nbytes
-			if current:
-				plans.append((cursor, current))
+			for grp_tensors, p_dtype in param_groups:
+				p_itemsize = np.dtype(p_dtype).itemsize
+				current = []
+				cursor = 0
+				for t in grp_tensors:
+					nbytes = prod(t.shape) * p_itemsize
+					offset = (cursor + align - 1) // align * align
+					if current and offset + nbytes > max_bytes:
+						plans.append((cursor, current, p_dtype))
+						current = []
+						cursor = 0
+						offset = 0
+					if nbytes > max_bytes:
+						raise RuntimeError(f"parameter needs {nbytes} bytes, exceeding Metal maxBufferLength {max_bytes}")
+					current.append((t, offset))
+					cursor = offset + nbytes
+				if current:
+					plans.append((cursor, current, p_dtype))
 
-			for nbytes, items in plans:
-				parameter_storage = self.allocator.empty((nbytes//4,), np.float32)
+			for nbytes, items, p_dtype in plans:
+				p_itemsize = np.dtype(p_dtype).itemsize
+				parameter_storage = self.allocator.empty((nbytes // p_itemsize,), p_dtype)
 				# gradient_storage = self.allocator.empty((nbytes//4,), np.float32)
 				gradient_offsets = []
 				gradient_cursor = 0
 				for t, _ in items:
 					grad_is_bf16 = str(t.grad_dtype).lower() in ("bf16", "bfloat16")
 					grad_itemsize = 2 if grad_is_bf16 else 4
-					gradient_offset = (gradient_cursor + align - 1) // align * align
+					gradient_offset = (gradient_cursor + 15) // 16 * 16
 					gradient_nbytes = prod(t.shape) * grad_itemsize
 					gradient_offsets.append((id(t), gradient_offset, gradient_nbytes, grad_is_bf16))
 					gradient_cursor = gradient_offset + gradient_nbytes
@@ -198,8 +217,7 @@ class Runtime:
 				self.backend.fill_storage2(gradient_storage, 0.0)
 				gradient_offset_by_id = {tensor_id: (offset, nbytes, is_bf16) for (tensor_id, offset, nbytes, is_bf16) in gradient_offsets}
 				for t, offset in items:
-					t.storage = self.allocator.view(parameter_storage, offset, t.shape, t.dtype)
-					# t.grad.storage = self.allocator.view(gradient_storage, offset, t.shape, t.dtype)
+					t.storage = self.allocator.view(parameter_storage, offset, t.shape, p_dtype)
 					gradient_offset, gradient_nbytes, grad_is_bf16 = gradient_offset_by_id[id(t)]
 					gradient_storage_dtype = np.uint16 if grad_is_bf16 else np.float32
 					t.grad.storage = self.allocator.view(gradient_storage, gradient_offset, t.shape, gradient_storage_dtype)
@@ -207,7 +225,11 @@ class Runtime:
 
 					weight_bytes += t.storage.nbytes
 					weight_grad_bytes += t.grad.storage.nbytes
-
+		rope_ids = {
+			id(x) for n in self.topo
+			if n.op.op_name in ("FusedRMSNormFlashAttention", "FusedRMSNormGQA", "KVCacheAttention")
+			for x in n.inputs[-2:]
+		}
 		for t in leaves:
 			if id(t) in metal_param_ids:
 				continue
@@ -219,7 +241,9 @@ class Runtime:
 						raise RuntimeError(f"shared parameter {t.name} has no gradient storage")
 				continue
 			if t.storage is None:
-				t.storage = self.allocator.alloc(t.shape, t.dtype)
+				leaf_dt = (np.uint16 if (self.use_bf16 and self.owns_params and np.dtype(t.dtype) == np.dtype(np.float32)
+					and t.ndim > 1 and (t.requires_grad or (t.shape[-1] > 1 and id(t) not in rope_ids))) else t.dtype)
+				t.storage = self.allocator.alloc(t.shape, leaf_dt)
 				self.backend.init(t)
 				if t.requires_grad:
 					weight_bytes += t.storage.nbytes
@@ -244,7 +268,7 @@ class Runtime:
 		for node in self.topo:
 			node.forward = self.backend.get_forward_kernel(node.op)
 			node.backward = self.backend.get_backward_kernel(node.op)
-			fwd, bwd = plan_node_scratch(node, self.use_fp16_gemm, self.device_info)
+			fwd, bwd = plan_node_scratch(node, self.use_fp16_gemm, self.device_info, self.use_bf16)
 			if fwd is not None: node.scratch_fwd_layout = fwd
 			if bwd is not None: node.scratch_bwd_layout = bwd
 
@@ -456,7 +480,7 @@ class Runtime:
 								if base_grad_offset is not None:
 									planner.offsets[id(t.grad)] = base_grad_offset
 					else:
-						planner.alloc(t)
+						planner.alloc(t, itemsize=np.dtype(self._arena_dtype(t, scratch_tensors)).itemsize)
 						# print(f"allocate for tensor {id(t)} shape {t.shape}")
 
 		print(f"Training arena need {planner.peak}")
@@ -472,7 +496,7 @@ class Runtime:
 			off = planner.get_offset(consumer_out)
 			if off is None:
 				raise RuntimeError(f"consumer output {id(consumer_out)} not allocated for recompute alias")
-			t.storage = self.allocator.view(self.unified_arena, off, t.shape, t.dtype)
+			t.storage = self.allocator.view(self.unified_arena, off, t.shape, self._arena_dtype(t))
 			planner.offsets[id(t)] = off 
 
 		# 合法的FusedLinearAddd output -> residual alias
@@ -481,7 +505,7 @@ class Runtime:
 			base_offset = planner.get_offset(base)
 			if base_offset is None:
 				raise RuntimeError(f"FusedLinearAdd output {id(t)} has no base offset")
-			t.storage = self.allocator.view(self.unified_arena, base_offset, t.shape, t.dtype)
+			t.storage = self.allocator.view(self.unified_arena, base_offset, t.shape, self._arena_dtype(t))
 			planner.offsets[id(t)] = base_offset
 		
 		# bind activation
@@ -491,9 +515,9 @@ class Runtime:
 				if t.op is not None and t.op.op.op_name in VIEW_OPS: # for View Op
 					base_tensor = t.op.inputs[0]
 					if base_tensor.storage is not None:
-						t.storage = self.allocator.view(base_tensor.storage, 0, t.shape, t.dtype)
+						t.storage = self.allocator.view(base_tensor.storage, 0, t.shape, base_tensor.storage.dtype)
 				continue
-			storage = self.allocator.view(self.unified_arena, offset, t.shape, t.dtype)
+			storage = self.allocator.view(self.unified_arena, offset, t.shape, self._arena_dtype(t, scratch_tensors))
 			if t in scratch_tensors:
 				phase, node = scratch_tensors[t]
 				scratch_views = self.scratch_bind(storage, node.scratch_fwd_layout if phase == 0 else node.scratch_bwd_layout)
@@ -511,7 +535,7 @@ class Runtime:
 				if t.grad is not None and t.op is not None: # activation grad
 					grad_offset = planner.get_offset(t.grad)
 					if grad_offset is not None:
-						t.grad.storage = self.allocator.view(self.unified_arena, grad_offset, t.grad.shape, t.grad.dtype)
+						t.grad.storage = self.allocator.view(self.unified_arena, grad_offset, t.grad.shape, self._arena_dtype(t.grad, scratch_tensors))
 				if t.op is not None and t.op.op.op_name not in VIEW_OPS:
 					self.backend.init(t)
 
@@ -703,7 +727,7 @@ class Runtime:
 								if base_grad_offset is not None:
 									planner.offsets[id(t.grad)] = base_grad_offset
 					else:
-						planner.alloc(t)
+						planner.alloc(t, itemsize=np.dtype(self._arena_dtype(t, scratch_tensors)).itemsize)
 						# print(f"allocate for tensor {id(t)} shape {t.shape}")
 
 		print(f"Training arena need {planner.peak}")
@@ -751,7 +775,7 @@ class Runtime:
 			off = planner.get_offset(consumer_out)
 			if off is None:
 				raise RuntimeError(f"consumer output {id(consumer_out)} not allocated for recompute alias")
-			t.storage = self.allocator.view(self.unified_arena, off, t.shape, t.dtype)
+			t.storage = self.allocator.view(self.unified_arena, off, t.shape, self._arena_dtype(t))
 			planner.offsets[id(t)] = off 
 
 		# 合法的FusedLinearAddd output -> residual alias
@@ -760,7 +784,7 @@ class Runtime:
 			base_offset = planner.get_offset(base)
 			if base_offset is None:
 				raise RuntimeError(f"FusedLinearAdd output {id(t)} has no base offset")
-			t.storage = self.allocator.view(self.unified_arena, base_offset, t.shape, t.dtype)
+			t.storage = self.allocator.view(self.unified_arena, base_offset, t.shape, self._arena_dtype(t))
 			planner.offsets[id(t)] = base_offset
 		
 		# bind activation
@@ -770,9 +794,9 @@ class Runtime:
 				if t.op is not None and t.op.op.op_name in VIEW_OPS: # for View Op
 					base_tensor = t.op.inputs[0]
 					if base_tensor.storage is not None:
-						t.storage = self.allocator.view(base_tensor.storage, 0, t.shape, t.dtype)
+						t.storage = self.allocator.view(base_tensor.storage, 0, t.shape, base_tensor.storage.dtype)
 				continue
-			storage = self.allocator.view(self.unified_arena, offset, t.shape, t.dtype)
+			storage = self.allocator.view(self.unified_arena, offset, t.shape, self._arena_dtype(t, scratch_tensors))
 			if t in scratch_tensors:
 				phase, node = scratch_tensors[t]
 				scratch_views = self.scratch_bind(storage, node.scratch_fwd_layout if phase == 0 else node.scratch_bwd_layout)
@@ -790,7 +814,7 @@ class Runtime:
 				if t.grad is not None and t.op is not None: # activation grad
 					grad_offset = planner.get_offset(t.grad)
 					if grad_offset is not None:
-						t.grad.storage = self.allocator.view(self.unified_arena, grad_offset, t.grad.shape, t.grad.dtype)
+						t.grad.storage = self.allocator.view(self.unified_arena, grad_offset, t.grad.shape, self._arena_dtype(t.grad, scratch_tensors))
 				if t.op is not None and t.op.op.op_name not in VIEW_OPS:
 					self.backend.init(t)
 

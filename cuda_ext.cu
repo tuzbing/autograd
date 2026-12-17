@@ -45,6 +45,10 @@ class CudaContext {
 			num_sms_ = std::max(1, props.multiProcessorCount);
 			l2_cache_bytes_ = props.l2CacheSize > 0 ? static_cast<size_t>(props.l2CacheSize) : (4u << 20);
 			arch_ = props.major * 10 + props.minor;
+			cudaFuncAttributes tc_attr{};
+			CUDA_CHECK(cudaFuncGetAttributes(&tc_attr, (const void*)&cuda_hgemm_nn_tc_128_kernel));
+			if (tc_attr.binaryVersion > 0) arch_ = std::min(arch_, tc_attr.binaryVersion);
+			else if (tc_attr.ptxVersion > 0) arch_ = std::min(arch_, tc_attr.ptxVersion);
 			const size_t optin_cap = props.sharedMemPerBlockOptin > 0
 				? (static_cast<size_t>(props.sharedMemPerBlockOptin) + (arch_ >= 80 ? 1024u : 0u))
 				: props.sharedMemPerMultiprocessor;

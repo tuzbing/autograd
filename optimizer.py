@@ -107,7 +107,8 @@ class AdamW:
 			start = first.storage.ptr.offset
 			end = max(self.params[i].storage.ptr.offset + self.params[i].storage.nbytes for i in indices)
 			nbytes = end - start
-			numel = nbytes // 4
+			p_itemsize = np.dtype(first.storage.dtype).itemsize
+			numel = nbytes // p_itemsize
 			m_storage = rt.allocator.zeros((numel,), np.float32)
 			v_storage = rt.allocator.zeros((numel,), np.float32)
 
@@ -116,7 +117,7 @@ class AdamW:
 			saw_vector = False
 			for i in indices:
 				p = self.params[i]
-				offset = p.storage.ptr.offset - start
+				offset = ((p.storage.ptr.offset - start) // p_itemsize) * 4
 				self.m[i] = rt.allocator.view(m_storage, offset, p.shape, np.float32)
 				self.v[i] = rt.allocator.view(v_storage, offset, p.shape, np.float32)
 				if np.dtype(p.grad.storage.dtype) != np.dtype(np.float32) or p.grad.storage.ptr.buffer_id != first.grad.storage.ptr.buffer_id or (p.grad.storage.ptr.offset - first.grad.storage.ptr.offset) != offset:
@@ -129,7 +130,7 @@ class AdamW:
 					merge = False
 
 			if merge:
-				p_storage = rt.allocator.view(first.storage, 0, (numel,), np.float32)
+				p_storage = rt.allocator.view(first.storage, 0, (numel,), first.storage.dtype)
 				g_storage = rt.allocator.view(first.grad.storage, 0, (numel,), np.float32)
 				dispatches.append((p_storage, g_storage, m_storage, v_storage, numel, decay_numel))
 			else:
