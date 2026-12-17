@@ -106,10 +106,11 @@ class CudaBackend(Backend):
 				[M, N, K, flags, 0],
 				gx, gy, gz, conf["block_x"], conf["smem_bytes"])
 			count = M * N
+			n_red = (count >> 2) if (count & 3) == 0 else count
 			self.ctx.dispatch("splitk_reduce_accum_kernel",
 				[ws_id, c_id], [ws_off, c_off],
-				[count, sk, int(bool(accum)), int(out_bf16 or 0)],
-				(count + 255) // 256, 1, 1, 256)
+				[count, sk, int(bool(accum)), int(out_bf16 or 0), 0, 0],
+				(n_red + 255) // 256, 1, 1, 256)
 			return
 		if sk > 1 and not accum:
 			self.ctx.memset_zero(c_id, c_off, M * N * 4)
@@ -132,15 +133,17 @@ class CudaBackend(Backend):
 		is_tn = ("_tn_" in conf["kernel"])
 		if conf["use_ws"]:
 			flags = (1 << 1) | (conf["swizzle_cfg"] << 2) | bf16_flag
-			u32_ws = [M, N, K, flags, int(out_bf16 or 0) & ~1, 0, lda_val, ldb_val] if is_tn else [M, N, K, flags, 0, lda_val, ldb_val]
+			u32_ws = [M, N, K, flags, int(out_bf16 or 0) & ~1, 0, lda_val, ldb_val] if is_tn else [M, N, K, flags, ldc_val, lda_val, ldb_val]
 			self.ctx.dispatch(conf["kernel"],
 				[a_id, b_id, sa_id, sb_id, ws_id], [a_off, b_off, sa_off, sb_off, ws_off],
 				u32_ws, gx, gy, gz, conf["block_x"], conf["smem_bytes"])
 			count = M * N
+			strided_ws = (not is_tn) and (ldc_val > N)
+			n_red = (count >> 2) if ((count & 3) == 0 and (not strided_ws or ((N & 3) == 0 and (ldc_val & 3) == 0))) else count
 			self.ctx.dispatch("splitk_reduce_accum_kernel",
 				[ws_id, c_id], [ws_off, c_off],
-				[count, sk, int(bool(accum)), int(out_bf16 or 0) & 1],
-				(count + 255) // 256, 1, 1, 256)
+				[count, sk, int(bool(accum)), int(out_bf16 or 0) & 1, N if strided_ws else 0, ldc_val if strided_ws else 0],
+				(n_red + 255) // 256, 1, 1, 256)
 			return
 		if sk > 1 and not accum:
 			self.ctx.memset_zero(c_id, c_off, M * N * 4)
@@ -1378,6 +1381,7 @@ class CudaBackend(Backend):
 				sdl_bits = f32_bits(grad_scale / (float(N) * 16384.0))
 				self.ctx.dispatch("fill_scalar_kernel2", [q_id], [sdl_off], [sdl_len, sdl_bits, 4], (sdl_len + 255) // 256, 1, 1, 256)
 
+		ce_block_x = scratch.gemm_configs["ce_block_x"]
 		for row_base in range(0, N, chunk_rows):
 			rows = min(chunk_rows, N - row_base)
 			x_off = x.storage.ptr.offset + row_base * C * x_itemsize
@@ -1416,7 +1420,7 @@ class CudaBackend(Backend):
 				[logits.ptr.buffer_id, targets.storage.ptr.buffer_id, row_loss.ptr.buffer_id, lse.ptr.buffer_id, rs_id],
 				[logits.ptr.offset, targets.storage.ptr.offset, row_loss.ptr.offset, lse.ptr.offset, rs_off],
 				[rows, V, row_base, N, scale_bits, ng_flag, ignore_bits],
-				rows, 1, 1, 256)
+				rows, 1, 1, ce_block_x)
 
 			if not need_grad:
 				continue
@@ -1427,11 +1431,13 @@ class CudaBackend(Backend):
 				accum_x = int(x.op is None and accumulate)
 				dx_conf = scratch.gemm_configs[("dx", rows)]
 				if use_bf16:
+					dx_ws = dx_conf["use_ws"]
 					self._dispatch_hgemm(dx_conf,
 						logits.ptr.buffer_id, logits.ptr.offset, w.storage.ptr.buffer_id, w.storage.ptr.offset,
 						0, 0, 0, 0,
 						x.grad.storage.ptr.buffer_id, dx_off,
-						rows, C, V, accum=accum_x, lda=2 * V, out_bf16=dx_bf16, is_bf16=True)
+						rows, C, V, accum=accum_x, ldc=(V if dx_ws else 0), lda=2 * V, out_bf16=dx_bf16,
+						ws_id=(logits.ptr.buffer_id if dx_ws else 0), ws_off=(logits.ptr.offset + 2 * V if dx_ws else 0), is_bf16=True)
 				elif use_fp16_gemm:
 					self._dispatch_hgemm(dx_conf,
 						logits.ptr.buffer_id, logits.ptr.offset, q_id, wq_off,
@@ -1479,10 +1485,11 @@ class CudaBackend(Backend):
 
 		if dw_fp32 is not None:
 			dw_count = V * C
+			n_dw = (dw_count >> 2) if (dw_count & 3) == 0 else dw_count
 			self.ctx.dispatch("fp32_to_bf16_accum_kernel",
 				[dw_fp32.ptr.buffer_id, w.grad.storage.ptr.buffer_id],
 				[dw_fp32.ptr.offset, w.grad.storage.ptr.offset],
-				[dw_count, int(accumulate)], (dw_count + 255) // 256, 1, 1, 256)
+				[dw_count, int(accumulate)], (n_dw + 255) // 256, 1, 1, 256)
 
 		if not defer_dw_bf16:
 			return
@@ -1534,10 +1541,11 @@ class CudaBackend(Backend):
 						cols, C, rows, accum=int(row_base != 0), out_bf16=0)
 
 			dw_count = cols * C
+			n_dw = (dw_count >> 2) if (dw_count & 3) == 0 else dw_count
 			self.ctx.dispatch("fp32_to_bf16_accum_kernel",
 				[logits.ptr.buffer_id, w.grad.storage.ptr.buffer_id],
 				[dw_off, w.grad.storage.ptr.offset + vocab_base * C * 2],
-				[dw_count, int(accumulate)], (dw_count + 255) // 256, 1, 1, 256)
+				[dw_count, int(accumulate)], (n_dw + 255) // 256, 1, 1, 256)
 
 	def cuda_fused_linear_ce_backward(self, inputs, outputs, scratch=None):
 		return
