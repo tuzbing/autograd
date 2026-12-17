@@ -254,9 +254,9 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 		("",         64,  64,  8, 256, 8,  72),
 	]
 
-	if fused_linear_add or (ldc is not None and ldc != N) or (out_bf16 and not a_transpose):
+	if fused_linear_add or (ldc is not None and ldc != N):
 		split_candidates = (1,)
-	elif a_transpose:
+	elif a_transpose or out_bf16:
 		max_sp = min(8, int(max_ws_splits), K // 256) if K >= 512 else 1
 		split_candidates = tuple(s for s in (1, 2, 4, 8) if s <= max(1, max_sp))
 	else:
@@ -329,7 +329,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 			eff_full = (1.0 if full_warps >= 8 else 0.86) if arch >= 80 else (1.0 if full_warps >= 16 else (0.90 if full_warps >= 8 else 0.80))
 
 			for split_k in split_candidates:
-				if not suffix and a_transpose and split_k > 1:
+				if not suffix and (a_transpose or out_bf16) and split_k > 1:
 					continue
 				if split_k > 1 and total_kt < split_k * 4:
 					continue
@@ -346,7 +346,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 				full_w, rem_t = divmod(tiles_per_sm, ctas_per_sm)
 				rem_warps = rem_t * math_warps
-				eff_rem = (1.0 if rem_warps >= 8 else 0.86) if arch >= 80 else (1.0 if rem_warps >= 16 else (0.90 if rem_warps >= 8 else 0.80))
+				eff_rem = (1.0 if (rem_warps >= 16 or (not use_tc_cand and rem_warps >= 8)) else (0.92 if rem_warps >= 8 else 0.86)) if arch >= 80 else (1.0 if rem_warps >= 16 else (0.90 if rem_warps >= 8 else 0.80))
 				eff_tiles = full_w * (ctas_per_sm / eff_full) + (rem_t / eff_rem if rem_t else 0.0)
 				t_math = eff_tiles * (bm * bn * k_pad) / (fmas_eff * stage_eff)
 
@@ -359,9 +359,10 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 				if split_k == 1:
 					t_epi_mem = max((total_tiles * bm * bn * 4.0) / l2_bw, cd_bytes / hbm_bw)
 					t_splitk = 0.0
-				elif a_transpose:
+				elif a_transpose or out_bf16:
 					ws_bytes = split_k * mn_bytes
-					ws_hbm = 0.0 if (bf16_tc and (hbm_ab * split_k + ws_bytes) <= l2_bytes * 0.75) else ws_bytes
+					ws_l2_ok = ((ws_bytes + mn_bytes) <= l2_bytes * 0.75) if (total_tiles <= wave_slots) else ((hbm_ab * split_k + ws_bytes) <= l2_bytes * 0.75)
+					ws_hbm = 0.0 if (bf16_tc and ws_l2_ok) else ws_bytes
 					t_epi_mem = max(ws_bytes / l2_bw, ws_hbm / hbm_bw)
 					t_splitk = max((ws_bytes + mn_bytes) / l2_bw, (ws_hbm + mn_bytes) / hbm_bw) + 2500.0
 				else:
@@ -408,7 +409,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 						block_x=threads_eff,
 						smem_bytes=smem_bytes,
 						split_k=split_k,
-						use_ws=bool(a_transpose and split_k > 1),
+						use_ws=bool((a_transpose or out_bf16) and split_k > 1),
 						swizzle_cfg=swz_cfg,
 						grid_x=gx,
 						grid_y=gy,

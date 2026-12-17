@@ -263,14 +263,16 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 					+ align_up(max(V, C) * 4, 16)
 					+ align_up(max(logits_rows, V) * 4, 16))
 				slots.append(('gemm_quant', (align_up(quant_bytes, 64),), np.uint8))
-			configs = {"has_dw_fp32": has_dw_fp32}
+			ce_block_x = 256 if V <= 8192 else (512 if V <= 16384 else 1024)
+			dx_ws_splits = (V // (2 * C)) if (use_bf16 and (V & 1) == 0) else 1
+			configs = {"has_dw_fp32": has_dw_fp32, "ce_block_x": ce_block_x}
 			row_sizes = [logits_rows] + ([N % logits_rows] if N % logits_rows else [])
 			for rows in row_sizes:
 				configs[("logits", rows)] = get_cuda_gemm_config(M=rows, N=V, K=C, b_transpose=True, device_info=device_info, 
 					use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm, use_bf16=use_bf16)
 				if x.requires_grad:
 					configs[("dx", rows)] = get_cuda_gemm_config(M=rows, N=C, K=V, b_transpose=False, device_info=device_info, 
-						use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm, use_bf16=use_bf16, out_bf16=use_bf16)
+						max_ws_splits=dx_ws_splits, use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm, use_bf16=use_bf16, out_bf16=use_bf16)
 				if w.requires_grad:
 					configs[("dw", rows)] = get_cuda_gemm_config(M=V, N=C, K=rows, a_transpose=True, device_info=device_info, 
 						use_fp16_gemm=use_fp16_gemm, prequant_fp16=use_fp16_gemm, use_bf16=use_bf16)

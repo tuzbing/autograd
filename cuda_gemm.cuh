@@ -1225,7 +1225,8 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         }
     }
 
-    const size_t ws_base = use_ws ? (size_t(blockIdx.z) * size_t(M) * size_t(N)) : 0u;
+    const bool strided_ws = use_ws && !split_3proj && (ldc > N);
+    const size_t ws_base = use_ws ? (strided_ws ? (size_t(blockIdx.z) * size_t(N)) : (size_t(blockIdx.z) * size_t(M) * size_t(N))) : 0u;
     if (split_3proj) {
         const uint32_t proj_id = block_n / M;
         block_n -= proj_id * M;
@@ -1262,7 +1263,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                             v2 = make_float2(acc[mi][nj][rb] * (row_s * sb_reg[nj].x),
                                              acc[mi][nj][rb + 1] * (row_s * sb_reg[nj].y));
                         }
-                        const size_t row_off = size_t(gm) * (use_ws ? size_t(N) : size_t(c_stride)) + gn;
+                        const size_t row_off = size_t(gm) * ((use_ws && !strided_ws) ? size_t(N) : size_t(c_stride)) + gn;
                         if constexpr (IS_BF16) {
                             if (residual_bf16) {
                                 const uint16_t* rp = residual_bf16 + row_off;
@@ -1279,7 +1280,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
 
                         if (use_ws) {
                             float* dst = static_cast<float*>(C_out) + ws_base + row_off;
-                            if (((N & 1u) == 0u) && c_align8 && full_col2) *reinterpret_cast<float2*>(dst) = v2;
+                            if (((N & 1u) == 0u) && (!strided_ws || c_div2) && c_align8 && full_col2) *reinterpret_cast<float2*>(dst) = v2;
                             else { dst[0] = v2.x; if (gn + 1u < N) dst[1] = v2.y; }
                         } else if (split_atomic) {
                             float* dst = static_cast<float*>(C_out) + row_off;
