@@ -300,13 +300,13 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 							residency_plans.append((ctas_per_sm, st_half, 1, cs_half + 256 + st_half * smem_ab))
 			elif use_tc_cand:
 				if use_hgemm:
-					smem_2s = 32768
+					smem_2s = 49152 if bf16_tc else 32768
 				else:
 					sa_u16 = (16 * (bm + 8)) if a_transpose else (bm * 24)
 					sb_u16 = (bn * 24) if b_transpose else (16 * (bn + 8))
 					smem_2s = 2 * (sa_u16 + sb_u16) * 2 + 64
-				ctas_lt80 = max(1, min(2, max_thds_sm // threads_eff, 65536 // (threads_eff * 128), smem_per_sm // smem_2s))
-				residency_plans = [(ctas_lt80, 2, 0, smem_2s)]
+				ctas_lt80 = max(1, min(2, max_thds_sm // threads_eff, 65536 // (threads_eff * 128), smem_per_sm // (smem_2s + drv_smem)))
+				residency_plans = [(ctas_lt80, 3 if bf16_tc else 2, 0, smem_2s)]
 			else:
 				pad_a = 0 if a_transpose else 4
 				pad_b = 4 if b_transpose else 0
@@ -324,7 +324,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 		for ctas_per_sm, num_stages, half_cs, smem_bytes in residency_plans:
 			wave_slots = num_sms * ctas_per_sm
-			stage_eff = (1.0 if num_stages >= 4 else 0.94) if suffix else 0.76
+			stage_eff = (1.0 if num_stages >= 4 else (0.98 if num_stages == 3 else 0.94)) if suffix else 0.76
 			full_warps = ctas_per_sm * math_warps
 			eff_full = (1.0 if full_warps >= 8 else 0.86) if arch >= 80 else (1.0 if full_warps >= 16 else (0.90 if full_warps >= 8 else 0.80))
 
@@ -361,8 +361,9 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 					t_splitk = 0.0
 				elif a_transpose:
 					ws_bytes = split_k * mn_bytes
-					t_epi_mem = max(ws_bytes / l2_bw, ws_bytes / hbm_bw)
-					t_splitk = max((ws_bytes + mn_bytes) / l2_bw, (ws_bytes + mn_bytes) / hbm_bw) + 2500.0
+					ws_hbm = 0.0 if (bf16_tc and (hbm_ab * split_k + ws_bytes) <= l2_bytes * 0.75) else ws_bytes
+					t_epi_mem = max(ws_bytes / l2_bw, ws_hbm / hbm_bw)
+					t_splitk = max((ws_bytes + mn_bytes) / l2_bw, (ws_hbm + mn_bytes) / hbm_bw) + 2500.0
 				else:
 					atom_bytes = 2.0 * split_k * mn_bytes * (1.0 + 0.15 * (split_k - 1))
 					t_epi_mem = max(atom_bytes / l2_bw, atom_bytes / hbm_bw)

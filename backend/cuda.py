@@ -170,7 +170,7 @@ class CudaBackend(Backend):
 				 out_q_id, k_id, v_id, rc_id, rs_id],
 				[q_off, wq_off, bq.storage.ptr.offset, wk_off, bk.storage.ptr.offset, wv_off, bv.storage.ptr.offset,
 				 out_q_off, k_off, v_off, rc_off, rs_off],
-				[B, T, C, H, q_bthd | 4], (C + 127) // 128, (N + 127) // 128, 3, 256)
+				[B, T, C, H, q_bthd | 4], (C + 127) // 128, (N + 127) // 128, 3, 256, 49152)
 			return
 		xq_bytes = (N * C * 2 + 15) & ~15
 		sx_bytes = (N * 4 + 15) & ~15
@@ -187,7 +187,7 @@ class CudaBackend(Backend):
 			 out_q_id, k_id, v_id, rc_id, rs_id],
 			[q_off, wq_base, bq.storage.ptr.offset, wq_base + w_slot, bk.storage.ptr.offset, wq_base + 2 * w_slot, bv.storage.ptr.offset,
 			 out_q_off, k_off, v_off, rc_off, rs_off],
-			[B, T, C, H, q_bthd], (C + 127) // 128, (N + 127) // 128, 3, 256)
+			[B, T, C, H, q_bthd], (C + 127) // 128, (N + 127) // 128, 3, 256, 32768)
 
 	def _quantize_fp16_tensor(self, src_id, src_off, q_id, pmax_off, q_off, s_off, count, s_len):
 		part = min(256, max(1, ((count + 3) // 4 + 255) // 256))
@@ -525,7 +525,7 @@ class CudaBackend(Backend):
 			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
 				[out.storage.ptr.buffer_id, wgu_id, hidden.ptr.buffer_id],
 				[out.storage.ptr.offset, wgu_off, hidden.ptr.offset],
-				[N, H | 0x80000000, C], (H + 63) // 64, (N + 127) // 128, 1, 256)
+				[N, H | 0x80000000, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152)
 			self._dispatch_hgemm(out_conf,
 				hidden.ptr.buffer_id, hidden.ptr.offset,
 				wdown_id, wdown_off, 0, 0, 0, 0,
@@ -552,7 +552,7 @@ class CudaBackend(Backend):
 			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
 				[q_id, q_id, hidden.ptr.buffer_id],
 				[xq_off, wgu_q_off, hidden.ptr.offset],
-				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256)
+				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 32768)
 
 			sb_off = xq_off + ((H * C * 2 + 15) & ~15)
 			self.ctx.dispatch("fp16_quant_colwise_kernel",
