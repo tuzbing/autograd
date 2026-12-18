@@ -149,7 +149,8 @@ class CudaBackend(Backend):
 			return
 		if sk > 1 and not accum:
 			self.ctx.memset_zero(c_id, c_off, M * N * 4)
-		out16_flag = 0x40000000 if (not is_tn and bool(out_bf16)) else 0
+		out_mode = int(out_bf16 or 0)
+		out16_flag = ((0x40000000 if (out_mode & 1) else 0) | (0x20000000 if (out_mode & 2) else 0)) if not is_tn else 0
 		flags = int(bool(accum)) | (conf["swizzle_cfg"] << 2) | bf16_flag | out16_flag
 		u32 = [M, N, K, flags, int(out_bf16 or 0), ldc_val, lda_val, ldb_val] if is_tn else [M, N, K, flags, ldc_val, lda_val, ldb_val]
 		self.ctx.dispatch(conf["kernel"],
@@ -551,8 +552,8 @@ class CudaBackend(Backend):
 				[x_off, gamma_off, out.storage.ptr.offset],
 				[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)
 			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
-				[out.storage.ptr.buffer_id, wgu_id, hidden.ptr.buffer_id],
-				[out.storage.ptr.offset, wgu_off, hidden.ptr.offset],
+				[out.storage.ptr.buffer_id, wgu_id, hidden.ptr.buffer_id, 0],
+				[out.storage.ptr.offset, wgu_off, hidden.ptr.offset, 0],
 				[N, H | 0x80000000, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152)
 			self._dispatch_hgemm(out_conf,
 				hidden.ptr.buffer_id, hidden.ptr.offset,
@@ -578,8 +579,8 @@ class CudaBackend(Backend):
 				[wgu.storage.ptr.offset, wgu_q_off, swgu_off],
 				[C, H2, H2], (H2 + 15) // 16, 1, 1, 256)
 			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
-				[q_id, q_id, hidden.ptr.buffer_id],
-				[xq_off, wgu_q_off, hidden.ptr.offset],
+				[q_id, q_id, hidden.ptr.buffer_id, 0],
+				[xq_off, wgu_q_off, hidden.ptr.offset, 0],
 				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 32768)
 
 			sb_off = xq_off + ((H * C * 2 + 15) & ~15)
@@ -682,7 +683,8 @@ class CudaBackend(Backend):
 				x_id, x_off = x.storage.ptr.buffer_id, x.storage.ptr.offset
 				work_id, work_off = hidden.ptr.buffer_id, hidden.ptr.offset
 
-			h_tile, chunk_rows, _, keep_xn = scratch.gemm_configs["mlp_bf16_shape"]
+			h_tile, _, keep_xn, fuse_gu_swiglu = scratch.gemm_configs["mlp_bf16_shape"]
+			need_bwd_gu = bool(wgu.requires_grad or x.requires_grad or need_dgamma)
 			xn_bytes = (N * C * 2 + 63) & ~63
 			xn_off = work_off
 			sub_off = (work_off + xn_bytes) if keep_xn else work_off
@@ -693,39 +695,45 @@ class CudaBackend(Backend):
 			self.ctx.dispatch("rmsnorm_forward_kernel",
 				[x_id, gamma_id, work_id], [x_off, gamma_off, xn_off],
 				[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)
-			self._dispatch_hgemm(scratch.gemm_configs["gu"],
-				work_id, xn_off, wgu_id, wgu_off, 0, 0, 0, 0,
-				gu.ptr.buffer_id, gu.ptr.offset, N, H2, C, accum=0, out_bf16=1, is_bf16=True)
-
-			if wdown.requires_grad:
+			if fuse_gu_swiglu:
+				gu_out_id = gu.ptr.buffer_id if need_bwd_gu else 0
+				gu_out_off = gu.ptr.offset if need_bwd_gu else 0
+				self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
+					[work_id, wgu_id, work_id, gu_out_id],
+					[xn_off, wgu_off, sub_off, gu_out_off],
+					[N, H | 0x80000000, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152)
 				dwdown_bf16 = int(np.dtype(wdown.grad.storage.dtype) == np.dtype(np.uint16))
-				dwdown_itemsize = 2 if dwdown_bf16 else 4
-				for h0 in range(0, H, h_tile):
-					h_sub = min(h_tile, H - h0)
-					gu_off = gu.ptr.offset + h0 * 2
-					sw_v4 = (H & 3) == 0 and (h_sub & 3) == 0 and (gu_off & 7) == 0 and (sub_off & 7) == 0
-					self.ctx.dispatch("swiglu_forward_kernel",
-						[gu.ptr.buffer_id, work_id], [gu_off, sub_off],
-						[N, H, h_sub | 0x40000000], (((h_sub >> 2) if sw_v4 else h_sub) + 255) // 256, min(N, 1024), 1, 256)
-					self._dispatch_hgemm(scratch.gemm_configs[("dwdown", h_sub)],
-						work_id, sub_off, do_id, do_off, 0, 0, 0, 0,
-						wdown.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.offset + h0 * C * dwdown_itemsize,
-						h_sub, C, N, accum=accumulate, out_bf16=dwdown_bf16,
-						ws_id=work_id, ws_off=sub_off + ((N * h_sub * 2 + 15) & ~15), is_bf16=True)
+				self._dispatch_hgemm(scratch.gemm_configs[("dwdown", H)],
+					work_id, sub_off, do_id, do_off, 0, 0, 0, 0,
+					wdown.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.offset,
+					H, C, N, accum=accumulate, out_bf16=dwdown_bf16,
+					ws_id=work_id, ws_off=sub_off + ((N * H * 2 + 15) & ~15), is_bf16=True)
+			else:
+				self._dispatch_hgemm(scratch.gemm_configs["gu"],
+					work_id, xn_off, wgu_id, wgu_off, 0, 0, 0, 0,
+					gu.ptr.buffer_id, gu.ptr.offset, N, H2, C, accum=0, out_bf16=1, is_bf16=True)
+				if wdown.requires_grad:
+					dwdown_bf16 = int(np.dtype(wdown.grad.storage.dtype) == np.dtype(np.uint16))
+					dwdown_itemsize = 2 if dwdown_bf16 else 4
+					for h0 in range(0, H, h_tile):
+						h_sub = min(h_tile, H - h0)
+						gu_off = gu.ptr.offset + h0 * 2
+						sw_v4 = (H & 3) == 0 and (h_sub & 3) == 0 and (gu_off & 7) == 0 and (sub_off & 7) == 0
+						self.ctx.dispatch("swiglu_forward_kernel",
+							[gu.ptr.buffer_id, work_id], [gu_off, sub_off],
+							[N, H, h_sub | 0x40000000], (((h_sub >> 2) if sw_v4 else h_sub) + 255) // 256, min(N, 1024), 1, 256)
+						self._dispatch_hgemm(scratch.gemm_configs[("dwdown", h_sub)],
+							work_id, sub_off, do_id, do_off, 0, 0, 0, 0,
+							wdown.grad.storage.ptr.buffer_id, wdown.grad.storage.ptr.offset + h0 * C * dwdown_itemsize,
+							h_sub, C, N, accum=accumulate, out_bf16=dwdown_bf16,
+							ws_id=work_id, ws_off=sub_off + ((N * h_sub * 2 + 15) & ~15), is_bf16=True)
 
-			if not (wgu.requires_grad or x.requires_grad or need_dgamma):
+			if not need_bwd_gu:
 				return
 
-			for r0 in range(0, N, chunk_rows):
-				rows = min(chunk_rows, N - r0)
-				gu_r_off = gu.ptr.offset + r0 * H2 * 2
-				self._dispatch_hgemm(scratch.gemm_configs[("dhidden", rows)],
-					do_id, do_off + r0 * C * 2, wdown_id, wdown_off, 0, 0, 0, 0,
-					work_id, sub_off, rows, H, C, accum=0, out_bf16=0, is_bf16=True)
-				sw_bwd_v4 = (H & 3) == 0 and (gu_r_off & 7) == 0 and (sub_off & 15) == 0
-				self.ctx.dispatch("swiglu_backward_inplace_kernel",
-					[gu.ptr.buffer_id, work_id], [gu_r_off, sub_off],
-					[rows, H | 0x80000000], (((H >> 2) if sw_bwd_v4 else H) + 255) // 256, min(rows, 1024), 1, 256)
+			self._dispatch_hgemm(scratch.gemm_configs["dhidden"],
+				do_id, do_off, wdown_id, wdown_off, 0, 0, 0, 0,
+				gu.ptr.buffer_id, gu.ptr.offset, N, H, C, accum=0, out_bf16=2, is_bf16=True)
 
 			if wgu.requires_grad:
 				dwgu_bf16 = int(np.dtype(wgu.grad.storage.dtype) == np.dtype(np.uint16))

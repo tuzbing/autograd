@@ -537,13 +537,12 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 				if hid_b0 > sb and gu_b + align_up(hid_b0 - sb, 64) >= fla_node.inputs[1].op.scratch_bwd_layout.nbytes:
 					if use_bf16:
 						xnb = align_up(N * C * 2, 64)
+						min_sub = (N * 2 * min(128, H)) if wdown.requires_grad else 0
 						wb0, wb1 = hid_b0 - xnb, hid_b0 - sb - xnb
-						k0 = wb0 >= xnb + max(N * 2, H * 4) * min(128, N)
-						k1 = wb1 >= xnb + max(N * 2, H * 4) * min(128, N)
+						k0, k1 = wb0 >= xnb + min_sub, wb1 >= xnb + min_sub
 						av0, av1 = (wb0 - xnb) if k0 else wb0, (wb1 - xnb) if k1 else wb1
 						if (k0 == k1 and av0 // max(1, C * H2 * 4) == av1 // max(1, C * H2 * 4)
-								and _bal_tile_bf16(min(H, max(1, av0 // max(1, N * 2))), H) == _bal_tile_bf16(min(H, max(1, av1 // max(1, N * 2))), H)
-								and _bal_tile_bf16(min(N, max(1, av0 // max(1, H * 4))), N) == _bal_tile_bf16(min(N, max(1, av1 // max(1, H * 4))), N)):
+								and _bal_tile_bf16(min(H, max(1, av0 // max(1, N * 2))), H) == _bal_tile_bf16(min(H, max(1, av1 // max(1, N * 2))), H)):
 							fa_stats_bytes = sb
 					elif use_fp16_gemm:
 						xqb = align_up(N * C * 2, 16)
@@ -583,18 +582,21 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 			if use_bf16:
 				work_bytes = (hid_bytes - align_up(N * C * 2, 64)) if recompute_fla else hid_bytes
 				xn_bytes = align_up(N * C * 2, 64)
-				keep_xn = work_bytes >= xn_bytes + max(N * 2, H * 4) * min(128, N)
+				min_sub = (N * 2 * min(128, H)) if wdown.requires_grad else 0
+				keep_xn = work_bytes >= xn_bytes + min_sub
 				avail_bytes = (work_bytes - xn_bytes) if keep_xn else work_bytes
 				h_tile = _bal_tile_bf16(min(H, max(1, avail_bytes // max(1, N * 2))), H)
-				chunk_rows = _bal_tile_bf16(min(N, max(1, avail_bytes // max(1, H * 4))), N)
-				bwd_configs["mlp_bf16_shape"] = (h_tile, chunk_rows, avail_bytes, keep_xn)
-				bwd_configs["gu"] = get_cuda_gemm_config(M=N, N=H2, K=C, device_info=device_info, use_bf16=True, out_bf16=True)
+				fuse_gu_swiglu = bool(keep_xn and wdown.requires_grad and h_tile == H)
+				need_bwd_gu = bool(wgu.requires_grad or x.requires_grad or (len(inputs) == 4 and inputs[1].requires_grad))
+				bwd_configs["mlp_bf16_shape"] = (h_tile, avail_bytes, keep_xn, fuse_gu_swiglu)
+				if not fuse_gu_swiglu:
+					bwd_configs["gu"] = get_cuda_gemm_config(M=N, N=H2, K=C, device_info=device_info, use_bf16=True, out_bf16=True)
 				if wdown.requires_grad:
 					for h_sub in sorted({min(h_tile, H - h0) for h0 in range(0, H, h_tile)}):
 						ws_dwdown = max(1, (avail_bytes - align_up(N * h_sub * 2, 16)) // max(1, h_sub * C * 4))
 						bwd_configs[("dwdown", h_sub)] = get_cuda_gemm_config(M=h_sub, N=C, K=N, a_transpose=True, device_info=device_info, max_ws_splits=ws_dwdown, use_bf16=True)
-				for rows in sorted({min(chunk_rows, N - r0) for r0 in range(0, N, chunk_rows)}):
-					bwd_configs[("dhidden", rows)] = get_cuda_gemm_config(M=rows, N=H, K=C, b_transpose=True, device_info=device_info, use_bf16=True)
+				if need_bwd_gu:
+					bwd_configs["dhidden"] = get_cuda_gemm_config(M=N, N=H, K=C, b_transpose=True, device_info=device_info, max_ws_splits=1, use_bf16=True, out_bf16=True)
 				if wgu.requires_grad:
 					dwgu_ws_bytes = avail_bytes if keep_xn else max(0, work_bytes - xn_bytes)
 					ws_dwgu = max(1, dwgu_ws_bytes // max(1, C * H2 * 4))

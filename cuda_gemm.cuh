@@ -869,7 +869,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     {
         const uint32_t tid = threadIdx.x;
         uint32_t pid_m = pid_m_in, pid_n = pid_n_in;
-        if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, (flags & 0x3fffffffu) >> 2, pid_m, pid_n);
+        if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, (flags & 0x1fffffffu) >> 2, pid_m, pid_n);
         const uint32_t block_m      = pid_m * BM;
         const uint32_t block_n      = pid_n * BN;
         const uint32_t total_kt     = (K + BK_H - 1u) / BK_H;
@@ -1178,7 +1178,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
 
     // 尾声反量化：acc * sa[gm] * sb[gn] -> FP32 / BF16 写出
     uint32_t pid_m = pid_m_in, pid_n = pid_n_in;
-    if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, (flags & 0x3fffffffu) >> 2, pid_m, pid_n);
+    if (pid_m == ~0u) gemm_swizzle_cta_cfg(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, (flags & 0x1fffffffu) >> 2, pid_m, pid_n);
     const uint32_t block_m     = pid_m * BM;
     uint32_t block_n           = pid_n * BN;
     if (block_m >= M || block_n >= N) return;
@@ -1194,6 +1194,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
     const bool use_ws          = ((flags >> 1) & 1u) != 0u;
     const bool split_atomic    = (gridDim.z > 1u) && !use_ws;
     const bool split_3proj     = (A_TRANS && !B_TRANS) && ((out_bf16 & 2u) != 0u);
+    const bool fuse_swiglu_bwd = (!A_TRANS && B_TRANS && IS_BF16) && ((flags & 0x20000000u) != 0u);
     if constexpr (IS_BF16) {
         out_bf16 = (out_bf16 & 1u) | ((flags >> 30) & 1u);
     } else {
@@ -1284,6 +1285,40 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                                     v2.x += bf16_to_float(__ldg(&rp[0]));
                                     if (gn + 1u < N) v2.y += bf16_to_float(__ldg(&rp[1]));
                                 }
+                            }
+                        }
+
+                        if constexpr (!A_TRANS && B_TRANS && IS_BF16) {
+                            if (fuse_swiglu_bwd) {
+                                uint16_t* gu_g = static_cast<uint16_t*>(C_out) + size_t(gm) * (size_t(N) * 2u) + gn;
+                                uint16_t* gu_u = gu_g + N;
+                                if (((N & 1u) == 0u) && c_align4 && full_col2) {
+                                    const uint32_t pg = *reinterpret_cast<const uint32_t*>(gu_g);
+                                    const uint32_t pu = *reinterpret_cast<const uint32_t*>(gu_u);
+                                    const float g0 = bf16_to_float(uint16_t(pg & 0xffffu));
+                                    const float g1 = bf16_to_float(uint16_t(pg >> 16));
+                                    const float u0 = bf16_to_float(uint16_t(pu & 0xffffu));
+                                    const float u1 = bf16_to_float(uint16_t(pu >> 16));
+                                    const float sig0 = 1.0f / (1.0f + expf(-g0));
+                                    const float sig1 = 1.0f / (1.0f + expf(-g1));
+                                    *reinterpret_cast<uint32_t*>(gu_g) = pack_bf16x2(
+                                        v2.x * u0 * (sig0 * (1.0f + g0 * (1.0f - sig0))),
+                                        v2.y * u1 * (sig1 * (1.0f + g1 * (1.0f - sig1))));
+                                    *reinterpret_cast<uint32_t*>(gu_u) = pack_bf16x2(v2.x * (g0 * sig0), v2.y * (g1 * sig1));
+                                } else {
+                                    const float dhs[2] = {v2.x, v2.y};
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < 2u; ++j) {
+                                        if (gn + j < N) {
+                                            const float g = bf16_to_float(gu_g[j]);
+                                            const float u = bf16_to_float(gu_u[j]);
+                                            const float sig = 1.0f / (1.0f + expf(-g));
+                                            gu_g[j] = float_to_bf16_rne(dhs[j] * u * (sig * (1.0f + g * (1.0f - sig))));
+                                            gu_u[j] = float_to_bf16_rne(dhs[j] * (g * sig));
+                                        }
+                                    }
+                                }
+                                continue;
                             }
                         }
 

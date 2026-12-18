@@ -5019,7 +5019,8 @@ __device__ __forceinline__ void fused_wgu_swiglu_tc_128_impl(
     const __half* __restrict__ wgu,
     void* __restrict__ hidden,
     uint4* __restrict__ smem_ab,
-    uint32_t M, uint32_t H, uint32_t K
+    uint32_t M, uint32_t H, uint32_t K,
+    void* __restrict__ gu_out = nullptr
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr uint32_t BM         = 128u;
@@ -5246,6 +5247,7 @@ __device__ __forceinline__ void fused_wgu_swiglu_tc_128_impl(
     const uint32_t gid         = lane >> 2;
     const uint32_t tid_grp     = lane & 3u;
     const bool vec_h2          = ((H & 1u) == 0u) && ((reinterpret_cast<uintptr_t>(hidden) & (OUT_FP16 ? 3u : 7u)) == 0u);
+    const bool vec_gu2         = ((H & 1u) == 0u) && ((reinterpret_cast<uintptr_t>(gu_out) & 3u) == 0u);
 
     float2 sw_g[2] = {make_float2(1.0f, 1.0f), make_float2(1.0f, 1.0f)};
     float2 sw_u[2] = {make_float2(1.0f, 1.0f), make_float2(1.0f, 1.0f)};
@@ -5288,6 +5290,22 @@ __device__ __forceinline__ void fused_wgu_swiglu_tc_128_impl(
                             (g1 / (1.0f + expf(-g1))) * u1);
                         const size_t row_off = size_t(row) * H + col_base;
                         if constexpr (OUT_FP16 && IS_BF16) {
+                            if (gu_out) {
+                                uint16_t* gu_g = static_cast<uint16_t*>(gu_out) + size_t(row) * H2 + col_base;
+                                uint16_t* gu_u = gu_g + H;
+                                if (vec_gu2 && col_base + 2u <= H) {
+                                    const uint32_t pg = pack_bf16x2(g0, g1), pu = pack_bf16x2(u0, u1);
+                                    asm volatile("st.global.cs.u32 [%0], %1;\n" :: "l"(gu_g), "r"(pg) : "memory");
+                                    asm volatile("st.global.cs.u32 [%0], %1;\n" :: "l"(gu_u), "r"(pu) : "memory");
+                                } else {
+                                    gu_g[0] = float_to_bf16_rne(g0);
+                                    gu_u[0] = float_to_bf16_rne(u0);
+                                    if (col_base + 1u < H) {
+                                        gu_g[1] = float_to_bf16_rne(g1);
+                                        gu_u[1] = float_to_bf16_rne(u1);
+                                    }
+                                }
+                            }
                             uint16_t* hid_b = static_cast<uint16_t*>(hidden);
                             if (vec_h2 && col_base + 2u <= H) {
                                 *reinterpret_cast<uint32_t*>(hid_b + row_off) = pack_bf16x2(out2.x, out2.y);
@@ -5319,7 +5337,7 @@ __device__ __forceinline__ void fused_wgu_swiglu_tc_128_impl(
         if (mi < 3) asm volatile("bar.warp.sync 0xffffffff;\n" ::: "memory");
     }
 #else
-    (void)x_norm; (void)wgu; (void)hidden; (void)smem_ab; (void)M; (void)H; (void)K;
+    (void)x_norm; (void)wgu; (void)hidden; (void)smem_ab; (void)M; (void)H; (void)K; (void)gu_out;
 #endif
 }
 
@@ -5341,6 +5359,7 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_h16_kernel(
     const half* __restrict__ x_norm,
     const half* __restrict__ wgu,
     __half* __restrict__ hidden,
+    void* __restrict__ gu_out,
     uint32_t M, uint32_t H, uint32_t K
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
@@ -5348,13 +5367,14 @@ __global__ __launch_bounds__(256, 2) void fused_wgu_swiglu_tc_h16_kernel(
     uint4* smem_ab = reinterpret_cast<uint4*>(smem_bytes_raw);
 #if __CUDA_ARCH__ >= 800
     if (H & 0x80000000u) {
-        fused_wgu_swiglu_tc_128_impl<true, true>(x_norm, wgu, hidden, smem_ab, M, H & 0x7fffffffu, K);
+        fused_wgu_swiglu_tc_128_impl<true, true>(x_norm, wgu, hidden, smem_ab, M, H & 0x7fffffffu, K, gu_out);
         return;
     }
 #endif
+    (void)gu_out;
     fused_wgu_swiglu_tc_128_impl<true>(x_norm, wgu, hidden, smem_ab, M, H, K);
 #else
-    (void)x_norm; (void)wgu; (void)hidden; (void)M; (void)H; (void)K;
+    (void)x_norm; (void)wgu; (void)hidden; (void)gu_out; (void)M; (void)H; (void)K;
 #endif
 } 
 
