@@ -552,9 +552,50 @@ class AdamW:
 			# ("mini8bit", param_storage, grad_storage, ..., numel, ...)
 			items = [(item[2], item[6]) for item in self.dispatches]
 
-		partial_bufs = []
 		from runtime import Runtime
 		rt = Runtime.get_default()
+		if rt.allocator.device == "cuda" and items:
+			sorted_items = sorted(
+				((g.ptr.buffer_id, np.dtype(g.dtype).str, g.ptr.offset, g, int(n)) for g, n in items if int(n) > 0),
+				key=lambda x: (x[0], x[1], x[2]),
+			)
+			merged = []
+			for buf_id, dt_str, off, g, n in sorted_items:
+				dt = np.dtype(dt_str)
+				if merged and merged[-1][0] == buf_id and merged[-1][1] == dt and off == merged[-1][2] + merged[-1][4] * dt.itemsize:
+					merged[-1][4] += n
+				else:
+					merged.append([buf_id, dt, off, g, n])
+			max_blk = max(256, min(1024, int(getattr(rt, "num_sms", 58)) * 16))
+			span_specs = [(rt.allocator.view(g, 0, (n,), dt), n, max(1, min(max_blk, (n + 1023) // 1024))) for _, dt, _, g, n in merged]
+			total_partials = sum(nb for _, _, nb in span_specs)
+			partial_buf = rt.allocator.empty((max(1, total_partials),), np.float32)
+			p_id, p_off = partial_buf.ptr.buffer_id, partial_buf.ptr.offset
+			cur = 0
+			span_jobs = []
+			for g_view, n, nb in span_specs:
+				span_jobs.append((g_view, n, rt.allocator.view(partial_buf, cur * 4, (nb,), np.float32)))
+				cur += nb
+			span_jobs = tuple(span_jobs)
+
+			def clip_grad_norm(max_norm, eps=1e-6):
+				if not span_jobs:
+					return 0.0, 1.0
+				self.backend.begin_pass()
+				for g_view, n, p_view in span_jobs:
+					self.backend.grad_norm_sq(g_view, p_view, n)
+				if total_partials > 1:
+					self.backend.ctx.dispatch("grad_norm_sq_kernel", [p_id, p_id], [p_off, p_off], [total_partials, 2], 1, 1, 1, 256)
+				raw = self.backend.ctx.copy_bytes_to_host(p_id, p_off, 4)
+				norm_sq = float(np.frombuffer(raw, dtype=np.float32)[0])
+				grad_norm = math.sqrt(norm_sq) if norm_sq >= 0.0 else float("nan")
+				if not math.isfinite(grad_norm):
+					return grad_norm, 0.0
+				return grad_norm, min(1.0, float(max_norm) / (grad_norm + eps))
+
+			return clip_grad_norm
+
+		partial_bufs = []
 		for _, numel in items:
 			n_groups = (int(numel) + 255) // 256
 			partial_bufs.append(rt.allocator.empty((n_groups,), np.float32))

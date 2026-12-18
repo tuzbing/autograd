@@ -131,6 +131,11 @@ class Runtime:
 		return self.backend.copy_to_host(output)
 
 	def build_topo(self, loss):
+		if hasattr(self.backend, "_recomputed_attention_cache"):
+			self.backend._recomputed_attention_cache.clear()
+		if hasattr(self.backend, "_recomputed_fa_stats"):
+			self.backend._recomputed_fa_stats.clear()
+			self.backend._fa_stats_map.clear()
 		visited_node = set()
 		visited_tensors = set()
 		leaves = []
@@ -312,6 +317,7 @@ class Runtime:
 
 		tensor_lifetimes = {}
 		scratch_tensors = {}
+		fa_stats_tensors = {}
 		for step, (phase, node) in enumerate(execute_seqs):
 			if phase == 0: # forward
 				for y in node.outputs: # activation
@@ -371,6 +377,17 @@ class Runtime:
 					# print(f"backward: add scratch layout {id(fake)}")
 					scratch_tensors[fake] = [phase, node]
 					tensor_lifetimes[fake] = [step, step]
+
+					sb = node.scratch_bwd_layout.gemm_configs.get("fa_stats_bytes", 0)
+					if sb > 0:
+						attn_out = node.inputs[0].op.inputs[1]
+						if attn_out not in fa_stats_tensors:
+							sf = Tensor(shape=(sb,), dtype=np.uint8, requires_grad=False, device=self.loss.device)
+							scratch_tensors[sf] = None
+							fa_stats_tensors[attn_out] = sf
+							tensor_lifetimes[sf] = [step, step]
+				if node.outputs and node.outputs[0] in fa_stats_tensors:
+					tensor_lifetimes[fa_stats_tensors[node.outputs[0]]][1] = step
 
 		if self.loss in tensor_lifetimes:
 			tensor_lifetimes[self.loss][1] = len(execute_seqs)
@@ -519,6 +536,8 @@ class Runtime:
 				continue
 			storage = self.allocator.view(self.unified_arena, offset, t.shape, self._arena_dtype(t, scratch_tensors))
 			if t in scratch_tensors:
+				if scratch_tensors[t] is None:
+					continue
 				phase, node = scratch_tensors[t]
 				scratch_views = self.scratch_bind(storage, node.scratch_fwd_layout if phase == 0 else node.scratch_bwd_layout)
 				from op import MatMulOp
@@ -536,6 +555,12 @@ class Runtime:
 					grad_offset = planner.get_offset(t.grad)
 					if grad_offset is not None:
 						t.grad.storage = self.allocator.view(self.unified_arena, grad_offset, t.grad.shape, self._arena_dtype(t.grad, scratch_tensors))
+				if t in fa_stats_tensors:
+					sf = fa_stats_tensors[t]
+					s_off = planner.get_offset(sf)
+					if s_off is not None:
+						b_id = self.unified_arena.ptr.buffer_id
+						self.backend._fa_stats_map[id(t)] = ((b_id, s_off), (b_id, s_off + (sf.numel >> 1)))
 				if t.op is not None and t.op.op.op_name not in VIEW_OPS:
 					self.backend.init(t)
 
@@ -558,6 +583,7 @@ class Runtime:
 
 		tensor_lifetimes = {}
 		scratch_tensors = {}
+		fa_stats_tensors = {}
 		for step, (phase, node) in enumerate(execute_seqs):
 			if phase == 0: # forward
 				for y in node.outputs: # activation
@@ -618,6 +644,16 @@ class Runtime:
 					# print(f"backward: add scratch layout {id(fake)}")
 					scratch_tensors[fake] = [phase, node]
 					tensor_lifetimes[fake] = [step, step]
+					sb = node.scratch_bwd_layout.gemm_configs.get("fa_stats_bytes", 0)
+					if sb > 0:
+						attn_out = node.inputs[0].op.inputs[1]
+						if attn_out not in fa_stats_tensors:
+							sf = Tensor(shape=(sb,), dtype=np.uint8, requires_grad=False, device=self.loss.device)
+							scratch_tensors[sf] = None
+							fa_stats_tensors[attn_out] = sf
+							tensor_lifetimes[sf] = [step, step]
+				if node.outputs and node.outputs[0] in fa_stats_tensors:
+					tensor_lifetimes[fa_stats_tensors[node.outputs[0]]][1] = step
 
 		if self.loss in tensor_lifetimes:
 			tensor_lifetimes[self.loss][1] = len(execute_seqs)
@@ -738,6 +774,7 @@ class Runtime:
 			"scratch_tensors": scratch_tensors,
 			"linear_add_alias_outputs": linear_add_alias_outputs,
 			"mlp_recompute_outputs": mlp_recompute_outputs,
+			"fa_stats_tensors": fa_stats_tensors,
 		}
 		self.arena_bytes = planner.peak
 
@@ -766,6 +803,7 @@ class Runtime:
 		scratch_tensors = plan["scratch_tensors"]
 		mlp_recompute_outputs = plan["mlp_recompute_outputs"]
 		linear_add_alias_outputs = plan["linear_add_alias_outputs"]
+		fa_stats_tensors = plan.get("fa_stats_tensors", {})
 
 		# mlp_out与其他Add consumer output共享storage
 		for t in mlp_recompute_outputs:
@@ -798,6 +836,8 @@ class Runtime:
 				continue
 			storage = self.allocator.view(self.unified_arena, offset, t.shape, self._arena_dtype(t, scratch_tensors))
 			if t in scratch_tensors:
+				if scratch_tensors[t] is None:
+					continue
 				phase, node = scratch_tensors[t]
 				scratch_views = self.scratch_bind(storage, node.scratch_fwd_layout if phase == 0 else node.scratch_bwd_layout)
 				from op import MatMulOp
@@ -815,6 +855,12 @@ class Runtime:
 					grad_offset = planner.get_offset(t.grad)
 					if grad_offset is not None:
 						t.grad.storage = self.allocator.view(self.unified_arena, grad_offset, t.grad.shape, self._arena_dtype(t.grad, scratch_tensors))
+				if t in fa_stats_tensors:
+					sf = fa_stats_tensors[t]
+					s_off = planner.get_offset(sf)
+					if s_off is not None:
+						b_id = self.unified_arena.ptr.buffer_id
+						self.backend._fa_stats_map[id(t)] = ((b_id, s_off), (b_id, s_off + (sf.numel >> 1)))
 				if t.op is not None and t.op.op.op_name not in VIEW_OPS:
 					self.backend.init(t)
 
