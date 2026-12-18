@@ -2438,15 +2438,18 @@ __global__ __launch_bounds__(256, 2) void flash_attn_fwd_kernel(
 }
 
 __global__ void flash_attn_bwd_prepare_kernel(
-    const float* __restrict__ o_btc,
+    float* __restrict__ o_btc,
     const float* __restrict__ do_btc,
     float* __restrict__ d_val,
     uint32_t B, uint32_t H, uint32_t T, uint32_t C
 ) {
-    const bool tc_prep = (C & 0x80000000u) != 0u;
-    const bool bf16_prep = (C & 0x40000000u) != 0u;
+    const bool tc_prep        = (C & 0x80000000u) != 0u;
+    const bool bf16_prep      = (C & 0x40000000u) != 0u;
+    const bool precomp_dval   = (C & 0x20000000u) != 0u;
+    const bool fuse_dval_copy = (C & 0x10000000u) != 0u;
     (void)bf16_prep;
-    C &= 0x3fffffffu;
+    (void)precomp_dval;
+    C &= 0x0fffffffu;
     if (B == 0u || H == 0u || T == 0u || C == 0u || (C % H) != 0u) return;
     const uint32_t D = C / H;
 
@@ -2462,14 +2465,48 @@ __global__ void flash_attn_bwd_prepare_kernel(
         const uint32_t h         = bh - b * H;
         const uint32_t tid       = threadIdx.x;
         const uint32_t lane      = tid & 31u;
+        uint16_t* o16            = reinterpret_cast<uint16_t*>(o_btc);
+        const uint16_t* do16     = reinterpret_cast<const uint16_t*>(do_btc);
+
+        if (fuse_dval_copy) {
+            #pragma unroll
+            for (uint32_t step = 0u; step < 4u; ++step) {
+                const uint32_t idx4 = tid + step * 128u;
+                const uint32_t r    = idx4 >> 4;
+                const uint32_t c    = (idx4 & 15u) << 2;
+                float dot = 0.0f;
+                if (r < tile_rows) {
+                    const size_t btc_off = ((size_t(b) * T + (q_base + r)) * H + h) * 64u + c;
+                    const bool align8 = ((reinterpret_cast<uintptr_t>(o16 + btc_off) & 7u) == 0u);
+                    const uint2 ou2 = align8
+                        ? __ldg(reinterpret_cast<const uint2*>(o16 + btc_off))
+                        : make_uint2(uint32_t(o16[btc_off]) | (uint32_t(o16[btc_off + 1u]) << 16),
+                                     uint32_t(o16[btc_off + 2u]) | (uint32_t(o16[btc_off + 3u]) << 16));
+                    const uint2 dou2 = ((reinterpret_cast<uintptr_t>(do16 + btc_off) & 7u) == 0u)
+                        ? __ldg(reinterpret_cast<const uint2*>(do16 + btc_off))
+                        : make_uint2(uint32_t(do16[btc_off]) | (uint32_t(do16[btc_off + 1u]) << 16),
+                                     uint32_t(do16[btc_off + 2u]) | (uint32_t(do16[btc_off + 3u]) << 16));
+                    if (align8) {
+                        *reinterpret_cast<uint2*>(o16 + btc_off) = dou2;
+                    } else {
+                        o16[btc_off]      = uint16_t(dou2.x & 0xffffu);
+                        o16[btc_off + 1u] = uint16_t(dou2.x >> 16);
+                        o16[btc_off + 2u] = uint16_t(dou2.y & 0xffffu);
+                        o16[btc_off + 3u] = uint16_t(dou2.y >> 16);
+                    }
+                    dot = fa_dot4(unpack_bf16x4(ou2), unpack_bf16x4(dou2), 0.0f);
+                }
+                #pragma unroll
+                for (int mask = 8; mask > 0; mask >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+                if ((lane & 15u) == 0u && r < tile_rows) d_val[size_t(bh) * T + q_base + r] = dot;
+            }
+            return;
+        }
 
         const size_t dval_bytes  = (size_t(B) * H * T * 4u + 63u) & ~size_t(63u);
         const size_t q_bytes     = (size_t(B) * H * T * 64u * 4u + 63u) & ~size_t(63u);
         uint16_t* qdo_out        = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(d_val) + dval_bytes);
         const uint16_t* q_in     = reinterpret_cast<const uint16_t*>(reinterpret_cast<uint8_t*>(qdo_out) + q_bytes);
-        const uint16_t* o16      = reinterpret_cast<const uint16_t*>(o_btc);
-        const uint16_t* do16     = reinterpret_cast<const uint16_t*>(do_btc);
-
         uint16_t* tile_b   = qdo_out + (size_t(bh) * T + q_base) * 128u;
         uint2* q_u2        = reinterpret_cast<uint2*>(tile_b);
         uint2* do_u2       = reinterpret_cast<uint2*>(tile_b + tile_rows * 64u);
@@ -2485,10 +2522,6 @@ __global__ void flash_attn_bwd_prepare_kernel(
                 const uint32_t gq    = q_base + r;
                 const size_t btc_off = ((size_t(b) * T + gq) * H + h) * 64u + c;
                 const size_t bht_off = (size_t(bh) * T + gq) * 64u + c;
-                const uint2 ou2  = ((reinterpret_cast<uintptr_t>(o16 + btc_off) & 7u) == 0u)
-                    ? __ldg(reinterpret_cast<const uint2*>(o16 + btc_off))
-                    : make_uint2(uint32_t(o16[btc_off]) | (uint32_t(o16[btc_off + 1u]) << 16),
-                                 uint32_t(o16[btc_off + 2u]) | (uint32_t(o16[btc_off + 3u]) << 16));
                 const uint2 dou2 = ((reinterpret_cast<uintptr_t>(do16 + btc_off) & 7u) == 0u)
                     ? __ldg(reinterpret_cast<const uint2*>(do16 + btc_off))
                     : make_uint2(uint32_t(do16[btc_off]) | (uint32_t(do16[btc_off + 1u]) << 16),
@@ -2499,14 +2532,22 @@ __global__ void flash_attn_bwd_prepare_kernel(
                                  uint32_t(q_in[bht_off + 2u]) | (uint32_t(q_in[bht_off + 3u]) << 16));
                 q_u2[r * 16u + c16]  = qu2;
                 do_u2[r * 16u + c16] = dou2;
-                dot = fa_dot4(unpack_bf16x4(ou2), unpack_bf16x4(dou2), 0.0f);
+                if (o16 != nullptr) {
+                    const uint2 ou2 = ((reinterpret_cast<uintptr_t>(o16 + btc_off) & 7u) == 0u)
+                        ? __ldg(reinterpret_cast<const uint2*>(o16 + btc_off))
+                        : make_uint2(uint32_t(o16[btc_off]) | (uint32_t(o16[btc_off + 1u]) << 16),
+                                     uint32_t(o16[btc_off + 2u]) | (uint32_t(o16[btc_off + 3u]) << 16));
+                    dot = fa_dot4(unpack_bf16x4(ou2), unpack_bf16x4(dou2), 0.0f);
+                }
             }
-            #pragma unroll
-            for (int mask = 8; mask > 0; mask >>= 1) {
-                dot += __shfl_xor_sync(0xffffffffu, dot, mask);
-            }
-            if ((lane & 15u) == 0u && r < tile_rows) {
-                d_val[size_t(bh) * T + q_base + r] = dot;
+            if (o16 != nullptr) {
+                #pragma unroll
+                for (int mask = 8; mask > 0; mask >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+                }
+                if ((lane & 15u) == 0u && r < tile_rows) {
+                    d_val[size_t(bh) * T + q_base + r] = dot;
+                }
             }
         }
         return;
@@ -2528,6 +2569,27 @@ __global__ void flash_attn_bwd_prepare_kernel(
         const uint32_t warp_id     = tid >> 5;
         const uint32_t lane        = tid & 31u;
 
+        if (fuse_dval_copy) {
+            #pragma unroll
+            for (uint32_t step = 0u; step < 4u; ++step) {
+                const uint32_t idx4 = tid + step * 128u;
+                const uint32_t r    = idx4 >> 4;
+                const uint32_t c    = (idx4 & 15u) << 2;
+                float dot = 0.0f;
+                if (r < tile_rows) {
+                    const size_t btc_off = ((size_t(b) * T + (q_base + r)) * H + h) * 64u + c;
+                    const float4 ov  = fa_load_f4(o_btc + btc_off);
+                    const float4 dov = fa_load_f4(do_btc + btc_off);
+                    fa_store_f4(o_btc + btc_off, dov);
+                    dot = fa_dot4(ov, dov, 0.0f);
+                }
+                #pragma unroll
+                for (int mask = 8; mask > 0; mask >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+                if ((lane & 15u) == 0u && r < tile_rows) d_val[size_t(bh) * T + q_base + r] = dot;
+            }
+            return;
+        }
+
         const size_t dval_bytes = (size_t(B) * H * T * 4u + 63u) & ~size_t(63u);
         const size_t meta_bytes = (size_t(B) * H * num_q_tiles * 4u + 63u) & ~size_t(63u);
         uint32_t* qdo_meta      = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(d_val) + dval_bytes);
@@ -2547,17 +2609,22 @@ __global__ void flash_attn_bwd_prepare_kernel(
             if (r < tile_rows) {
                 const uint32_t gq    = q_base + r;
                 const size_t btc_off = ((size_t(b) * T + gq) * H + h) * 64u + c;
-                const float4 ov      = fa_load_f4(o_btc + btc_off);
                 dov                  = fa_load_f4(do_btc + btc_off);
                 qv                   = fa_load_f4(q_buf + (size_t(bh) * T + gq) * 64u + c);
-                dot                  = fa_dot4(ov, dov, 0.0f);
+                if (!precomp_dval) {
+                    dot = fa_dot4(fa_load_f4(o_btc + btc_off), dov, 0.0f);
+                }
             }
-            #pragma unroll
-            for (int mask = 8; mask > 0; mask >>= 1) {
-                dot += __shfl_xor_sync(0xffffffffu, dot, mask);
-            }
-            if ((lane & 15u) == 0u && r < tile_rows) {
-                d_val[size_t(bh) * T + q_base + r] = dot;
+            if (!precomp_dval) {
+                #pragma unroll
+                for (int mask = 8; mask > 0; mask >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, mask);
+                }
+                if ((lane & 15u) == 0u && r < tile_rows) {
+                    d_val[size_t(bh) * T + q_base + r] = dot;
+                }
+            } else if ((lane & 15u) == 0u && r < tile_rows) {
+                d_val[size_t(bh) * T + q_base + r] = __ldg(&o_btc[size_t(bh) * T + q_base + r]);
             }
             ldg_q[step]  = qv;
             ldg_do[step] = dov;
@@ -2636,7 +2703,10 @@ __global__ void flash_attn_bwd_prepare_kernel(
 
     float sum = 0.0f;
     for (uint32_t d = lane; d < D; d += 32u) {
-        sum = fmaf(o_btc[base + d], do_btc[base + d], sum);
+        const float ov = o_btc[base + d];
+        const float dov = do_btc[base + d];
+        if (fuse_dval_copy) o_btc[base + d] = dov;
+        sum = fmaf(ov, dov, sum);
     }
     sum = warp_allreduce_sum(sum);
     if (lane == 0u) d_val[idx] = sum;
@@ -4359,6 +4429,20 @@ __global__ void grad_norm_sq_kernel(
     float* __restrict__ partial,
     uint32_t numel, uint32_t grad_bf16
 ) {
+    if (grad_bf16 == 2u) {
+        const float* gf = static_cast<const float*>(g);
+        double dval = 0.0;
+        for (size_t c = threadIdx.x; c < numel; c += 256u) dval += static_cast<double>(gf[c]);
+        __shared__ double dsmem[256];
+        dsmem[threadIdx.x] = dval;
+        __syncthreads();
+        for (uint32_t s = 128u; s > 0u; s >>= 1) {
+            if (threadIdx.x < s) dsmem[threadIdx.x] += dsmem[threadIdx.x + s];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0u) partial[0] = static_cast<float>(dsmem[0]);
+        return;
+    }
     const size_t gid      = size_t(blockIdx.x) * 256u + threadIdx.x;
     const size_t stride   = size_t(gridDim.x) * 256u;
     const uint32_t warp_id = threadIdx.x >> 5;

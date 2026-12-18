@@ -519,33 +519,68 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 				),
 			}
 
+			def _bal_tile_bf16(raw_t, full_v):
+				if raw_t < full_v and raw_t >= 128:
+					r128 = (raw_t // 128) * 128
+					nt = (full_v + r128 - 1) // r128
+					bal = ((full_v + nt - 1) // nt + 127) // 128 * 128
+					return bal if bal <= raw_t else r128
+				return max(1, raw_t)
+			fla_node = x.op
+			recompute_fla = (fla_node is not None and fla_node.op.op_name == "FusedLinearAdd" and len(fla_node.inputs) == 4
+				and fla_node.inputs[1].op is not None and fla_node.inputs[1].op.op.op_name == "FusedRMSNormFlashAttention")
+			fa_stats_bytes = 0
+			if recompute_fla and H >= 2 * C and fla_node.inputs[1].grad is not None and fla_node.inputs[1].op.scratch_bwd_layout is not None:
+				sb = 2 * align_up(N * fla_node.inputs[1].op.op.n_head * 4, 256)
+				gu_b = align_up(N * H2 * (2 if use_bf16 else np.dtype(x.dtype).itemsize), 64)
+				hid_b0 = N * (max(H, C) * 4 if use_bf16 else H * np.dtype(x.dtype).itemsize)
+				if hid_b0 > sb and gu_b + align_up(hid_b0 - sb, 64) >= fla_node.inputs[1].op.scratch_bwd_layout.nbytes:
+					if use_bf16:
+						xnb = align_up(N * C * 2, 64)
+						wb0, wb1 = hid_b0 - xnb, hid_b0 - sb - xnb
+						k0 = wb0 >= xnb + max(N * 2, H * 4) * min(128, N)
+						k1 = wb1 >= xnb + max(N * 2, H * 4) * min(128, N)
+						av0, av1 = (wb0 - xnb) if k0 else wb0, (wb1 - xnb) if k1 else wb1
+						if (k0 == k1 and av0 // max(1, C * H2 * 4) == av1 // max(1, C * H2 * 4)
+								and _bal_tile_bf16(min(H, max(1, av0 // max(1, N * 2))), H) == _bal_tile_bf16(min(H, max(1, av1 // max(1, N * 2))), H)
+								and _bal_tile_bf16(min(N, max(1, av0 // max(1, H * 4))), N) == _bal_tile_bf16(min(N, max(1, av1 // max(1, H * 4))), N)):
+							fa_stats_bytes = sb
+					elif use_fp16_gemm:
+						xqb = align_up(N * C * 2, 16)
+						t7b = align_up(N * 4, 16) + align_up(max(H2, C) * 4, 16) + align_up(C * H2 * 2, 16)
+						mb = align_up(N * 4, 16) + align_up(C * 4, 16) + t7b
+						ntot = max(max(1024 + xqb, max(N, H) * 4) + mb, align_up(N * C * 4, 16) + t7b)
+						qkvb = fp16_quant_bytes(N, C, N) + 3 * fp16_quant_bytes(C, C, C)
+						wb0, wb1 = (N * (H - C) * 4) & ~15, (hid_b0 - sb - N * C * 4) & ~15
+						if wb1 >= ntot and qkvb <= ((hid_b0 - sb) & ~15):
+							wf0, wf1 = (wb0 - mb) // 4, (wb1 - mb) // 4
+							if ((wb0 - mb - xqb) // max(1, C * H2 * 4) == (wb1 - mb - xqb) // max(1, C * H2 * 4)
+									and _bal_tile_bf16(min(H, wf0 // N), H) == _bal_tile_bf16(min(H, wf1 // N), H)
+									and _bal_tile_bf16(min(N, max(1, wf0 // H)), N) == _bal_tile_bf16(min(N, max(1, wf1 // H)), N)):
+								fa_stats_bytes = sb
+					else:
+						wf0, wf1 = N * (H - C), (hid_b0 - sb) // 4 - N * C
+						if (wf1 >= max(N * C, H) and (wf0 - N * C) // max(1, C * H2) == (wf1 - N * C) // max(1, C * H2)
+								and (H + min(H, wf0 // N) - 1) // min(H, wf0 // N) == (H + min(H, wf1 // N) - 1) // min(H, wf1 // N)
+								and (N + max(1, wf0 // H) - 1) // max(1, wf0 // H) == (N + max(1, wf1 // H) - 1) // max(1, wf1 // H)):
+							fa_stats_bytes = sb
+			hid_bytes = N * max(H, C) * 4 - fa_stats_bytes
 			if use_bf16:
 				bwd_slots = [
 					('gu', gu_shape, np.uint16),
-					('hidden', x.shape[:-1] + (max(H, C),), np.float32),
+					('hidden', (hid_bytes // 4,), np.float32),
 				]
 			else:
 				bwd_slots = [
 					('gu', gu_shape, x.dtype),
-					('hidden', hidden_shape, x.dtype),
+					('hidden', ((N * H * 4 - fa_stats_bytes) // np.dtype(x.dtype).itemsize,) if fa_stats_bytes else hidden_shape, x.dtype),
 				]
-			fla_node = x.op
-			recompute_fla = (fla_node is not None and fla_node.op.op_name == "FusedLinearAdd" and len(fla_node.inputs) == 4
-				and fla_node.inputs[1].op is not None and fla_node.inputs[1].op.op.op_name == "FusedRMSNormFlashAttention")
-			bwd_configs = {}
+			bwd_configs = {"fa_stats_bytes": fa_stats_bytes}
 			if recompute_fla:
 				bwd_configs["recompute_fla"] = get_cuda_gemm_config(M=N, N=C, K=C, device_info=device_info, fused_linear_add=True, use_fp16_gemm=use_fp16_gemm, use_bf16=use_bf16)
-			work_floats = N * (H - C) if recompute_fla else N * H
+			work_floats = ((N * H * 4 - fa_stats_bytes) // 4 - N * C) if recompute_fla else N * H
 
 			if use_bf16:
-				def _bal_tile_bf16(raw_t, full_v):
-					if raw_t < full_v and raw_t >= 128:
-						r128 = (raw_t // 128) * 128
-						nt = (full_v + r128 - 1) // r128
-						bal = ((full_v + nt - 1) // nt + 127) // 128 * 128
-						return bal if bal <= raw_t else r128
-					return max(1, raw_t)
-				hid_bytes = N * max(H, C) * 4
 				work_bytes = (hid_bytes - align_up(N * C * 2, 64)) if recompute_fla else hid_bytes
 				xn_bytes = align_up(N * C * 2, 64)
 				keep_xn = work_bytes >= xn_bytes + max(N * 2, H * 4) * min(128, N)
@@ -757,8 +792,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 							bwd_configs["dw_hgemm_3c"] = get_cuda_gemm_config(M=C, N=3 * C, K=N_tok, a_transpose=True, device_info=device_info, max_ws_splits=max(1, N_tok // (3 * C)), use_fp16_gemm=True, prequant_fp16=True)
 				if x.requires_grad:
 					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N_tok, N=C, K=C, b_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm, use_bf16=bf16_fa)
-					if tc_fa_bwd:
-						bwd_configs["dx_norm_3c"] = get_cuda_gemm_config(M=N_tok, N=C, K=3 * C, b_transpose=True, device_info=device_info, use_fp16_gemm=True, prequant_fp16=True)
+					if tc_fa_bwd or bf16_fa:
+						bwd_configs["dx_norm_3c"] = get_cuda_gemm_config(M=N_tok, N=C, K=3 * C, b_transpose=True, device_info=device_info, use_fp16_gemm=use_fp16_gemm, prequant_fp16=tc_fa_bwd, use_bf16=bf16_fa)
 				bwd.gemm_configs = bwd_configs
 		else:
 			fwd = pack_slots([

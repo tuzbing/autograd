@@ -883,10 +883,11 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         const uint32_t lane_id     = tid & 31u;
         const uint32_t warp_m_base = (warp_id / WARPS_N_TC) * 64u;
         const uint32_t warp_n_base = (warp_id % WARPS_N_TC) * 32u;
-        const uint32_t a_stride    = lda ? lda : (A_TRANS ? M : K);
-        const uint32_t b_stride    = ldb ? ldb : (B_TRANS ? K : N);
+        const uint32_t a_stride      = lda ? lda : (A_TRANS ? M : K);
+        const uint32_t b_stride      = ldb ? ldb : (B_TRANS ? K : N);
+        const bool b_block_stack     = B_TRANS && (ldb > 0u) && (ldb < K) && ((ldb & 31u) == 0u);
         const bool a_vec_ok  = ((reinterpret_cast<uintptr_t>(A) & 15u) == 0u) && ((a_stride & 7u) == 0u);
-        const bool b_vec_ok  = ((reinterpret_cast<uintptr_t>(B) & 15u) == 0u) && ((b_stride & 7u) == 0u);
+        const bool b_vec_ok  = ((reinterpret_cast<uintptr_t>(B) & 15u) == 0u) && ((b_stride & 7u) == 0u) && (!b_block_stack || ((size_t(N) * b_stride) & 7u) == 0u);
         const bool full_tile = a_vec_ok && b_vec_ok && (block_m + BM <= M) && (block_n + BN <= N) && (((k_end - k_start) & 31u) == 0u);
 
         constexpr uint32_t NUM_STAGES = IS_BF16 ? 3u : 2u;
@@ -975,12 +976,16 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
         };
 
         if (full_tile) {
+            uint32_t b_col = b_block_stack ? (k_start % b_stride) : 0u;
+            const size_t b_mat_jump = size_t(N - 1u) * b_stride;
             const __half* a_ptr = A_TRANS
                 ? (A + size_t(k_start + tid / BM_U4) * a_stride + block_m + (tid % BM_U4) * 8u)
                 : (A + size_t(block_m + (tid >> 2)) * a_stride + k_start + ((tid & 3u) << 3));
             const __half* b_ptr = (!B_TRANS)
                 ? (B + size_t(k_start + tid / BN_U4) * b_stride + block_n + (tid % BN_U4) * 8u)
-                : (B + size_t(block_n + (tid >> 2)) * b_stride + k_start + ((tid & 3u) << 3));
+                : (B + (b_block_stack
+                    ? (size_t(k_start / b_stride) * size_t(N) * b_stride + size_t(block_n + (tid >> 2)) * b_stride + b_col)
+                    : (size_t(block_n + (tid >> 2)) * b_stride + k_start)) + ((tid & 3u) << 3));
             if constexpr (IS_BF16) {
                 auto issue_stage = [&](uint32_t ws) {
                     const uint32_t as_w = a_sts_base + ws * (STAGE_A_U4 * 16u);
@@ -1008,6 +1013,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                         for (uint32_t it = 0u; it < B_LDG; ++it)
                             cp_async_cg_16B(bs_w + it * (MATH_THREADS * 16u), b_ptr + size_t(it * (MATH_THREADS >> 2)) * b_stride);
                         b_ptr += BK_H;
+                        if (b_block_stack) { b_col += BK_H; if (b_col == b_stride) { b_col = 0u; b_ptr += b_mat_jump; } }
                     }
                 };
                 const uint32_t num_kt = (k_end - k_start) >> 5;
@@ -1059,6 +1065,7 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                         for (uint32_t it = 0u; it < B_LDG; ++it)
                             ldg_b[it] = __ldg(reinterpret_cast<const uint4*>(b_ptr + size_t(it * (MATH_THREADS >> 2)) * b_stride));
                         b_ptr += BK_H;
+                        if (b_block_stack) { b_col += BK_H; if (b_col == b_stride) { b_col = 0u; b_ptr += b_mat_jump; } }
                     }
                 };
                 auto store_ab_smem = [&](uint32_t ws) {
@@ -1145,7 +1152,9 @@ __device__ __forceinline__ void cuda_hgemm_tc_sm75_impl(
                             }
                         } else {
                             const uint32_t gn = block_n + (lin >> 2), gk = kt + ((lin & 3u) << 3);
-                            const size_t base = size_t(gn) * b_stride + gk;
+                            const size_t base = b_block_stack
+                                ? (size_t(gk / b_stride) * size_t(N) * b_stride + size_t(gn) * b_stride + (gk % b_stride))
+                                : (size_t(gn) * b_stride + gk);
                             if (b_vec_ok && gn < N && gk + 8u <= k_end) {
                                 vb = __ldg(reinterpret_cast<const uint4*>(B + base));
                             } else {
