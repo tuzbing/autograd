@@ -20,6 +20,8 @@ class CudaBackend(Backend):
 		self._recomputed_attention_cache = set()
 		self._recomputed_fa_stats = set()
 		self._fa_stats_map = {}
+		self._recomputed_fa_qkv = set()
+		self._fa_qkv_map = {}
 		self._sr_step = 0
 		self.forward_kernels = {
 			GatherOp: self.cuda_gather_forward,
@@ -654,18 +656,28 @@ class CudaBackend(Backend):
 				if H < 2 * C:
 					raise RuntimeError(f"MLP scratch too small for FA recompute: C={C}, H={H}")
 				x_in, attn_out, proj_w, proj_b = fla_node.inputs
-				fa_lse = None
+				fa_lse, fa_qkv = None, None
 				if attn_out.grad is not None and attn_out.grad.storage is not None:
 					fa_out_id, fa_out_off = attn_out.grad.storage.ptr.buffer_id, attn_out.grad.storage.ptr.offset
 					self._recomputed_attention_cache.add(id(attn_out))
 					fa_stats = self._fa_stats_map.get(id(attn_out))
 					fa_lse = fa_stats[0] if fa_stats is not None else None
+					fa_qkv = self._fa_qkv_map.get(id(attn_out))
 				else:
 					fa_out_id, fa_out_off = gu.ptr.buffer_id, gu.ptr.offset + 6 * N * C
+				if fa_qkv is not None:
+					qkv_step = (N * C * 2 + 63) & ~63
+					k_buf = fa_qkv
+					v_buf = (fa_qkv[0], fa_qkv[1] + qkv_step)
+					q_buf = (fa_qkv[0], fa_qkv[1] + 2 * qkv_step)
+				else:
+					k_buf = (gu.ptr.buffer_id, gu.ptr.offset)
+					v_buf = (gu.ptr.buffer_id, gu.ptr.offset + N * C * 4)
+					q_buf = None
 				self.cuda_recompute_fused_rms_fa(attn_out,
-					(gu.ptr.buffer_id, gu.ptr.offset),
-					(gu.ptr.buffer_id, gu.ptr.offset + N * C * 4),
-					(fa_out_id, fa_out_off), (hidden.ptr.buffer_id, hidden.ptr.offset), fa_lse)
+					k_buf, v_buf, (fa_out_id, fa_out_off), (hidden.ptr.buffer_id, hidden.ptr.offset), fa_lse, q_buf)
+				if fa_qkv is not None:
+					self._recomputed_fa_qkv.add(id(attn_out))
 				b_id = proj_b.storage.ptr.buffer_id if proj_b is not None else 0
 				b_off = proj_b.storage.ptr.offset if proj_b is not None else 0
 				xin_id, xin_off = x_in.storage.ptr.buffer_id, x_in.storage.ptr.offset
@@ -949,8 +961,9 @@ class CudaBackend(Backend):
 					[x_off, work_off, gu.ptr.offset, norm_weight.grad.storage.ptr.offset],
 					[N, C, accum_g, dg_bf16], (C + 7) // 8, 1, 1, 256)
 
-	def cuda_recompute_fused_rms_fa(self, act, k_buf, v_buf, out_buf, xnorm_buf=None, lse_buf=None):
+	def cuda_recompute_fused_rms_fa(self, act, k_buf, v_buf, out_buf, xnorm_buf=None, lse_buf=None, q_buf=None):
 		self._recomputed_fa_stats.discard(id(act))
+		self._recomputed_fa_qkv.discard(id(act))
 		x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin = act.op.inputs
 		B, T, C = x.shape
 		H = act.op.op.n_head
@@ -965,7 +978,7 @@ class CudaBackend(Backend):
 		lse_id, lse_off = lse_buf if lse_buf is not None else (0, 0)
 		write_lse = 1 if lse_buf is not None else 0
 		if bool(getattr(self, "use_bf16", False)) and D == 64 and xnorm_buf is not None:
-			q_id, q_off = k_id, k_off + N * C * 2
+			q_id, q_off = q_buf if q_buf is not None else (k_id, k_off + N * C * 2)
 			xn_id, xn_off = xnorm_buf if isinstance(xnorm_buf, tuple) else (xnorm_buf.ptr.buffer_id, xnorm_buf.ptr.offset)
 			self._dispatch_fused_rms_fa_qkv_tc(
 				x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin,
@@ -1016,6 +1029,7 @@ class CudaBackend(Backend):
 		out = outputs[0]
 		self._recomputed_attention_cache.discard(id(out))
 		self._recomputed_fa_stats.discard(id(out))
+		self._recomputed_fa_qkv.discard(id(out))
 		B, T, C = x.shape
 		H = out.op.op.n_head
 		D = C // H
@@ -1097,24 +1111,34 @@ class CudaBackend(Backend):
 			self._recomputed_fa_stats.remove(id(out))
 			(lse_id, lse_off), (dval_id, dval_off) = fa_stats
 
+		fa_qkv = self._fa_qkv_map.get(id(out))
+		has_fa_qkv = (id(out) in self._recomputed_fa_qkv) and (fa_qkv is not None)
+		if has_fa_qkv:
+			self._recomputed_fa_qkv.remove(id(out))
+
 		if bool(getattr(self, "use_bf16", False)) and D == 64:
-			self._dispatch_fused_rms_fa_qkv_tc(
-				x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin,
-				dv.ptr.buffer_id, dv.ptr.offset,
-				dq.ptr.buffer_id, dq.ptr.offset, k.ptr.buffer_id, k.ptr.offset, v.ptr.buffer_id, v.ptr.offset,
-				B, T, C, H, eps_bits, 2, True, is_bf16=True)
+			qkv_step = (N * C * 2 + 63) & ~63
+			xn_id, xn_off = dq.ptr.buffer_id, dq.ptr.offset + qkv_step
+			if has_fa_qkv:
+				k_id, k_off = fa_qkv
+				v_id, v_off = k_id, k_off + qkv_step
+				q_id, q_off = k_id, k_off + 2 * qkv_step
+			else:
+				q_id, q_off = q.ptr.buffer_id, q.ptr.offset
+				k_id, k_off = k.ptr.buffer_id, k.ptr.offset
+				v_id, v_off = v.ptr.buffer_id, v.ptr.offset
+				self._dispatch_fused_rms_fa_qkv_tc(
+					x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin,
+					xn_id, xn_off, q_id, q_off, k_id, k_off, v_id, v_off,
+					B, T, C, H, eps_bits, 2, True, is_bf16=True)
 			do_id, do_off = out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset
 			if has_fa_stats:
-				self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
-					[0, do_id, d_val.ptr.buffer_id],
-					[0, do_off, d_val.ptr.offset],
-					[B, H, T, C | 0x40000000], (T + 31) // 32, B * H, 1, 128)
 				bwd_lse_id, bwd_lse_off = lse_id, lse_off
 				bwd_dval_id, bwd_dval_off = dval_id, dval_off
 			else:
 				self.ctx.dispatch("flash_attn_fwd_tc_kernel",
-					[dq.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
-					[dq.ptr.offset, k.ptr.offset, v.ptr.offset, dk.ptr.offset, lse.ptr.offset],
+					[q_id, k_id, v_id, dk.ptr.buffer_id, lse.ptr.buffer_id],
+					[q_off, k_off, v_off, dk.ptr.offset, lse.ptr.offset],
 					[B, H, T, C, is_causal, 1, 2 | 4 | 8],
 					(T + 63) // 64, B * H, 1, 128)
 				self.ctx.dispatch("flash_attn_bwd_prepare_kernel",
@@ -1123,13 +1147,12 @@ class CudaBackend(Backend):
 					[B, H, T, C | 0x40000000], (T + 31) // 32, B * H, 1, 128)
 				bwd_lse_id, bwd_lse_off = lse.ptr.buffer_id, lse.ptr.offset
 				bwd_dval_id, bwd_dval_off = d_val.ptr.buffer_id, d_val.ptr.offset
-			self.ctx.memset_zero(dq.ptr.buffer_id, dq.ptr.offset, N * C * 4)
 			self.ctx.dispatch("flash_attn_bwd_tc_kernel",
-				[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, do_id,
+				[q_id, k_id, v_id, do_id,
 				 dq.ptr.buffer_id, dk.ptr.buffer_id, dv.ptr.buffer_id, bwd_lse_id, bwd_dval_id],
-				[q.ptr.offset, k.ptr.offset, v.ptr.offset, do_off,
+				[q_off, k_off, v_off, do_off,
 				 dq.ptr.offset, dk.ptr.offset, dv.ptr.offset, bwd_lse_off, bwd_dval_off],
-				[B, H, T, C, is_causal | 2], (T + 63) // 64, B * H, 1, 128)
+				[B, H, T, C, is_causal | 2], (T + 63) // 64, B * H, 2, 128)
 
 			need_db = any(b.requires_grad for b in (bq, bk, bv))
 			need_dw = any(w.requires_grad for w in (wq, wk, wv))
@@ -1141,7 +1164,7 @@ class CudaBackend(Backend):
 			self.ctx.dispatch("rope_qk_inplace_kernel",
 				[dq.ptr.buffer_id, dqkv_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
 				[dq.ptr.offset, dqkv_off, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
-				[B, H, T, proj_stride_u16, (4 if need_db else 3) | 8], (N + 7) // 8, 1, 1, 256)
+				[B, H, T, proj_stride_u16, (4 if need_db else 3) | 8 | 16], (N + 7) // 8, 1, 1, 256)
 
 			if need_db:
 				for idx, bias in enumerate((bq, bk, bv)):
@@ -1157,9 +1180,10 @@ class CudaBackend(Backend):
 
 			x_id, x_off = x.storage.ptr.buffer_id, x.storage.ptr.offset
 			if need_dw:
-				self.ctx.dispatch("rmsnorm_forward_kernel",
-					[x_id, 0, dk.ptr.buffer_id], [x_off, 0, dk.ptr.offset],
-					[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)
+				if has_fa_qkv:
+					self.ctx.dispatch("rmsnorm_forward_kernel",
+						[x_id, 0, xn_id], [x_off, 0, xn_off],
+						[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)
 				dw_bf16 = int(np.dtype(wq.grad.storage.dtype) == np.dtype(np.uint16)) if wq.requires_grad else 0
 				cc_bytes = C * C * (2 if dw_bf16 else 4)
 				if (wq.requires_grad and wk.requires_grad and wv.requires_grad and (C & 127) == 0
@@ -1168,20 +1192,20 @@ class CudaBackend(Backend):
 						and wk.grad.storage.ptr.offset == wq.grad.storage.ptr.offset + cc_bytes
 						and wv.grad.storage.ptr.offset == wk.grad.storage.ptr.offset + cc_bytes):
 					self._dispatch_hgemm(scratch.gemm_configs["dw_hgemm_3c"],
-						dk.ptr.buffer_id, dk.ptr.offset, dqkv_id, dqkv_off, 0, 0, 0, 0,
+						xn_id, xn_off, dqkv_id, dqkv_off, 0, 0, 0, 0,
 						wq.grad.storage.ptr.buffer_id, wq.grad.storage.ptr.offset,
 						C, 3 * C, N, accum=accumulate, out_bf16=dw_bf16 | 2,
-						ws_id=dq.ptr.buffer_id, ws_off=dq.ptr.offset, is_bf16=True)
+						ws_id=dk.ptr.buffer_id, ws_off=dk.ptr.offset, is_bf16=True)
 				else:
 					dw_conf = scratch.gemm_configs["dw_hgemm"]
 					for idx, weight in enumerate((wq, wk, wv)):
 						if weight.requires_grad:
 							w_bf16 = int(np.dtype(weight.grad.storage.dtype) == np.dtype(np.uint16))
 							self._dispatch_hgemm(dw_conf,
-								dk.ptr.buffer_id, dk.ptr.offset, dqkv_id, dqkv_off + idx * C * 2, 0, 0, 0, 0,
+								xn_id, xn_off, dqkv_id, dqkv_off + idx * C * 2, 0, 0, 0, 0,
 								weight.grad.storage.ptr.buffer_id, weight.grad.storage.ptr.offset,
 								C, C, N, accum=accumulate, ldb=3 * C, out_bf16=w_bf16,
-								ws_id=dq.ptr.buffer_id, ws_off=dq.ptr.offset, is_bf16=True)
+								ws_id=dk.ptr.buffer_id, ws_off=dk.ptr.offset, is_bf16=True)
 
 			if x.requires_grad:
 				w_cc_bytes = C * C * 2

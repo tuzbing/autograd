@@ -97,6 +97,34 @@ class Runtime:
 			return np.uint16
 		return t.dtype
 
+	def _plan_fa_qkv_offsets(self, planner, active_tensors, scratch_tensors, fa_qkv_spans):
+		if not fa_qkv_spans or planner.peak <= 0:
+			return {}
+		blocks = []
+		for t, (s, e) in active_tensors.items():
+			off = planner.get_offset(t)
+			if off is not None:
+				sz = ((prod(t.shape) * np.dtype(self._arena_dtype(t, scratch_tensors)).itemsize) + 255) // 256 * 256
+				blocks.append((s, e, off, sz))
+		offsets = {}
+		for attn_out, (qb, sq, eq) in fa_qkv_spans.items():
+			if eq < sq:
+				continue
+			szq = (qb + 255) // 256 * 256
+			curr = 0
+			aoff = -1
+			for off, sz in sorted((off, sz) for s, e, off, sz in blocks if not (e < sq or s > eq)):
+				if curr + szq <= off:
+					aoff = curr
+					break
+				curr = max(curr, off + sz)
+			if aoff == -1:
+				aoff = curr
+			if aoff + szq <= planner.peak:
+				offsets[attn_out] = aoff
+				blocks.append((sq, eq, aoff, szq))
+		return offsets
+
 	def backward(self, loss, grad_scale=1.0, accumulate_parameter_grads=False):
 		self.loss = loss
 		self.grad_scale = float(grad_scale)
@@ -136,6 +164,9 @@ class Runtime:
 		if hasattr(self.backend, "_recomputed_fa_stats"):
 			self.backend._recomputed_fa_stats.clear()
 			self.backend._fa_stats_map.clear()
+		if hasattr(self.backend, "_recomputed_fa_qkv"):
+			self.backend._recomputed_fa_qkv.clear()
+			self.backend._fa_qkv_map.clear()
 		visited_node = set()
 		visited_tensors = set()
 		leaves = []
@@ -318,6 +349,7 @@ class Runtime:
 		tensor_lifetimes = {}
 		scratch_tensors = {}
 		fa_stats_tensors = {}
+		fa_qkv_spans = {}
 		for step, (phase, node) in enumerate(execute_seqs):
 			if phase == 0: # forward
 				for y in node.outputs: # activation
@@ -386,8 +418,13 @@ class Runtime:
 							scratch_tensors[sf] = None
 							fa_stats_tensors[attn_out] = sf
 							tensor_lifetimes[sf] = [step, step]
+						qb = node.scratch_bwd_layout.gemm_configs.get("fa_qkv_bytes", 0)
+						if qb > 0 and attn_out not in fa_qkv_spans:
+							fa_qkv_spans[attn_out] = [qb, step, -1]
 				if node.outputs and node.outputs[0] in fa_stats_tensors:
 					tensor_lifetimes[fa_stats_tensors[node.outputs[0]]][1] = step
+				if node.outputs and node.outputs[0] in fa_qkv_spans:
+					fa_qkv_spans[node.outputs[0]][2] = step
 
 		if self.loss in tensor_lifetimes:
 			tensor_lifetimes[self.loss][1] = len(execute_seqs)
@@ -500,6 +537,7 @@ class Runtime:
 						planner.alloc(t, itemsize=np.dtype(self._arena_dtype(t, scratch_tensors)).itemsize)
 						# print(f"allocate for tensor {id(t)} shape {t.shape}")
 
+		fa_qkv_offsets = self._plan_fa_qkv_offsets(planner, active_tensors, scratch_tensors, fa_qkv_spans)
 		print(f"Training arena need {planner.peak}")
 		self.unified_arena = self.allocator.empty((planner.peak,), dtype=np.uint8) if planner.peak > 0 else None
 		buffer_id = getattr(self.unified_arena.ptr, "buffer_id", None,)
@@ -561,6 +599,8 @@ class Runtime:
 					if s_off is not None:
 						b_id = self.unified_arena.ptr.buffer_id
 						self.backend._fa_stats_map[id(t)] = ((b_id, s_off), (b_id, s_off + (sf.numel >> 1)))
+				if t in fa_qkv_offsets:
+					self.backend._fa_qkv_map[id(t)] = (self.unified_arena.ptr.buffer_id, fa_qkv_offsets[t])
 				if t.op is not None and t.op.op.op_name not in VIEW_OPS:
 					self.backend.init(t)
 
@@ -584,6 +624,7 @@ class Runtime:
 		tensor_lifetimes = {}
 		scratch_tensors = {}
 		fa_stats_tensors = {}
+		fa_qkv_spans = {}
 		for step, (phase, node) in enumerate(execute_seqs):
 			if phase == 0: # forward
 				for y in node.outputs: # activation
@@ -652,8 +693,13 @@ class Runtime:
 							scratch_tensors[sf] = None
 							fa_stats_tensors[attn_out] = sf
 							tensor_lifetimes[sf] = [step, step]
+						qb = node.scratch_bwd_layout.gemm_configs.get("fa_qkv_bytes", 0)
+						if qb > 0 and attn_out not in fa_qkv_spans:
+							fa_qkv_spans[attn_out] = [qb, step, -1]
 				if node.outputs and node.outputs[0] in fa_stats_tensors:
 					tensor_lifetimes[fa_stats_tensors[node.outputs[0]]][1] = step
+				if node.outputs and node.outputs[0] in fa_qkv_spans:
+					fa_qkv_spans[node.outputs[0]][2] = step
 
 		if self.loss in tensor_lifetimes:
 			tensor_lifetimes[self.loss][1] = len(execute_seqs)
@@ -766,6 +812,7 @@ class Runtime:
 						planner.alloc(t, itemsize=np.dtype(self._arena_dtype(t, scratch_tensors)).itemsize)
 						# print(f"allocate for tensor {id(t)} shape {t.shape}")
 
+		fa_qkv_offsets = self._plan_fa_qkv_offsets(planner, active_tensors, scratch_tensors, fa_qkv_spans)
 		print(f"Training arena need {planner.peak}")
 
 		self.memory_plan = {
@@ -775,6 +822,7 @@ class Runtime:
 			"linear_add_alias_outputs": linear_add_alias_outputs,
 			"mlp_recompute_outputs": mlp_recompute_outputs,
 			"fa_stats_tensors": fa_stats_tensors,
+			"fa_qkv_offsets": fa_qkv_offsets,
 		}
 		self.arena_bytes = planner.peak
 
@@ -804,6 +852,7 @@ class Runtime:
 		mlp_recompute_outputs = plan["mlp_recompute_outputs"]
 		linear_add_alias_outputs = plan["linear_add_alias_outputs"]
 		fa_stats_tensors = plan.get("fa_stats_tensors", {})
+		fa_qkv_offsets = plan.get("fa_qkv_offsets", {})
 
 		# mlp_out与其他Add consumer output共享storage
 		for t in mlp_recompute_outputs:
@@ -861,6 +910,8 @@ class Runtime:
 					if s_off is not None:
 						b_id = self.unified_arena.ptr.buffer_id
 						self.backend._fa_stats_map[id(t)] = ((b_id, s_off), (b_id, s_off + (sf.numel >> 1)))
+				if t in fa_qkv_offsets:
+					self.backend._fa_qkv_map[id(t)] = (self.unified_arena.ptr.buffer_id, fa_qkv_offsets[t])
 				if t.op is not None and t.op.op.op_name not in VIEW_OPS:
 					self.backend.init(t)
 

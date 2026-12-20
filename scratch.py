@@ -603,6 +603,19 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 					bwd_configs["dwgu"] = get_cuda_gemm_config(M=C, N=H2, K=N, a_transpose=True, device_info=device_info, max_ws_splits=ws_dwgu, use_bf16=True)
 				if x.requires_grad or (len(inputs) == 4 and inputs[1].requires_grad):
 					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N, N=C, K=H2, b_transpose=True, device_info=device_info, use_bf16=True)
+				sub_need = 0
+				if wdown.requires_grad:
+					for h_sub in sorted({min(h_tile, H - h0) for h0 in range(0, H, h_tile)}):
+						dc = bwd_configs[("dwdown", h_sub)]
+						sub_need = max(sub_need, align_up(N * h_sub * 2, 16) + (dc["split_k"] * h_sub * C * 4 if dc["use_ws"] else 0))
+				dwgu_need = (bwd_configs["dwgu"]["split_k"] * C * H2 * 4) if (wgu.requires_grad and bwd_configs["dwgu"]["use_ws"]) else 0
+				dx_need = (N * C * 4) if "dx_norm" in bwd_configs else 0
+				work_need = max(xn_bytes + max(sub_need, dwgu_need), dx_need) if keep_xn else max(xn_bytes + dwgu_need, sub_need, dx_need)
+				hid_need = align_up((xn_bytes if recompute_fla else 0) + max(xn_bytes, work_need), 64)
+				if hid_need < hid_bytes:
+					bwd_slots[1] = ('hidden', (hid_need // 4,), np.float32)
+				if fa_stats_bytes > 0 and (C // fla_node.inputs[1].op.op.n_head) == 64:
+					bwd_configs["fa_qkv_bytes"] = 3 * xn_bytes
 			elif use_fp16_gemm:
 				def _bal_tile(raw_t, full_v):
 					if raw_t < full_v and raw_t >= 128:
