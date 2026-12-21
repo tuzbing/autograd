@@ -544,47 +544,54 @@ class CudaBackend(Backend):
 		gamma_id = norm_weight.storage.ptr.buffer_id if norm_weight is not None else 0
 		gamma_off = norm_weight.storage.ptr.offset if norm_weight is not None else 0
 
-		if bool(getattr(self, "use_bf16", False)):
-			x_id, x_off = x.storage.ptr.buffer_id, x.storage.ptr.offset
-			wgu_id, wgu_off = wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset
-			wdown_id, wdown_off = wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset
-			out_bf16 = int(np.dtype(out.storage.dtype) == np.dtype(np.uint16))
+		use_bf16 = bool(getattr(self, "use_bf16", False))
+		fp8_wgu = bool(getattr(self, "use_fp8_gemm", False)) and (C & 127) == 0 and (H & 127) == 0
+		if fp8_wgu or use_fp16_gemm:
+			H2 = H * 2
+			q_buf = scratch["gemm_quant"] if "gemm_quant" in scratch._views else scratch["gu"]
+			q_id, xq_off = q_buf.ptr.buffer_id, q_buf.ptr.offset
+			eb = 1 if fp8_wgu else 2
+			sx_len = ((C >> 7) * ((N + 3) & ~3)) if fp8_wgu else N
+			sx_off = xq_off + ((N * C * eb + 15) & ~15)
+			wgu_q_off = sx_off + ((sx_len * 4 + 15) & ~15)
+			swgu_off = wgu_q_off + ((C * H2 * eb + 15) & ~15)
+			rms_c = (C | 0x08000000 | (0x20000000 if use_bf16 else 0)) if fp8_wgu else (C | 0x80000000)
+			qw_ld = (H2 | 0x80000000 | (0x40000000 if use_bf16 else 0)) if fp8_wgu else H2
+			qw_gx, qw_gy = (C >> 7, H2 >> 7) if fp8_wgu else ((H2 + 15) // 16, 1)
+			wgu_h = (H | (0xC0000000 if use_bf16 else (0x40000000 if use_fp16_gemm else 0x60000000))) if fp8_wgu else H
+
 			self.ctx.dispatch("rmsnorm_forward_kernel",
-				[x_id, gamma_id, out.storage.ptr.buffer_id],
-				[x_off, gamma_off, out.storage.ptr.offset],
-				[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)
+				[x.storage.ptr.buffer_id, gamma_id, q_id],
+				[x.storage.ptr.offset, gamma_off, xq_off],
+				[N, rms_c, eps_bits], (N + 3) // 4, 1, 1, 128)
+			self.ctx.dispatch("fp16_quant_colwise_kernel",
+				[wgu.storage.ptr.buffer_id, q_id, q_id],
+				[wgu.storage.ptr.offset, wgu_q_off, swgu_off],
+				[C, H2, qw_ld], qw_gx, qw_gy, 1, 256)
 			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
-				[out.storage.ptr.buffer_id, wgu_id, hidden.ptr.buffer_id, 0],
-				[out.storage.ptr.offset, wgu_off, hidden.ptr.offset, 0],
-				[N, H | 0x80000000, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152)
+				[q_id, q_id, hidden.ptr.buffer_id, 0],
+				[xq_off, wgu_q_off, hidden.ptr.offset, 0],
+				[N, wgu_h, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152 if fp8_wgu else 32768)
+
+		if use_bf16:
+			out_bf16 = int(np.dtype(out.storage.dtype) == np.dtype(np.uint16))
+			if not fp8_wgu:
+				self.ctx.dispatch("rmsnorm_forward_kernel",
+					[x.storage.ptr.buffer_id, gamma_id, out.storage.ptr.buffer_id],
+					[x.storage.ptr.offset, gamma_off, out.storage.ptr.offset],
+					[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)
+				self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
+					[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id, 0],
+					[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset, 0],
+					[N, H | 0x80000000, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152)
 			self._dispatch_hgemm(out_conf,
 				hidden.ptr.buffer_id, hidden.ptr.offset,
-				wdown_id, wdown_off, 0, 0, 0, 0,
+				wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset, 0, 0, 0, 0,
 				out.storage.ptr.buffer_id, out.storage.ptr.offset,
 				N, C, H, accum=0, out_bf16=out_bf16, is_bf16=True)
 			return
 
 		if use_fp16_gemm:
-			H2 = H * 2
-			q_buf = scratch["gemm_quant"] if "gemm_quant" in scratch._views else scratch["gu"]
-			q_id, xq_off = q_buf.ptr.buffer_id, q_buf.ptr.offset
-			sx_off = xq_off + ((N * C * 2 + 15) & ~15)
-			wgu_q_off = sx_off + ((N * 4 + 15) & ~15)
-			swgu_off = wgu_q_off + ((C * H2 * 2 + 15) & ~15)
-
-			self.ctx.dispatch("rmsnorm_forward_kernel",
-				[x.storage.ptr.buffer_id, gamma_id, q_id],
-				[x.storage.ptr.offset, gamma_off, xq_off],
-				[N, C | 0x80000000, eps_bits], (N + 3) // 4, 1, 1, 128)
-			self.ctx.dispatch("fp16_quant_colwise_kernel",
-				[wgu.storage.ptr.buffer_id, q_id, q_id],
-				[wgu.storage.ptr.offset, wgu_q_off, swgu_off],
-				[C, H2, H2], (H2 + 15) // 16, 1, 1, 256)
-			self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
-				[q_id, q_id, hidden.ptr.buffer_id, 0],
-				[xq_off, wgu_q_off, hidden.ptr.offset, 0],
-				[N, H, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 32768)
-
 			sb_off = xq_off + ((H * C * 2 + 15) & ~15)
 			self.ctx.dispatch("fp16_quant_colwise_kernel",
 				[wdown.storage.ptr.buffer_id, q_id, q_id],
@@ -597,17 +604,18 @@ class CudaBackend(Backend):
 				N, C, H, accum=0)
 			return
 
-		# 1. X_norm = RMSNorm(x) -> out.storage
-		self.ctx.dispatch("rmsnorm_forward_kernel",
-			[x.storage.ptr.buffer_id, gamma_id, out.storage.ptr.buffer_id],
-			[x.storage.ptr.offset, gamma_off, out.storage.ptr.offset],
-			[N, C, eps_bits], (N+3)//4, 1, 1, 128)
+		if not fp8_wgu:
+			# 1. X_norm = RMSNorm(x) -> out.storage
+			self.ctx.dispatch("rmsnorm_forward_kernel",
+				[x.storage.ptr.buffer_id, gamma_id, out.storage.ptr.buffer_id],
+				[x.storage.ptr.offset, gamma_off, out.storage.ptr.offset],
+				[N, C, eps_bits], (N+3)//4, 1, 1, 128)
 
-		# 2. HIDDEN = SiLU(X_norm @ W_gate) * (X_norm @ W_up) -> hidden
-		self.ctx.dispatch("fused_wgu_swiglu_128_kernel",
-			[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id],
-			[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset],
-			[N, H, C], (H+63)//64, (N + 127) // 128, 1, 256)
+			# 2. HIDDEN = SiLU(X_norm @ W_gate) * (X_norm @ W_up) -> hidden
+			self.ctx.dispatch("fused_wgu_swiglu_128_kernel",
+				[out.storage.ptr.buffer_id, wgu.storage.ptr.buffer_id, hidden.ptr.buffer_id],
+				[out.storage.ptr.offset, wgu.storage.ptr.offset, hidden.ptr.offset],
+				[N, H, C], (H+63)//64, (N + 127) // 128, 1, 256)
 
 		# 3. OUT = HIDDEN @ Wdown -> out.storage
 		self._dispatch_gemm(out_conf,
@@ -697,23 +705,30 @@ class CudaBackend(Backend):
 
 			h_tile, _, keep_xn, fuse_gu_swiglu = scratch.gemm_configs["mlp_bf16_shape"]
 			need_bwd_gu = bool(wgu.requires_grad or x.requires_grad or need_dgamma)
+			fp8_wgu = bool(getattr(self, "use_fp8_gemm", False)) and fuse_gu_swiglu and (C & 127) == 0 and (H & 127) == 0
 			xn_bytes = (N * C * 2 + 63) & ~63
+			wgu_q_off = work_off + ((N * C + 15) & ~15) + (((C >> 7) * ((N + 3) & ~3) * 4 + 15) & ~15)
+			xn_cap = max(xn_bytes, (wgu_q_off - work_off + ((C * H2 + 15) & ~15) + (((C >> 7) * (H2 >> 7) * 4 + 15) & ~15) + 63) & ~63) if fp8_wgu else xn_bytes
 			xn_off = work_off
-			sub_off = (work_off + xn_bytes) if keep_xn else work_off
+			sub_off = (work_off + xn_cap) if keep_xn else work_off
 			do_id, do_off = out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset
 			wgu_id, wgu_off = wgu.storage.ptr.buffer_id, wgu.storage.ptr.offset
 			wdown_id, wdown_off = wdown.storage.ptr.buffer_id, wdown.storage.ptr.offset
 
 			self.ctx.dispatch("rmsnorm_forward_kernel",
 				[x_id, gamma_id, work_id], [x_off, gamma_off, xn_off],
-				[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)
+				[N, C | (0x28000000 if fp8_wgu else 0x30000000), eps_bits], (N + 3) // 4, 1, 1, 128)
+			if fp8_wgu:
+				self.ctx.dispatch("fp16_quant_colwise_kernel",
+					[wgu_id, work_id, work_id], [wgu_off, wgu_q_off, wgu_q_off + ((C * H2 + 15) & ~15)],
+					[C, H2, H2 | 0xC0000000], C >> 7, H2 >> 7, 1, 256)
 			if fuse_gu_swiglu:
 				gu_out_id = gu.ptr.buffer_id if need_bwd_gu else 0
 				gu_out_off = gu.ptr.offset if need_bwd_gu else 0
 				self.ctx.dispatch("fused_wgu_swiglu_tc_h16_kernel",
-					[work_id, wgu_id, work_id, gu_out_id],
-					[xn_off, wgu_off, sub_off, gu_out_off],
-					[N, H | 0x80000000, C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152)
+					[work_id, work_id if fp8_wgu else wgu_id, work_id, gu_out_id],
+					[xn_off, wgu_q_off if fp8_wgu else wgu_off, sub_off, gu_out_off],
+					[N, H | (0xC0000000 if fp8_wgu else 0x80000000), C], (H + 63) // 64, (N + 127) // 128, 1, 256, 49152)
 				dwdown_bf16 = int(np.dtype(wdown.grad.storage.dtype) == np.dtype(np.uint16))
 				self._dispatch_hgemm(scratch.gemm_configs[("dwdown", H)],
 					work_id, sub_off, do_id, do_off, 0, 0, 0, 0,
@@ -749,7 +764,7 @@ class CudaBackend(Backend):
 
 			if wgu.requires_grad:
 				dwgu_bf16 = int(np.dtype(wgu.grad.storage.dtype) == np.dtype(np.uint16))
-				if not keep_xn:
+				if fp8_wgu or not keep_xn:
 					self.ctx.dispatch("rmsnorm_forward_kernel",
 						[x_id, gamma_id, work_id], [x_off, gamma_off, xn_off],
 						[N, C | 0x30000000, eps_bits], (N + 3) // 4, 1, 1, 128)

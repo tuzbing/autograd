@@ -88,10 +88,10 @@ def fp16_gemm_quant_size(*tiled_cfgs, reuse_bytes=0):
 	need = max((cfg["quant_bytes"] for cfg in tiled_cfgs), default=0)
 	return 0 if need <= reuse_bytes else align_up(need, 64)
 
-def fp16_quant_bytes(rows, cols, scale_len):
-	return align_up(rows * cols * 2, 16) + align_up(scale_len * 4, 16)
+def fp16_quant_bytes(rows, cols, scale_len, elem_bytes=2):
+	return align_up(rows * cols * elem_bytes, 16) + align_up(scale_len * 4, 16)
 
-def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
+def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, use_fp8_gemm=False):
 	op = node.op 
 	inputs, outputs = node.inputs, node.outputs
 	fwd, bwd = None, None 
@@ -498,18 +498,20 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 			C = x.shape[-1]
 			H2 = wgu.shape[-1]
 
+			fp8_wgu = bool(use_fp8_gemm) and ((C & 127) == 0) and ((H & 127) == 0)
+			fwd_qb = (fp16_quant_bytes(N, C, (C >> 7) * align_up(N, 4), 1) + fp16_quant_bytes(C, H2, (C >> 7) * (H2 >> 7), 1)) if fp8_wgu else (
+				(fp16_quant_bytes(N, C, N) + fp16_quant_bytes(C, H2, H2)) if use_fp16_gemm else 0)
 			if use_bf16:
 				fwd_slots = [('hidden', hidden_shape, np.uint16)]
+				if fwd_qb > 0:
+					fwd_slots.append(('gemm_quant', (align_up(fwd_qb, 64),), np.uint8))
 			else:
 				fwd_slots = [
 					('gu', gu_shape, x.dtype),
 					('hidden', hidden_shape, x.dtype),
 				]
-				if use_fp16_gemm:
-					gu_cap = (N * H2 * 4) & ~15
-					fwd_qb = fp16_quant_bytes(N, C, N) + fp16_quant_bytes(C, H2, H2)
-					if fwd_qb > gu_cap:
-						fwd_slots.append(('gemm_quant', (align_up(fwd_qb, 64),), np.uint8))
+				if fwd_qb > ((N * H2 * 4) & ~15):
+					fwd_slots.append(('gemm_quant', (align_up(fwd_qb, 64),), np.uint8))
 			fwd = pack_slots(fwd_slots)
 			fwd.gemm_configs = {
 				"out": get_cuda_gemm_config(
@@ -582,9 +584,10 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 			if use_bf16:
 				work_bytes = (hid_bytes - align_up(N * C * 2, 64)) if recompute_fla else hid_bytes
 				xn_bytes = align_up(N * C * 2, 64)
+				xn_cap = max(xn_bytes, align_up(fwd_qb, 64)) if fp8_wgu else xn_bytes
 				min_sub = (N * 2 * min(128, H)) if wdown.requires_grad else 0
-				keep_xn = work_bytes >= xn_bytes + min_sub
-				avail_bytes = (work_bytes - xn_bytes) if keep_xn else work_bytes
+				keep_xn = work_bytes >= xn_cap + min_sub
+				avail_bytes = (work_bytes - xn_cap) if keep_xn else work_bytes
 				h_tile = _bal_tile_bf16(min(H, max(1, avail_bytes // max(1, N * 2))), H)
 				fuse_gu_swiglu = bool(keep_xn and wdown.requires_grad and h_tile == H)
 				need_bwd_gu = bool(wgu.requires_grad or x.requires_grad or (len(inputs) == 4 and inputs[1].requires_grad))
@@ -610,9 +613,10 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False):
 						sub_need = max(sub_need, align_up(N * h_sub * 2, 16) + (dc["split_k"] * h_sub * C * 4 if dc["use_ws"] else 0))
 				dwgu_need = (bwd_configs["dwgu"]["split_k"] * C * H2 * 4) if (wgu.requires_grad and bwd_configs["dwgu"]["use_ws"]) else 0
 				dx_need = (N * C * 4) if "dx_norm" in bwd_configs else 0
-				work_need = max(xn_bytes + max(sub_need, dwgu_need), dx_need) if keep_xn else max(xn_bytes + dwgu_need, sub_need, dx_need)
+				xn_bwd = xn_cap if fuse_gu_swiglu else xn_bytes
+				work_need = max(xn_bwd + max(sub_need, dwgu_need), dx_need) if keep_xn else max(xn_bytes + dwgu_need, sub_need, dx_need)
 				hid_need = align_up((xn_bytes if recompute_fla else 0) + max(xn_bytes, work_need), 64)
-				if hid_need < hid_bytes:
+				if hid_need != hid_bytes:
 					bwd_slots[1] = ('hidden', (hid_need // 4,), np.float32)
 				if fa_stats_bytes > 0 and (C // fla_node.inputs[1].op.op.n_head) == 64:
 					bwd_configs["fa_qkv_bytes"] = 3 * xn_bytes

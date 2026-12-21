@@ -2,6 +2,10 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 
+#if defined(__CUDACC__) && (__CUDACC_VER_MAJOR__ >= 12 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 8))
+#include <cuda_fp8.h>
+#endif
+
 // swizzle_cfg: bit[0..4] = group_sz (0 默认取 8), bit[5] = group_on_n (0: 按 M 分组扫 N; 1: 按 N 分组扫 M)
 __device__ __forceinline__ void gemm_swizzle_cta_cfg(
     uint32_t bx, uint32_t by, uint32_t grid_x, uint32_t grid_y,
@@ -257,6 +261,32 @@ __device__ __forceinline__ void tc_mma_m16n8k16_bf16(
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#else
+    (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+__device__ __forceinline__ uint32_t tc_pack_e4m3x4(const float4& v, float inv_s) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv_s, v.y * inv_s), __NV_SATFINITE, __NV_E4M3);
+    const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv_s, v.w * inv_s), __NV_SATFINITE, __NV_E4M3);
+    return (lo & 0xffffu) | (hi << 16);
+#else
+    (void)v; (void)inv_s;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void tc_mma_m16n8k32_e4m3(
+    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
@@ -2605,6 +2635,68 @@ __global__ __launch_bounds__(256, 2) void fp16_quant_colwise_kernel(
     float* __restrict__ sb_out,
     uint32_t rows, uint32_t cols, uint32_t src_ld
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    if (src_ld & 0x80000000u) {
+        const bool in_bf16   = (src_ld & 0x40000000u) != 0u;
+        const uint32_t ld    = src_ld & 0x3fffffffu;
+        const uint32_t tid   = threadIdx.x, tx = tid & 31u, ty = tid >> 5;
+        const uint32_t k0    = blockIdx.x << 7, n0 = blockIdx.y << 7;
+        const uint32_t gn    = n0 + tx * 4u;
+        const uint2* src_b16 = reinterpret_cast<const uint2*>(src);
+        const float4* src_f4 = reinterpret_cast<const float4*>(src);
+        __shared__ float sm_bmax[8];
+        __shared__ uint4 sm_tr_u4[128][9];
+        uint8_t (*sm_tr)[144] = reinterpret_cast<uint8_t (*)[144]>(sm_tr_u4);
+        float4 rv[16];
+        float am = 0.0f;
+        #pragma unroll
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            const size_t idx4 = ((size_t(k0 + s * 8u + ty) * ld + gn) >> 2);
+            float4 v;
+            if (in_bf16) {
+                const uint2 u = __ldg(&src_b16[idx4]);
+                v = make_float4(__uint_as_float((u.x & 0xffffu) << 16), __uint_as_float(u.x & 0xffff0000u),
+                                __uint_as_float((u.y & 0xffffu) << 16), __uint_as_float(u.y & 0xffff0000u));
+            } else {
+                v = __ldg(&src_f4[idx4]);
+            }
+            rv[s] = v;
+            am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, m));
+        if (tx == 0u) sm_bmax[ty] = am;
+        __syncthreads();
+        float bmax = (tid < 8u) ? sm_bmax[tid] : 0.0f;
+        if (tid < 32u) {
+            #pragma unroll
+            for (int m = 4; m > 0; m >>= 1) bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, m));
+            if (tid == 0u) {
+                const float sfb = fmaxf(bmax, 1e-4f) * (1.0f / 448.0f);
+                sb_out[blockIdx.y * (rows >> 7) + blockIdx.x] = sfb;
+                sm_bmax[0] = 1.0f / sfb;
+            }
+        }
+        __syncthreads();
+        const float inv_s = sm_bmax[0];
+        #pragma unroll
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            const uint32_t p = tc_pack_e4m3x4(rv[s], inv_s);
+            const uint32_t kl = s * 8u + ty, nl = tx * 4u;
+            sm_tr[nl][kl] = uint8_t(p); sm_tr[nl + 1u][kl] = uint8_t(p >> 8);
+            sm_tr[nl + 2u][kl] = uint8_t(p >> 16); sm_tr[nl + 3u][kl] = uint8_t(p >> 24);
+        }
+        __syncthreads();
+        const uint32_t r_out = tid >> 3, c_u4 = tid & 7u;
+        uint8_t* q_u8 = reinterpret_cast<uint8_t*>(q_out) + k0 + (c_u4 << 4);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i)
+            *reinterpret_cast<uint4*>(q_u8 + size_t(n0 + i * 32u + r_out) * rows) =
+                sm_tr_u4[i * 32u + r_out][c_u4];
+        return;
+    }
+#endif
+
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (rows == 0u || cols == 0u) return;
     const uint32_t col_base = (gridDim.x - 1u - blockIdx.x) * 16u;
