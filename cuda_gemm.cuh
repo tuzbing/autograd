@@ -2640,10 +2640,15 @@ __global__ __launch_bounds__(256, 2) void fp16_quant_colwise_kernel(
         const bool in_bf16   = (src_ld & 0x40000000u) != 0u;
         const uint32_t ld    = src_ld & 0x3fffffffu;
         const uint32_t tid   = threadIdx.x, tx = tid & 31u, ty = tid >> 5;
-        const uint32_t k0    = blockIdx.x << 7, n0 = blockIdx.y << 7;
+        const uint32_t k0    = blockIdx.x << 7, n0 = blockIdx.y << 7, z = blockIdx.z;
         const uint32_t gn    = n0 + tx * 4u;
-        const uint2* src_b16 = reinterpret_cast<const uint2*>(src);
-        const float4* src_f4 = reinterpret_cast<const float4*>(src);
+        const size_t z_in4   = (size_t(z) * rows * ld) >> 2;
+        const size_t w_slot  = ((size_t(rows) * cols + 15u) & ~size_t(15u))
+                             + ((size_t(rows >> 7) * (cols >> 7) * 4u + 15u) & ~size_t(15u));
+        const uint2* src_b16 = reinterpret_cast<const uint2*>(src) + z_in4;
+        const float4* src_f4 = reinterpret_cast<const float4*>(src) + z_in4;
+        q_out  = reinterpret_cast<__half*>(reinterpret_cast<uint8_t*>(q_out) + size_t(z) * w_slot);
+        sb_out = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(sb_out) + size_t(z) * w_slot);
         __shared__ float sm_bmax[8];
         __shared__ uint4 sm_tr_u4[128][9];
         uint8_t (*sm_tr)[144] = reinterpret_cast<uint8_t (*)[144]>(sm_tr_u4);
@@ -2674,7 +2679,7 @@ __global__ __launch_bounds__(256, 2) void fp16_quant_colwise_kernel(
             if (tid == 0u) {
                 const float sfb = fmaxf(bmax, 1e-4f) * (1.0f / 448.0f);
                 sb_out[blockIdx.y * (rows >> 7) + blockIdx.x] = sfb;
-                sm_bmax[0] = 1.0f / sfb;
+                sm_bmax[0] = (bmax > 1e-4f) ? __fdiv_rn(448.0f, bmax) : 4480000.0f;
             }
         }
         __syncthreads();

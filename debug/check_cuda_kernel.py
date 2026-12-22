@@ -494,14 +494,18 @@ def compare_staged_graph(cpu, cuda, cuda_grad_dtype=np.float32, use_fp16_gemm=Fa
     act_grad_atol, act_grad_rtol = tolerances_for_grad_dtype(cuda_grad_dtype, "activation_grad", use_fp16_gemm=use_fp16_gemm, use_bf16=use_bf16)
 
     for label in cpu["forward"]:
+        fi = cpu["forward_inputs"][label]
         is_fp8_mlp = USE_FP8_GEMM and label.startswith("FusedRMSNormMLP")
+        is_fp8_fa = USE_FP8_GEMM and label.startswith("FusedRMSNormFlashAttention")
         fwd_atol, fwd_rtol = (loss_atol, loss_rtol) if label.startswith("FusedLinearCrossEntropy") else (
-            (max(act_atol, 4e-4), max(act_rtol, 4e-4)) if is_fp8_mlp else (act_atol, act_rtol)
+            (max(act_atol, 4e-4), max(act_rtol, 4e-4)) if (is_fp8_mlp or is_fp8_fa) else (act_atol, act_rtol)
         )
         ref_outs = (
-            [mlp_oracle(*cpu["forward_inputs"][label], np.zeros_like(cpu["forward"][label][0]), np.zeros_like(cpu["forward"][label][0]), fp8_fwd=True, use_bf16=use_bf16, got_out=cuda["forward"][label][0])["out"]]
-            if is_fp8_mlp
-            else cpu["forward"][label]
+            [mlp_oracle(*fi, np.zeros_like(cpu["forward"][label][0]), np.zeros_like(cpu["forward"][label][0]), fp8_fwd=True, use_bf16=use_bf16, got_out=cuda["forward"][label][0])["out"]]
+            if is_fp8_mlp else (
+                [attention_oracle(fi[0], dict(zip(("wq", "bq", "wk", "bk", "wv", "bv"), fi[1:7])), np.zeros_like(fi[0]), fi[0].shape[-1] // (fi[7].shape[-1] * 2), fp8_qkv=True, use_bf16=use_bf16)["out"]]
+                if is_fp8_fa else cpu["forward"][label]
+            )
         )
         for index, (cuda_val, cpu_val) in enumerate(zip(cuda["forward"][label], ref_outs)):
             check(f"{label}/forward/output[{index}]", cuda_val, cpu_val, atol=fwd_atol, rtol=fwd_rtol)
@@ -663,7 +667,7 @@ def probe_linear_add_internal(cfg, x_np, act_np, arrays, block, upstream, grad_d
     expected_dact = (dO.reshape(-1, cfg.C) @ proj_w_np.T).reshape(x_np.shape).astype(np.float32)
     expected_db = np.sum(dO.reshape(-1, cfg.C), axis=0).astype(np.float32)
 
-    rt = reset_runtime("cuda")
+    rt = reset_runtime("cuda", use_fp8_gemm=False)
     x = make_tensor(x_np.shape, np.float32, "cuda", True, x_np)
     names = ("wq", "bq", "wk", "bk", "wv", "bv")
     fa_tensors = {n: make_tensor(fa_params[n].shape, np.float32, "cuda", True, fa_params[n], grad_dtype=grad_dtype) for n in names}
@@ -809,11 +813,14 @@ def _e4m3_qdq(x, bh, scale_mul=None, inv_ulp=0):
     R, C = x.shape
     xb = x.reshape(R // bh, bh, C // 128, 128)
     sm = None if scale_mul is None else np.asarray(scale_mul, dtype=np.float32).reshape(R // bh, bh, 1, 1)
-    am = np.max(np.abs((xb * sm).astype(np.float32) if sm is not None else xb), axis=(1, 3), keepdims=True)
+    am_raw = np.max(np.abs(xb), axis=(1, 3), keepdims=True)
+    am = (am_raw * sm).astype(np.float32) if sm is not None else am_raw
     s = (np.maximum(am, np.float32(1e-4)) * np.float32(1.0 / 448.0)).astype(np.float32)
-    inv_s = ((sm / s) if sm is not None else (np.float32(1.0) / s)).astype(np.float32)
-    if inv_ulp:
-        inv_s = (inv_s * np.float32(1.0 + inv_ulp * (2.0 ** -23))).astype(np.float32)
+    inv_s = np.where(
+        am > np.float32(1e-4),
+        np.float32(448.0) / np.maximum(am_raw, np.float32(1e-30)),
+        (sm * np.float32(4480000.0)) if sm is not None else np.float32(4480000.0),
+    ).astype(np.float32)
     v = np.clip((xb * inv_s).astype(np.float32), np.float32(-448.0), np.float32(448.0))
     av = np.abs(v)
     step = np.ldexp(np.float32(1.0), np.maximum(np.floor(np.log2(np.maximum(av, np.float32(2.0 ** -9)))).astype(np.int32), -6) - 3).astype(np.float32)
@@ -1204,7 +1211,7 @@ def probe_add_and_mlp_recompute(cfg, x_in_np, arrays, block, upstream, grad_dtyp
         "wv": arrays[f"{p}.attn.v_proj.weight"],
         "bv": arrays[f"{p}.attn.v_proj.bias"],
     }
-    fa_ref = attention_oracle(x_in_np, fa_params, np.zeros_like(x_in_np), cfg.H)
+    fa_ref = attention_oracle(x_in_np, fa_params, np.zeros_like(x_in_np), cfg.H, fp8_qkv=USE_FP8_GEMM, use_bf16=use_bf16)
     proj_w_np = arrays[f"{p}.attn.proj.weight"]
     proj_b_np = arrays[f"{p}.attn.proj.bias"]
     wgu_np = arrays[f"{p}.mlp.fc1.weight"]
@@ -1259,6 +1266,64 @@ def probe_add_and_mlp_recompute(cfg, x_in_np, arrays, block, upstream, grad_dtyp
     check("GPT2Block/recompute_fla/x_after.grad", copy_to_host(rt, x_after.grad), oracle["dx"], fail_fast=True, atol=ag_atol, rtol=ag_rtol)
     check_parameter_gradient("GPT2Block/recompute_fla/wgu.grad", copy_to_host(rt, wgu.grad), oracle["dw1"], grad_dtype, fail_fast=True, use_bf16=use_bf16)
     check_parameter_gradient("GPT2Block/recompute_fla/wdown.grad", copy_to_host(rt, wdown.grad), oracle["dw2"], grad_dtype, fail_fast=True, use_bf16=use_bf16)
+    
+    n_def = cfg.B * cfg.T
+    fp8_def = ((n_def * cfg.C + 15) & ~15) + (((cfg.C >> 7) * ((n_def + 3) & ~3) * 4 + 15) & ~15) + 3 * (((cfg.C * cfg.C + 15) & ~15) + ((((cfg.C >> 7) * (cfg.C >> 7)) * 4 + 15) & ~15))
+    if USE_FP8_GEMM and fp8_def > 8 * n_def * cfg.C:
+        rng_q = np.random.default_rng(SEED + 618)
+        qb, qt, qc, qh = 2, 96, 128, 2
+        qx = (rng_q.standard_normal((qb, qt, qc)).astype(np.float32) * 0.4).copy()
+        qup = (rng_q.standard_normal((qb, qt, qc)).astype(np.float32) * 0.005).copy()
+        qp = {k: (rng_q.standard_normal((qc, qc) if k[0] == "w" else (qc,)).astype(np.float32) * 0.02).copy() for k in names}
+        qpw, qpb = (rng_q.standard_normal((qc, qc)).astype(np.float32) * 0.02).copy(), (rng_q.standard_normal((qc,)).astype(np.float32) * 0.02).copy()
+        qw1, qw2 = (rng_q.standard_normal((qc, 4 * qc)).astype(np.float32) * 0.02).copy(), (rng_q.standard_normal((2 * qc, qc)).astype(np.float32) * 0.02).copy()
+        qfa_ora = attention_oracle(qx, qp, qup, qh, fp8_qkv=True, use_bf16=use_bf16)
+        def _build_qfa(dev, gd):
+            tx = make_tensor(qx.shape, np.float32, dev, True, qx)
+            tp = {k: make_tensor(qp[k].shape, np.float32, dev, True, qp[k], grad_dtype=gd) for k in names}
+            rc, rs = make_tensor(qfa_ora["rope_cos"].shape, np.float32, dev, False, qfa_ora["rope_cos"]), make_tensor(qfa_ora["rope_sin"].shape, np.float32, dev, False, qfa_ora["rope_sin"])
+            return FusedRMSNormFlashAttentionOp(n_head=qh, eps=1e-6, is_causal=True)(tx, *(tp[k] for k in names), rc, rs), {"x": tx, **tp}
+        qfa_res = _run_op_graph("cuda", _build_qfa, qup, grad_dtype=grad_dtype, use_bf16=use_bf16)
+        qfa_atol, qfa_rtol = max(act_atol, 4e-4), max(act_rtol, 4e-4)
+        qag_atol, qag_rtol = max(ag_atol, 3e-4), max(ag_rtol, 4e-3)
+        check("FA/fp8_qkv/forward", qfa_res["out"], qfa_ora["out"], fail_fast=True, atol=qfa_atol, rtol=qfa_rtol)
+        check("FA/fp8_qkv/x.grad", qfa_res["grads"]["x"], qfa_ora["dx_local"], fail_fast=True, atol=qag_atol, rtol=qag_rtol)
+        for wn, ok in (("wq", "dwq"), ("wk", "dwk"), ("wv", "dwv"), ("bq", "dbq"), ("bk", "dbk"), ("bv", "dbv")):
+            check(f"FA/fp8_qkv/{wn}.grad", qfa_res["grads"][wn], qfa_ora[ok], fail_fast=True, atol=qag_atol, rtol=qag_rtol)
+        arena_bytes = {}
+        for fp8_flag in (False, True):
+            qrt = reset_runtime("cuda", use_bf16=use_bf16, use_fp8_gemm=fp8_flag)
+            qxi = make_tensor(qx.shape, np.float32, "cuda", True, qx)
+            qtp = {k: make_tensor(qp[k].shape, np.float32, "cuda", True, qp[k], grad_dtype=grad_dtype) for k in names}
+            qrc, qrs = make_tensor(qfa_ora["rope_cos"].shape, np.float32, "cuda", False, qfa_ora["rope_cos"]), make_tensor(qfa_ora["rope_sin"].shape, np.float32, "cuda", False, qfa_ora["rope_sin"])
+            qat = FusedRMSNormFlashAttentionOp(n_head=qh, eps=1e-6, is_causal=True)(qxi, *(qtp[k] for k in names), qrc, qrs)
+            qxa = FusedLinearAddOp()(qxi, qat, make_tensor(qpw.shape, np.float32, "cuda", True, qpw, grad_dtype=grad_dtype), make_tensor(qpb.shape, np.float32, "cuda", True, qpb, grad_dtype=grad_dtype))
+            qmo = FusedRMSNormMLPOp(eps=1e-6)(qxa, make_tensor(qw1.shape, np.float32, "cuda", True, qw1, grad_dtype=grad_dtype), make_tensor(qw2.shape, np.float32, "cuda", True, qw2, grad_dtype=grad_dtype))
+            qbo = qxa + qmo
+            qrt.loss = qbo
+            qrt.build_topo(qbo)
+            qrt.bind_memory()
+            arena_bytes[fp8_flag] = qrt.unified_arena.nbytes
+        assert arena_bytes[True] == arena_bytes[False], f"FP8 QKV grew arena: {arena_bytes[False]} -> {arena_bytes[True]}"
+        assert float(np.max(np.abs(qfa_res["out"] - attention_oracle(qx, qp, qup, qh)["out"]))) > 5e-3
+        _dispatch(qrt, lambda: [n.forward(n.inputs, n.outputs) for n in qrt.topo[:-2]])
+        qxa_ref = (qx.reshape(-1, qc) + qfa_ora["out"].reshape(-1, qc) @ qpw + qpb).reshape(qx.shape).astype(np.float32)
+        qxa_got = copy_to_host(qrt, qxa)
+        check("GPT2Block/fp8_qkv/x_after", qxa_got, qxa_ref, fail_fast=True, atol=qfa_atol, rtol=qfa_rtol)
+        _dispatch(qrt, lambda: [n.forward(n.inputs, n.outputs) for n in qrt.topo[-2:]])
+        qbo_got = copy_to_host(qrt, qbo)
+        qml_node = next(n for n in qrt.topo if op_name(n) == "FusedRMSNormMLP")
+        qfp8_bwd = bool(use_bf16 and qml_node.backward.keywords["scratch"].gemm_configs["mlp_bf16_shape"][3])
+        qml_ora = mlp_oracle(qxa_got, qw1, qw2, qup, qup, eps=1e-6, fp8_fwd=True, fp8_bwd=qfp8_bwd, use_bf16=use_bf16)
+        check("GPT2Block/fp8_qkv/forward", qbo_got, (qxa_got + qml_ora["out"]).astype(np.float32), fail_fast=True, atol=qfa_atol, rtol=qfa_rtol)
+        qrt.backend.fill_storage(qxa.storage, 999.0)
+        qrt.backend.copy_from_host(qbo.grad, qup)
+        _dispatch(qrt, lambda: [n.backward(n.inputs, n.outputs) for n in reversed(qrt.topo)])
+        qdact = (qml_ora["dx"].reshape(-1, qc) @ qpw.T).reshape(qx.shape).astype(np.float32)
+        qfa_bwd = attention_oracle(qx, qp, qdact, qh, fp8_qkv=True, use_bf16=use_bf16)
+        check("GPT2Block/fp8_qkv/x_in.grad", copy_to_host(qrt, qxi.grad), (qml_ora["dx"] + qfa_bwd["dx_local"]).astype(np.float32), fail_fast=True, atol=qag_atol, rtol=qag_rtol)
+        for wn, ok in (("wq", "dwq"), ("wk", "dwk"), ("wv", "dwv")):
+            check(f"GPT2Block/fp8_qkv/{wn}.grad", copy_to_host(qrt, qtp[wn].grad), qfa_bwd[ok], fail_fast=True, atol=qag_atol, rtol=qag_rtol)
 
 def probe_gpt2_grad_accumulation(cfg, arrays, seed, grad_dtype=np.float32, use_fp16_gemm=False, use_bf16=False):
     print("\n=== Full Multi-Layer GPT2 no-extra-buffer gradient accumulation ===")
@@ -1666,11 +1731,13 @@ def heads_to_btc(value):
     return value.transpose(0, 2, 1, 3).reshape(B, T, H * D).copy()
 
 
-def attention_oracle(x, params, upstream, heads, eps=1e-6, causal=True, rope_theta=100000.0):
-    x = np.asarray(x, dtype=np.float32)
+def attention_oracle(x, params, upstream, heads, eps=1e-6, causal=True, rope_theta=100000.0, fp8_qkv=False, use_bf16=False):
+    B, T, C = np.asarray(x).shape
+    N, H, D = B * T, heads, C // heads
+    fp8_b = (((N * C + 15) & ~15) + (((C >> 7) * ((N + 3) & ~3) * 4 + 15) & ~15) + 3 * (((C * C + 15) & ~15) + ((((C >> 7) * (C >> 7)) * 4 + 15) & ~15))) if (C & 127) == 0 else (1 << 60)
+    fp8_qkv = bool(fp8_qkv and (C & 127) == 0 and fp8_b <= 8 * N * C and (not use_bf16 or D == 64))
+    x = _bf16_f32(x) if (use_bf16 and fp8_qkv) else np.asarray(x, dtype=np.float32)
     upstream = np.asarray(upstream, dtype=np.float32)
-    B, T, C = x.shape
-    H, D = heads, C // heads
 
     positions = np.arange(T, dtype=np.float32)[:, None]
     channels = np.arange(0, D, 2, dtype=np.float32)[None, :]
@@ -1678,12 +1745,18 @@ def attention_oracle(x, params, upstream, heads, eps=1e-6, causal=True, rope_the
     rope_cos, rope_sin = np.cos(freqs).astype(np.float32), np.sin(freqs).astype(np.float32)
 
     _, inv_rms, x_norm = rmsnorm_values(x, eps=eps)
-    x_flat = x_norm.reshape(B * T, C)
-    q = (x_flat @ params["wq"] + params["bq"]).astype(np.float32).reshape(B, T, H, D).transpose(0, 2, 1, 3).copy()
-    k = (x_flat @ params["wk"] + params["bk"]).astype(np.float32).reshape(B, T, H, D).transpose(0, 2, 1, 3).copy()
-    v = (x_flat @ params["wv"] + params["bv"]).astype(np.float32).reshape(B, T, H, D).transpose(0, 2, 1, 3).copy()
+    x_flat = x_norm.reshape(N, C)
+    xq = _e4m3_qdq(x.reshape(N, C), 1, inv_rms.reshape(N, 1)) if fp8_qkv else x_flat
+    wq = _e4m3_qdq(_bf16_f32(params["wq"]) if use_bf16 else params["wq"], 128) if fp8_qkv else params["wq"]
+    wk = _e4m3_qdq(_bf16_f32(params["wk"]) if use_bf16 else params["wk"], 128) if fp8_qkv else params["wk"]
+    wv = _e4m3_qdq(_bf16_f32(params["wv"]) if use_bf16 else params["wv"], 128) if fp8_qkv else params["wv"]
+    q = (xq @ wq + params["bq"]).astype(np.float32).reshape(B, T, H, D).transpose(0, 2, 1, 3).copy()
+    k = (xq @ wk + params["bk"]).astype(np.float32).reshape(B, T, H, D).transpose(0, 2, 1, 3).copy()
+    v = (xq @ wv + params["bv"]).astype(np.float32).reshape(B, T, H, D).transpose(0, 2, 1, 3).copy()
     q_raw, k_raw = q.copy(), k.copy()
     apply_rope_reference(q, k, rope_cos, rope_sin)
+    if use_bf16 and fp8_qkv:
+        q, k, v = _bf16_f32(q), _bf16_f32(k), _bf16_f32(v)
 
     scale = np.float32(1.0 / math.sqrt(D))
     scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * scale
@@ -1743,7 +1816,7 @@ def probe_fa_internal(cfg, x_np, arrays, block, upstream, grad_dtype=np.float32)
     }
     oracle = attention_oracle(x_np, params, upstream, cfg.H)
 
-    rt = reset_runtime("cuda")
+    rt = reset_runtime("cuda", use_fp8_gemm=False)
     x = make_tensor(x_np.shape, np.float32, "cuda", True, x_np)
     names = ("wq", "bq", "wk", "bk", "wv", "bv")
     p_tensors = {n: make_tensor(params[n].shape, np.float32, "cuda", True, params[n], grad_dtype=grad_dtype) for n in names}
@@ -2143,11 +2216,21 @@ def probe_staged_ops_and_accumulation(cpu_trace, block, seed, grad_dtype=np.floa
         }
 
     cuda_fa = _run_op_graph("cuda", build_fa, fa_upstream, grad_dtype=grad_dtype, use_fp16_gemm=use_fp16_gemm, use_bf16=use_bf16)
-    check(f"{fa_label}/forward/output[0]", cuda_fa["out"], cpu_trace["forward"][fa_label][0], atol=act_atol, rtol=act_rtol)
-    check(f"{fa_label}/backward/input[0].grad", cuda_fa["grads"]["fa_x"], cpu_fa_bwd[0] - fa_residual, atol=act_grad_atol, rtol=act_grad_rtol)
-    for idx, suffix in ((1, "q_proj.weight"), (2, "q_proj.bias"), (3, "k_proj.weight"), (4, "k_proj.bias"), (5, "v_proj.weight"), (6, "v_proj.bias")):
-        check_parameter_gradient(f"{fa_label}/backward/{p}.attn.{suffix}.grad", cuda_fa["grads"][f"{p}.attn.{suffix}"], cpu_fa_bwd[idx], grad_dtype, 
-            use_fp16_gemm=use_fp16_gemm, use_bf16=use_bf16)
+    fa_ora = (
+        attention_oracle(fa_x_np, {"wq": wq_np, "bq": bq_np, "wk": wk_np, "bk": bk_np, "wv": wv_np, "bv": bv_np}, fa_upstream, fa_x_np.shape[-1] // (rcos_np.shape[-1] * 2), fp8_qkv=True, use_bf16=use_bf16)
+        if USE_FP8_GEMM else None
+    )
+    fa_atol, fa_rtol = (max(act_atol, 4e-4), max(act_rtol, 4e-4)) if USE_FP8_GEMM else (act_atol, act_rtol)
+    fag_atol, fag_rtol = (max(act_grad_atol, 3e-4), max(act_grad_rtol, 4e-3)) if USE_FP8_GEMM else (act_grad_atol, act_grad_rtol)
+    check(f"{fa_label}/forward/output[0]", cuda_fa["out"], fa_ora["out"] if fa_ora else cpu_trace["forward"][fa_label][0], atol=fa_atol, rtol=fa_rtol)
+    check(f"{fa_label}/backward/input[0].grad", cuda_fa["grads"]["fa_x"], fa_ora["dx_local"] if fa_ora else (cpu_fa_bwd[0] - fa_residual), atol=fag_atol, rtol=fag_rtol)
+    for idx, suffix, ok in ((1, "q_proj.weight", "dwq"), (2, "q_proj.bias", "dbq"), (3, "k_proj.weight", "dwk"), (4, "k_proj.bias", "dbk"), (5, "v_proj.weight", "dwv"), (6, "v_proj.bias", "dbv")):
+        ref_g = fa_ora[ok] if fa_ora else cpu_fa_bwd[idx]
+        if fa_ora and not use_bf16:
+            check(f"{fa_label}/backward/{p}.attn.{suffix}.grad", cuda_fa["grads"][f"{p}.attn.{suffix}"], ref_g, atol=fag_atol, rtol=fag_rtol)
+        else:
+            check_parameter_gradient(f"{fa_label}/backward/{p}.attn.{suffix}.grad", cuda_fa["grads"][f"{p}.attn.{suffix}"], ref_g, grad_dtype, 
+                use_fp16_gemm=use_fp16_gemm, use_bf16=use_bf16)
 
     mlp_label = f"FusedRMSNormMLP[{block}]"
     mlp_x_np, fc1_w_np, fc2_w_np = cpu_trace["forward_inputs"][mlp_label]

@@ -531,6 +531,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, 
 			fla_node = x.op
 			recompute_fla = (fla_node is not None and fla_node.op.op_name == "FusedLinearAdd" and len(fla_node.inputs) == 4
 				and fla_node.inputs[1].op is not None and fla_node.inputs[1].op.op.op_name == "FusedRMSNormFlashAttention")
+			fp8_qkv_raw = (fp16_quant_bytes(N, C, (C >> 7) * align_up(N, 4), 1) + 3 * fp16_quant_bytes(C, C, (C >> 7) * (C >> 7), 1)) if (use_fp8_gemm and (C & 127) == 0) else 0
+			fp8_qkv_b = fp8_qkv_raw if fp8_qkv_raw <= 8 * N * C else 0
 			fa_stats_bytes = 0
 			if recompute_fla and H >= 2 * C and fla_node.inputs[1].grad is not None and fla_node.inputs[1].op.scratch_bwd_layout is not None:
 				sb = 2 * align_up(N * fla_node.inputs[1].op.op.n_head * 4, 256)
@@ -543,7 +545,7 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, 
 						wb0, wb1 = hid_b0 - xnb, hid_b0 - sb - xnb
 						k0, k1 = wb0 >= xnb + min_sub, wb1 >= xnb + min_sub
 						av0, av1 = (wb0 - xnb) if k0 else wb0, (wb1 - xnb) if k1 else wb1
-						if (k0 == k1 and av0 // max(1, C * H2 * 4) == av1 // max(1, C * H2 * 4)
+						if (fp8_qkv_b <= hid_b0 - sb and k0 == k1 and av0 // max(1, C * H2 * 4) == av1 // max(1, C * H2 * 4)
 								and _bal_tile_bf16(min(H, max(1, av0 // max(1, N * 2))), H) == _bal_tile_bf16(min(H, max(1, av1 // max(1, N * 2))), H)):
 							fa_stats_bytes = sb
 					elif use_fp16_gemm:
@@ -561,7 +563,7 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, 
 								fa_stats_bytes = sb
 					else:
 						wf0, wf1 = N * (H - C), (hid_b0 - sb) // 4 - N * C
-						if (wf1 >= max(N * C, H) and (wf0 - N * C) // max(1, C * H2) == (wf1 - N * C) // max(1, C * H2)
+						if (fp8_qkv_b <= hid_b0 - sb and wf1 >= max(N * C, H) and (wf0 - N * C) // max(1, C * H2) == (wf1 - N * C) // max(1, C * H2)
 								and (H + min(H, wf0 // N) - 1) // min(H, wf0 // N) == (H + min(H, wf1 // N) - 1) // min(H, wf1 // N)
 								and (N + max(1, wf0 // H) - 1) // max(1, wf0 // H) == (N + max(1, wf1 // H) - 1) // max(1, wf1 // H)):
 							fa_stats_bytes = sb
@@ -615,7 +617,7 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, 
 				dx_need = (N * C * 4) if "dx_norm" in bwd_configs else 0
 				xn_bwd = xn_cap if fuse_gu_swiglu else xn_bytes
 				work_need = max(xn_bwd + max(sub_need, dwgu_need), dx_need) if keep_xn else max(xn_bytes + dwgu_need, sub_need, dx_need)
-				hid_need = align_up((xn_bytes if recompute_fla else 0) + max(xn_bytes, work_need), 64)
+				hid_need = max(align_up((xn_bytes if recompute_fla else 0) + max(xn_bytes, work_need), 64), align_up(fp8_qkv_b, 64) if recompute_fla else 0)
 				if hid_need != hid_bytes:
 					bwd_slots[1] = ('hidden', (hid_need // 4,), np.float32)
 				if fa_stats_bytes > 0 and (C // fla_node.inputs[1].op.op.n_head) == 64:
@@ -773,13 +775,17 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, 
 				N_tok = B * T
 				arch = device_info[3] if isinstance(device_info, tuple) else 80
 				tc_fa_bwd = (not use_bf16) and bool(use_fp16_gemm) and (arch >= 75) and (D == 64)
+				fp8_raw = (fp16_quant_bytes(N_tok, C, (C >> 7) * align_up(N_tok, 4), 1) + 3 * fp16_quant_bytes(C, C, (C >> 7) * (C >> 7), 1)) if (use_fp8_gemm and (C & 127) == 0) else 0
+				fp8_qb = fp8_raw if fp8_raw <= 8 * N_tok * C else 0
 				if bf16_fa:
+					if fp8_qb > ((N_tok * C * 2) & ~15):
+						fwd_slots.append(('gemm_quant', (align_up(fp8_qb, 64),), np.uint8))
 					dqkv_need = align_up(N_tok * 3 * C * 2, 16) + align_up(3 * C * 4, 16)
 					kv_q_span = 2 * align_up(N_tok * C * 2, 64) + 2 * align_up(N_tok * H * 4, 64) + align_up(N_tok * C * 4, 64)
 					if dqkv_need > kv_q_span:
 						bwd_slots.insert(2, ('dqkv_pad', (align_up(dqkv_need - kv_q_span, 64),), np.uint8))
 				elif use_bf16:
-					xnorm_slot = ('gemm_quant', (align_up(N_tok * C * 2, 64),), np.uint8)
+					xnorm_slot = ('gemm_quant', (align_up(max(N_tok * C * 2, fp8_qb), 64),), np.uint8)
 					fwd_slots.append(xnorm_slot)
 					bwd_slots.append(xnorm_slot)
 				elif use_fp16_gemm and arch >= 75:
@@ -796,6 +802,8 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, 
 						kv_span = 2 * align_up(N_tok * C * 4, 64) + 2 * align_up(N_tok * H * 4, 64) + meta_bytes
 						if dqkv_qb > kv_span:
 							bwd_slots.insert(2, ('dqkv_pad', (align_up(dqkv_qb - kv_span, 64),), np.uint8))
+				elif fp8_qb > ((N_tok * C * 4) & ~15):
+					fwd_slots.append(('gemm_quant', (align_up(fp8_qb, 64),), np.uint8))
 			fwd = pack_slots(fwd_slots)
 			bwd = pack_slots(bwd_slots)
 			if x.device == "cuda":
@@ -912,13 +920,17 @@ def plan_node_scratch(node, use_fp16_gemm=False, device_info=1, use_bf16=False, 
 					('fa_k', (B, H, T, D), x.dtype),
 					('fa_v', (B, H, T, D), x.dtype),
 				]
-				if x.device == "cuda" and use_bf16:
+				if x.device == "cuda":
 					N_tok = B * T
-					fla_slots.append(('fa_xnorm', (align_up(N_tok * C * 2, 64),), np.uint8))
-				elif x.device == "cuda" and use_fp16_gemm:
-					N_tok = B * T
-					qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
-					fla_slots.append(('fa_xnorm', (align_up(max(N_tok * C * 4, qkv_qb), 64),), np.uint8))
+					fp8_raw = (fp16_quant_bytes(N_tok, C, (C >> 7) * align_up(N_tok, 4), 1) + 3 * fp16_quant_bytes(C, C, (C >> 7) * (C >> 7), 1)) if (use_fp8_gemm and (C & 127) == 0) else 0
+					fp8_qb = fp8_raw if fp8_raw <= 8 * N_tok * C else 0
+					if use_bf16:
+						fla_slots.append(('fa_xnorm', (align_up(max(N_tok * C * 2, fp8_qb), 64),), np.uint8))
+					elif use_fp16_gemm:
+						qkv_qb = fp16_quant_bytes(N_tok, C, N_tok) + 3 * fp16_quant_bytes(C, C, C)
+						fla_slots.append(('fa_xnorm', (align_up(max(N_tok * C * 4, qkv_qb), 64),), np.uint8))
+					elif fp8_qb:
+						fla_slots.append(('fa_xnorm', (align_up(fp8_qb, 64),), np.uint8))
 				bwd = pack_slots(fla_slots)
 			elif act.op is not None and type(act.op.op).__name__ == "FusedRMSNormGQAOp":
 				B, T, C = x.shape
