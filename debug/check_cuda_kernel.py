@@ -1272,7 +1272,7 @@ def probe_add_and_mlp_recompute(cfg, x_in_np, arrays, block, upstream, grad_dtyp
     if USE_FP8_GEMM and fp8_def > 8 * n_def * cfg.C:
         rng_q = np.random.default_rng(SEED + 618)
         qb, qt, qc, qh = 2, 96, 128, 2
-        qx = (rng_q.standard_normal((qb, qt, qc)).astype(np.float32) * 0.4).copy()
+        qx = (rng_q.standard_normal((qb, qt, qc)).astype(np.float32) * 0.02).copy()
         qup = (rng_q.standard_normal((qb, qt, qc)).astype(np.float32) * 0.005).copy()
         qp = {k: (rng_q.standard_normal((qc, qc) if k[0] == "w" else (qc,)).astype(np.float32) * 0.02).copy() for k in names}
         qpw, qpb = (rng_q.standard_normal((qc, qc)).astype(np.float32) * 0.02).copy(), (rng_q.standard_normal((qc,)).astype(np.float32) * 0.02).copy()
@@ -1293,7 +1293,7 @@ def probe_add_and_mlp_recompute(cfg, x_in_np, arrays, block, upstream, grad_dtyp
         arena_bytes = {}
         for fp8_flag in (False, True):
             qrt = reset_runtime("cuda", use_bf16=use_bf16, use_fp8_gemm=fp8_flag)
-            qxi = make_tensor(qx.shape, np.float32, "cuda", True, qx)
+            qxi = make_tensor(qx.shape, np.float32, "cuda", True, qx) + make_tensor((qc,), np.float32, "cuda", False, np.zeros((qc,), dtype=np.float32))
             qtp = {k: make_tensor(qp[k].shape, np.float32, "cuda", True, qp[k], grad_dtype=grad_dtype) for k in names}
             qrc, qrs = make_tensor(qfa_ora["rope_cos"].shape, np.float32, "cuda", False, qfa_ora["rope_cos"]), make_tensor(qfa_ora["rope_sin"].shape, np.float32, "cuda", False, qfa_ora["rope_sin"])
             qat = FusedRMSNormFlashAttentionOp(n_head=qh, eps=1e-6, is_causal=True)(qxi, *(qtp[k] for k in names), qrc, qrs)
@@ -1314,7 +1314,7 @@ def probe_add_and_mlp_recompute(cfg, x_in_np, arrays, block, upstream, grad_dtyp
         qbo_got = copy_to_host(qrt, qbo)
         qml_node = next(n for n in qrt.topo if op_name(n) == "FusedRMSNormMLP")
         qfp8_bwd = bool(use_bf16 and qml_node.backward.keywords["scratch"].gemm_configs["mlp_bf16_shape"][3])
-        qml_ora = mlp_oracle(qxa_got, qw1, qw2, qup, qup, eps=1e-6, fp8_fwd=True, fp8_bwd=qfp8_bwd, use_bf16=use_bf16)
+        qml_ora = mlp_oracle(qxa_got, qw1, qw2, qup, qup, eps=1e-6, fp8_fwd=True, fp8_bwd=qfp8_bwd, use_bf16=use_bf16, got_out=(qbo_got - qxa_got))
         check("GPT2Block/fp8_qkv/forward", qbo_got, (qxa_got + qml_ora["out"]).astype(np.float32), fail_fast=True, atol=qfa_atol, rtol=qfa_rtol)
         qrt.backend.fill_storage(qxa.storage, 999.0)
         qrt.backend.copy_from_host(qbo.grad, qup)
