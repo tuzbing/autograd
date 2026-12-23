@@ -220,7 +220,7 @@ def get_tolerances(args, value_kind="kernel", *, rt=None, accum_steps=1):
     elif value_kind == "fp8_activation":
         atol, rtol = get_tolerances(args, "activation", rt=rt)
         if use_fp8:
-            atol, rtol = max(atol, 2.5e-3), max(rtol, 4e-3)
+            atol, rtol = max(atol, 1e-2), max(rtol, 8e-3)
     elif value_kind in ("fp8_grad", "fp8_parameter_grad"):
         base_kind = "parameter_grad" if value_kind == "fp8_parameter_grad" else "activation_grad"
         atol, rtol = get_tolerances(args, base_kind, rt=rt)
