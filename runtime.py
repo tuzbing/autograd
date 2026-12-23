@@ -67,7 +67,7 @@ class Runtime:
 			cls._default_runtime = Runtime()
 		return cls._default_runtime
 
-	def __init__(self, device="cpu", forward_only=False, owns_params=True, use_fp16_gemm=True, use_bf16=False, use_fp8_gemm=False):
+	def __init__(self, device="cpu", forward_only=False, owns_params=True, use_gemm="fp32", use_bf16=False):
 		self.loss = None
 		self.topo = []
 		self.forward_only = forward_only
@@ -82,12 +82,33 @@ class Runtime:
 		self.accumulate_parameter_grads = False
 		self.num_sms = getattr(self.backend, "_num_sms", 1)
 		self.device_info = getattr(self.backend, "_device_info", (self.num_sms, 4 * 1024 * 1024, 65536, 0))
-		self.use_bf16 = bool(use_bf16) and (device == "cuda") and (self.device_info[3] >= 80)
-		self.use_fp8_gemm = bool(use_fp8_gemm) and (device == "cuda") and (self.device_info[3] >= 89)
-		self.use_fp16_gemm = False if self.use_bf16 else use_fp16_gemm
-		self.backend.use_fp16_gemm = self.use_fp16_gemm
+		if use_gemm not in ("fp32", "fp16", "fp8"):
+			raise ValueError(f"Unsupported use_gemm={use_gemm!r}, expected 'fp32', 'fp16', or 'fp8'")
+		arch = self.device_info[3]
+		self.use_bf16 = bool(use_bf16) and (device == "cuda") and (arch >= 80)
+		if bool(use_bf16) and not self.use_bf16:
+			print(f"WARNING: use_bf16=True requires CUDA sm_80+ GPU (got device={device}, arch=sm_{arch}); falling back to use_bf16=False")
+		eff_gemm = use_gemm
+		if device == "cpu" and eff_gemm != "fp32":
+			print(f"WARNING: device='cpu' only supports use_gemm='fp32' (got {eff_gemm!r}); falling back to use_gemm='fp32'")
+			eff_gemm = "fp32"
+		elif device == "mps" and eff_gemm == "fp8":
+			print("WARNING: device='mps' does not support use_gemm='fp8'; falling back to use_gemm='fp16'")
+			eff_gemm = "fp16"
+		elif device == "cuda":
+			if eff_gemm == "fp8" and arch < 89:
+				fb = "fp16" if arch >= 75 else "fp32"
+				print(f"WARNING: use_gemm='fp8' requires CUDA sm_89+ GPU (got sm_{arch}); falling back to use_gemm={fb!r}")
+				eff_gemm = fb
+			elif eff_gemm == "fp16" and arch < 75:
+				print(f"WARNING: use_gemm='fp16' requires CUDA sm_75+ GPU (got sm_{arch}); falling back to use_gemm='fp32'")
+				eff_gemm = "fp32"
+		if self.use_bf16 and eff_gemm == "fp32":
+			print("WARNING: use_bf16=True cannot use fp32 GEMM kernels; falling back to use_gemm='fp16'")
+			eff_gemm = "fp16"
+		self.use_gemm = eff_gemm
+		self.backend.use_gemm = self.use_gemm
 		self.backend.use_bf16 = self.use_bf16
-		self.backend.use_fp8_gemm = self.use_fp8_gemm
 		self.backend.num_sms = self.num_sms
 
 		self.memory_plan = None
@@ -306,7 +327,7 @@ class Runtime:
 		for node in self.topo:
 			node.forward = self.backend.get_forward_kernel(node.op)
 			node.backward = self.backend.get_backward_kernel(node.op)
-			fwd, bwd = plan_node_scratch(node, self.use_fp16_gemm, self.device_info, self.use_bf16, self.use_fp8_gemm)
+			fwd, bwd = plan_node_scratch(node, self.use_gemm, self.device_info, self.use_bf16)
 			if fwd is not None: node.scratch_fwd_layout = fwd
 			if bwd is not None: node.scratch_bwd_layout = bwd
 

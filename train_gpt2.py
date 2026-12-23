@@ -117,9 +117,8 @@ def parse_args():
     p.add_argument("--window-pattern", type=str, default="L")
 
     # Hardware & memory efficiency options
-    p.add_argument("--use-fp16-gemm", type=int, choices=[0, 1], default=1)
+    p.add_argument("--use-gemm", choices=["fp32", "fp16", "fp8"], default="fp32")
     p.add_argument("--use-bf16", type=int, choices=[0, 1], default=0)
-    p.add_argument("--use-fp8-gemm", type=int, choices=[0, 1], default=0)
     p.add_argument("--grad-dtype", choices=["fp32", "bf16"], default="fp32")
     p.add_argument("--optimizer-state", choices=["fp32", "8bit", "mini"], default="mini")
     p.add_argument("--max-norm", type=float, default=1.0)
@@ -198,29 +197,13 @@ def main():
     np.random.seed(42)
 
     device = args.device_type
-    use_bf16 = bool(args.use_bf16) and device == "cuda"
-    use_fp8_gemm = bool(args.use_fp8_gemm) and device == "cuda"
-    use_fp16_gemm = bool(args.use_fp16_gemm) and device in ("mps", "cuda")
     Runtime._default_runtime = Runtime(
         device=device,
-        use_fp16_gemm=use_fp16_gemm,
-        use_bf16=use_bf16,
-        use_fp8_gemm=use_fp8_gemm,
+        use_gemm=args.use_gemm,
+        use_bf16=bool(args.use_bf16),
     )
     runtime = Runtime.get_default()
     backend = runtime.backend
-    if bool(args.use_bf16) and not runtime.use_bf16:
-        print(
-            f"WARNING: --use-bf16 requires CUDA sm_80+ GPU "
-            f"(got device={device}, arch=sm_{runtime.device_info[3]}); "
-            f"falling back to bf16=False, fp16_gemm={runtime.use_fp16_gemm}"
-        )
-    if bool(args.use_fp8_gemm) and not runtime.use_fp8_gemm:
-        print(
-            f"WARNING: --use-fp8-gemm requires CUDA sm_89+ GPU "
-            f"(got device={device}, arch=sm_{runtime.device_info[3]}); "
-            f"falling back to fp8_gemm=False"
-        )
 
     # Verify dataset split resolution upfront
     specs = parse_data_specs(args.data_dir)
@@ -302,7 +285,7 @@ def main():
         print(f"Planned training tokens : {total_tokens:,} ({total_tokens / matrix_params:.2f} tok/matrix_param)")
     else:
         print(f"Planned training        : {args.epochs} full epoch(s) over dataset")
-    print(f"Optimizer & precision   : state={args.optimizer_state}, grad={args.grad_dtype}, fp16_gemm={runtime.use_fp16_gemm}, bf16={runtime.use_bf16}, fp8_gemm={runtime.use_fp8_gemm}")
+    print(f"Optimizer & precision   : state={args.optimizer_state}, grad={args.grad_dtype}, use_gemm={runtime.use_gemm}, bf16={runtime.use_bf16}")
 
     input_ids = Tensor((B, T), np.int32, device=device, requires_grad=False, init_val=None)
     labels = Tensor((B, T), np.int32, device=device, requires_grad=False, init_val=None)

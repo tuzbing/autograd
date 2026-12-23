@@ -5264,6 +5264,17 @@ __global__ __launch_bounds__(256, 2) void fused_linear_add_tc_128_kernel(
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     if (M > 0u && N > 0u && K > 0u) {
+#if __CUDA_ARCH__ >= 890
+        if (flags & 0x10000000u) {
+            const float* sa = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(act) + ((size_t(M) * K + 15u) & ~size_t(15u)));
+            const float* sb = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(w) + ((size_t(N) * K + 15u) & ~size_t(15u)));
+            cuda_hgemm_tc_sm75_impl<128u, 128u, false, false, false, true>(
+                reinterpret_cast<const __half*>(act), reinterpret_cast<const __half*>(w),
+                sa, sb, out, M, N, K, flags & ~0x40000000u, (flags >> 30) & 1u,
+                0u, 0u, 0u, nullptr, ~0u, ~0u, reinterpret_cast<const uint16_t*>(x), b);
+            return;
+        }
+#endif
 #if __CUDA_ARCH__ >= 800
         if (flags & 0x80000000u) {
             cuda_hgemm_tc_sm75_impl<128u, 128u, false, false, true>(

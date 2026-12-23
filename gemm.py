@@ -227,7 +227,7 @@ def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64, el
 
 
 def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_info=1,
-						 *, max_ws_splits=1, fused_linear_add=False, use_fp16_gemm=False, prequant_fp16=False, ldc=None,
+	                     *, max_ws_splits=1, fused_linear_add=False, use_gemm="fp32", prequant_fp16=False, ldc=None,
 						 use_bf16=False, out_bf16=False):
 	if a_transpose and b_transpose:
 		raise ValueError("cuda_sgemm does not support TT layout")
@@ -237,7 +237,9 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 		num_sms, l2_bytes, smem_per_sm, arch = int(device_info), 4 * 1024 * 1024, 102400, 80
 	num_sms = max(1, int(num_sms))
 	bf16_tc = bool(use_bf16) and (arch >= 80)
-	use_tc = bf16_tc or (bool(use_fp16_gemm) and (arch >= 75))
+	can_tc16 = bf16_tc or ((use_gemm in ("fp16", "fp8")) and (arch >= 75))
+	can_fp8 = (use_gemm == "fp8") and (arch >= 89) and (not a_transpose) and ((N & 127) == 0) and ((K & 127) == 0) and (ldc is None or ldc == N)
+	can_fp32 = (not bf16_tc) and (not prequant_fp16)
 	prequant_16 = bf16_tc or bool(prequant_fp16)
 	max_thds_sm = 1024 if arch == 75 else (1536 if arch in (86, 87, 89) else 2048)
 	drv_smem = 1024 if arch >= 80 else 0
@@ -247,12 +249,16 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 	hbm_bw = (12.0 if (arch == 80 or arch >= 90) else (4.0 if arch == 89 else 6.0)) * num_sms
 	mode = "tn" if a_transpose else ("nt" if b_transpose else "nn")
 
-	candidates = [
-		("128_",    128, 128, 16, 384, 8, 128),
-		("128x64_", 128,  64, 16, 256, 4, 128),
-		("64x128_",  64, 128, 16, 256, 4, 128),
-		("",         64,  64,  8, 256, 8,  72),
-	]
+	candidates = (
+		([("128_", 128, 128, 128, 384, 8, 128, 2)] if can_fp8 else [])
+		+ ([("128_", 128, 128, 16, 384, 8, 128, 1)] if can_tc16 else [])
+		+ ([
+			("128_",    128, 128, 16, 384, 8, 128, 0),
+			("128x64_", 128,  64, 16, 256, 4, 128, 0),
+			("64x128_",  64, 128, 16, 256, 4, 128, 0),
+			("",         64,  64,  8, 256, 8,  72, 0),
+		] if can_fp32 else [])
+	)
 
 	if fused_linear_add or (ldc is not None and ldc != N):
 		split_candidates = (1,)
@@ -265,15 +271,13 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 
 	mn_bytes = max(1, M * N) * 4.0
 	best = None
-	for suffix, bm, bn, bk, threads, math_warps, regs_est in candidates:
-		if prequant_16 and use_tc:
-			if suffix != "128_":
-				continue
-		elif suffix and (M < 32 or N < 32) and (M < bm and N < bn):
+	for suffix, bm, bn, bk, threads, math_warps, regs_est, tc_mode in candidates:
+		if (not prequant_16) and suffix and (M < 32 or N < 32) and (M < bm and N < bn):
 			continue
-		use_tc_cand = bool(suffix == "128_" and use_tc)
-		use_hgemm = bool(use_tc_cand and (bf16_tc or (prequant_fp16 and not fused_linear_add)))
-		if use_hgemm:
+		is_fp8_cand = (tc_mode == 2)
+		use_tc_cand = (tc_mode > 0)
+		use_hgemm = bool(is_fp8_cand or (tc_mode == 1 and (bf16_tc or (prequant_fp16 and not fused_linear_add))))
+		if not is_fp8_cand and (use_hgemm or (fused_linear_add and bf16_tc)):
 			bk = 32
 		elif suffix and arch < 80 and not use_tc_cand:
 			bk = 8
@@ -299,14 +303,14 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 						if st_half >= 3:
 							residency_plans.append((ctas_per_sm, st_half, 1, cs_half + 256 + st_half * smem_ab))
 			elif use_tc_cand:
-				if use_hgemm:
-					smem_2s = 49152 if bf16_tc else 32768
+				if use_hgemm or (fused_linear_add and bf16_tc):
+					smem_2s = 49152 if (bf16_tc or is_fp8_cand) else 32768
 				else:
 					sa_u16 = (16 * (bm + 8)) if a_transpose else (bm * 24)
 					sb_u16 = (bn * 24) if b_transpose else (16 * (bn + 8))
 					smem_2s = 2 * (sa_u16 + sb_u16) * 2 + 64
 				ctas_lt80 = max(1, min(2, max_thds_sm // threads_eff, 65536 // (threads_eff * 128), smem_per_sm // (smem_2s + drv_smem)))
-				residency_plans = [(ctas_lt80, 3 if bf16_tc else 2, 0, smem_2s)]
+				residency_plans = [(ctas_lt80, 3 if (bf16_tc or is_fp8_cand) else 2, 0, smem_2s)]
 			else:
 				pad_a = 0 if a_transpose else 4
 				pad_b = 4 if b_transpose else 0
@@ -319,8 +323,9 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 			residency_plans = [(ctas_static, 2, 0, 0)]
 
 		wn_sz = 64 if suffix else 16
-		smem_k_bytes = (((bm + bn) + bm * (bn // 32) + bn * (bm // 64)) * 2.0) if use_tc_cand else (((bm + bn) + bm * (bn // wn_sz) + bn * (bm // 32)) * 4.0)
-		fmas_eff = 512.0 if use_tc_cand else fmas_per_sm
+		tc_eb = 1.0 if is_fp8_cand else 2.0
+		smem_k_bytes = (((bm + bn) + bm * (bn // 32) + bn * (bm // 64)) * tc_eb) if use_tc_cand else (((bm + bn) + bm * (bn // wn_sz) + bn * (bm // 32)) * 4.0)
+		fmas_eff = (1024.0 if is_fp8_cand else 512.0) if use_tc_cand else fmas_per_sm
 
 		for ctas_per_sm, num_stages, half_cs, smem_bytes in residency_plans:
 			wave_slots = num_sms * ctas_per_sm
@@ -338,7 +343,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 				k_pad = ((total_kt + split_k - 1) // split_k) * bk
 				k_sub = (K + split_k - 1) // split_k
 
-				eb = 2.0 if use_hgemm else 4.0
+				eb = 1.0 if is_fp8_cand else (2.0 if (use_hgemm or (fused_linear_add and bf16_tc)) else 4.0)
 				swz_base, hbm_ab = _select_l2_swizzle(
 					M, N, k_sub, bm, bn, l2_bytes,
 					max(1, wave_slots // split_k), bk * num_stages, elem_bytes=int(eb)
@@ -355,6 +360,23 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 				t_l2_main = (total_tiles * k_pad * (bm + bn) * eb) / l2_bw
 				t_hbm_main = (hbm_ab * split_k if split_k > 1 else hbm_ab) / hbm_bw
 
+				t_quant = 0.0
+				if is_fp8_cand:
+					ab_elems = M * K + N * K
+					in_eb = 2.0 if bf16_tc else 4.0
+					qa_w = (grid_m * total_kt + num_sms - 1) // num_sms
+					if bf16_tc or not prequant_fp16:
+						qb_w = (total_kt * grid_n + num_sms - 1) // num_sms
+						l2_fit = (ab_elems <= 0.75 * l2_bytes)
+						a_l2 = (M * K * in_eb <= 0.5 * l2_bytes)
+						q_hbm = ((N * K * in_eb) if a_l2 else (ab_elems * in_eb)) if l2_fit else (ab_elems * (in_eb + 1.0))
+						t_quant = max((qa_w + qb_w) * 3500.0, (ab_elems * (in_eb + 1.0)) / l2_bw, q_hbm / hbm_bw) + 7500.0
+						if l2_fit:
+							t_hbm_main = 0.0
+					else:
+						a_hbm = 0.0 if (M * K * 4.0 <= 0.5 * l2_bytes) else (M * K * 4.0)
+						t_quant = max(qa_w * 3500.0, (M * K * 5.0) / l2_bw, a_hbm / hbm_bw) + 3750.0
+				
 				cd_bytes = (2.0 if fused_linear_add else 1.0) * mn_bytes
 				if split_k == 1:
 					t_epi_mem = max((total_tiles * bm * bn * 4.0) / l2_bw, cd_bytes / hbm_bw)
@@ -384,7 +406,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 							+ 0.02 * (t_smem_main + t_l2_main)
 						)
 					else:
-						score = t_pro + max(t_math, t_smem_main, t_l2_main, t_hbm_main) + t_epi + t_splitk + 0.02 * (t_smem_main + t_l2_main)
+						score = t_quant + t_pro + max(t_math, t_smem_main, t_l2_main, t_hbm_main) + t_epi + t_splitk + 0.02 * (t_smem_main + t_l2_main)
 					sk_log2 = split_k.bit_length() - 1
 					swz_cfg = swz_base | (half_cs << 6) | (num_stages << 8) | (sk_log2 << 12) | (int(use_tc_cand) << 15)
 					gx, gy, gz = (min(total_tiles, wave_slots), 1, 1) if (arch >= 80 and not use_tc_cand) else (grid_n, grid_m, split_k)
