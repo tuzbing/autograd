@@ -228,7 +228,7 @@ def _select_l2_swizzle(M, N, K_sub, bm, bn, l2_bytes, wave_slots=1, k_win=64, el
 
 def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_info=1,
 	                     *, max_ws_splits=1, fused_linear_add=False, use_gemm="fp32", prequant_fp16=False, ldc=None,
-						 use_bf16=False, out_bf16=False):
+						 use_bf16=False, out_bf16=False, prequant_fp8=False):
 	if a_transpose and b_transpose:
 		raise ValueError("cuda_sgemm does not support TT layout")
 	if isinstance(device_info, tuple):
@@ -364,18 +364,21 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 				if is_fp8_cand:
 					ab_elems = M * K + N * K
 					in_eb = 2.0 if bf16_tc else 4.0
-					qa_w = (grid_m * total_kt + num_sms - 1) // num_sms
-					if bf16_tc or not prequant_fp16:
-						qb_w = (total_kt * grid_n + num_sms - 1) // num_sms
-						l2_fit = (ab_elems <= 0.75 * l2_bytes)
-						a_l2 = (M * K * in_eb <= 0.5 * l2_bytes)
-						q_hbm = ((N * K * in_eb) if a_l2 else (ab_elems * in_eb)) if l2_fit else (ab_elems * (in_eb + 1.0))
-						t_quant = max((qa_w + qb_w) * 3500.0, (ab_elems * (in_eb + 1.0)) / l2_bw, q_hbm / hbm_bw) + 7500.0
-						if l2_fit:
+					hbm_q_bw = (2.2 * num_sms) if arch == 89 else hbm_bw
+					qb_w = (total_kt * grid_n + num_sms - 1) // num_sms
+					t_qb = max(qb_w * 3500.0, (N * K * (in_eb + 1.02)) / l2_bw, (N * K * in_eb) / hbm_q_bw) + 12000.0
+					if prequant_fp8:
+						t_quant = t_qb
+						if ab_elems * 1.04 <= 0.75 * l2_bytes:
 							t_hbm_main = 0.0
 					else:
-						a_hbm = 0.0 if (M * K * 4.0 <= 0.5 * l2_bytes) else (M * K * 4.0)
-						t_quant = max(qa_w * 3500.0, (M * K * 5.0) / l2_bw, a_hbm / hbm_bw) + 3750.0
+						qa_w = (((M + 63) // 64) * total_kt + num_sms - 1) // num_sms
+						l2_fit = (M * K * in_eb <= 0.75 * l2_bytes) and (ab_elems * 1.04 <= 0.75 * l2_bytes)
+						a_hbm = 0.0 if l2_fit else (M * K * (in_eb + 1.04))
+						t_qa = max(qa_w * 1100.0, (M * K * (in_eb + 1.04)) / l2_bw, a_hbm / hbm_q_bw) + 12000.0
+						t_quant = t_qa + t_qb
+						if l2_fit:
+							t_hbm_main = 0.0
 				
 				cd_bytes = (2.0 if fused_linear_add else 1.0) * mn_bytes
 				if split_k == 1:
