@@ -626,7 +626,7 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 				dh_qb = (fp16_quant_bytes(N, C, (C >> 7) * align_up(N, 4), 1) + fp16_quant_bytes(H, C, (H >> 7) * (C >> 7), 1)) if (need_bwd_gu and fp8_mlp_ok) else 0
 				if need_bwd_gu:
 					fp8_dh = fp8_mlp_ok and (((xn_cap + dh_qb) <= work_cap_bwd) if (keep_xn and not (fp8_wgu and fuse_gu_swiglu) and wgu.requires_grad) else (dh_qb <= work_cap_bwd))
-					bwd_configs["dhidden"] = get_cuda_gemm_config(M=N, N=H, K=C, b_transpose=True, device_info=device_info, max_ws_splits=1, use_gemm=("fp8" if fp8_dh else "fp16"), use_bf16=True, out_bf16=True)
+					bwd_configs["dhidden"] = get_cuda_gemm_config(M=N, N=H, K=C, b_transpose=True, device_info=device_info, max_ws_splits=1, use_gemm=("fp8" if fp8_dh else "fp16"), use_bf16=True, out_bf16=2)
 				if need_dxn:
 					dxn_a_qb = fp16_quant_bytes(N, H2, (H2 >> 7) * align_up(N, 4), 1)
 					dxn_b_qb = fp16_quant_bytes(C, H2, (C >> 7) * (H2 >> 7), 1)

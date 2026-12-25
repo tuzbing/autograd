@@ -238,7 +238,7 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 	num_sms = max(1, int(num_sms))
 	bf16_tc = bool(use_bf16) and (arch >= 80)
 	can_tc16 = bf16_tc or ((use_gemm in ("fp16", "fp8")) and (arch >= 75))
-	can_fp8 = (use_gemm == "fp8") and (arch >= 89) and (not a_transpose) and ((N & 127) == 0) and ((K & 127) == 0) and (ldc is None or ldc == N)
+	can_fp8 = (use_gemm == "fp8") and (arch >= 89) and (not a_transpose) and ((int(out_bf16 or 0) & 2) == 0) and ((N & 127) == 0) and ((K & 127) == 0) and (ldc is None or ldc == N)
 	can_fp32 = (not bf16_tc) and (not prequant_fp16)
 	prequant_16 = bf16_tc or bool(prequant_fp16)
 	max_thds_sm = 1024 if arch == 75 else (1536 if arch in (86, 87, 89) else 2048)
@@ -373,12 +373,15 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 							t_hbm_main = 0.0
 					else:
 						qa_w = (((M + 63) // 64) * total_kt + num_sms - 1) // num_sms
-						l2_fit = (M * K * in_eb <= 0.75 * l2_bytes) and (ab_elems * 1.04 <= 0.75 * l2_bytes)
-						a_hbm = 0.0 if l2_fit else (M * K * (in_eb + 1.04))
-						t_qa = max(qa_w * 1100.0, (M * K * (in_eb + 1.04)) / l2_bw, a_hbm / hbm_q_bw) + 12000.0
+						l2_fit = (M * K * in_eb + ab_elems * 1.04 <= 0.82 * l2_bytes)
+						a_hbm = (M * K * in_eb) if l2_fit else (M * K * (in_eb + 1.04))
+						t_qa = max(qa_w * 1400.0, (M * K * (in_eb + 1.04)) / l2_bw, a_hbm / hbm_q_bw) + 14000.0
 						t_quant = t_qa + t_qb
-						if l2_fit:
-							t_hbm_main = 0.0
+						t_hbm_main = 0.0 if l2_fit else ((ab_elems * 1.04) / hbm_q_bw)
+					out_eb = 2.0 if (bf16_tc and ((int(out_bf16 or 0) & 1) or fused_linear_add)) else 4.0
+					cd_hbm = ((2.0 * out_eb) if fused_linear_add else out_eb) * max(1, M * N) / hbm_q_bw
+					if cd_hbm > t_math:
+						t_quant += min(2.0 * t_math, cd_hbm) - t_math
 				
 				cd_bytes = (2.0 if fused_linear_add else 1.0) * mn_bytes
 				if split_k == 1:
@@ -421,9 +424,9 @@ def get_cuda_gemm_config(M, N, K, a_transpose=False, b_transpose=False, device_i
 				if best is None or score < best[0]:
 					tc_tag = "tc_" if (use_tc_cand and suffix == "128_") else ""
 					if fused_linear_add:
-						kname = f"fused_linear_add_{tc_tag}{suffix}kernel" if suffix else "fused_linear_add_forward_kernel"
+						kname = "fused_linear_add_fp8_128_kernel" if is_fp8_cand else (f"fused_linear_add_{tc_tag}{suffix}kernel" if suffix else "fused_linear_add_forward_kernel")
 					elif use_hgemm:
-						kname = f"cuda_hgemm_{mode}_tc_128_kernel"
+						kname = "cuda_hgemm_fp8_128_kernel" if is_fp8_cand else f"cuda_hgemm_{mode}_tc_128_kernel"
 					else:
 						kname = f"cuda_sgemm_{mode}_{tc_tag}{suffix}kernel"
 					best = (score, dict(

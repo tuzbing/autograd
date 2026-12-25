@@ -1288,7 +1288,7 @@ class CudaBackend(Backend):
 			self.ctx.dispatch("rope_qk_inplace_kernel",
 				[dq.ptr.buffer_id, dqkv_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
 				[dq_bwd_off, dqkv_off, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
-				[B, H, T, proj_stride_u16, (4 if need_db else 3) | 8 | 16 | (32 if fuse_dqkv else 0)], (N + 7) // 8, 1, 1, 256)
+				[B, H, T, proj_stride_u16, (4 if need_db else 3) | 8 | 16 | (32 if fuse_dqkv else 0)], (N + 63) // 64 if fuse_dqkv else (N + 7) // 8, 1, 1, 256)
 
 			if need_db:
 				for idx, bias in enumerate((bq, bk, bv)):
@@ -1303,6 +1303,15 @@ class CudaBackend(Backend):
 							[C, vb, accum_b, 0, db_bf16, 0], (nw + 255) // 256, 1, 1, 256)
 
 			x_id, x_off = x.storage.ptr.buffer_id, x.storage.ptr.offset
+			if fuse_dqkv:
+				fa_ab = self._quant_fp8_ab(0, 0, wq.storage.ptr.buffer_id, wq.storage.ptr.offset, dqkv_id, dqkv_q_off, N, C, 3 * C, b_trans=True, b_gz=3)
+				self._dispatch_hgemm(scratch.gemm_configs["dx_norm_3c"], *fa_ab, dk.ptr.buffer_id, dk.ptr.offset, N, C, 3 * C, accum=0, out_bf16=0, is_bf16=True, is_fp8=True)
+				dx_bf16 = int(np.dtype(x.grad.storage.dtype) == np.dtype(np.uint16))
+				accum_x = int(x.op is not None or bool(accumulate)) | 2 | (dx_bf16 << 2)
+				self.ctx.dispatch("rmsnorm_backward_kernel",
+					[x_id, dk.ptr.buffer_id, 0, x.grad.storage.ptr.buffer_id, 0],
+					[x_off, dk.ptr.offset, 0, x.grad.storage.ptr.offset, 0],
+					[N, C, eps_bits, accum_x], (N + 3) // 4, 1, 1, 128)
 			if need_dw:
 				if has_fa_qkv or fp8_qkv:
 					self.ctx.dispatch("rmsnorm_forward_kernel",
@@ -1331,14 +1340,13 @@ class CudaBackend(Backend):
 								C, C, N, accum=accumulate, ldb=3 * C, out_bf16=w_bf16,
 								ws_id=dk.ptr.buffer_id, ws_off=dk.ptr.offset, is_bf16=True)
 
-			if x.requires_grad:
+			if x.requires_grad and not fuse_dqkv:
 				dxn_id, dxn_off = dq.ptr.buffer_id, dq.ptr.offset
 				if can_3c:
 					dx_conf = scratch.gemm_configs["dx_norm_3c"]
 					if dx_conf["bk"] == 128:
 						dxn_id, dxn_off = k.ptr.buffer_id, k.ptr.offset
-						fa_ab = (self._quant_fp8_ab(0, 0, wq.storage.ptr.buffer_id, wq.storage.ptr.offset, dqkv_id, dqkv_q_off, N, C, 3 * C, b_trans=True, b_gz=3)
-							if fuse_dqkv else self._quant_fp8_ab(dqkv_id, dqkv_off, wq.storage.ptr.buffer_id, wq.storage.ptr.offset, dq.ptr.buffer_id, dq.ptr.offset, N, C, 3 * C, b_trans=True, b_gz=3))
+						fa_ab = self._quant_fp8_ab(dqkv_id, dqkv_off, wq.storage.ptr.buffer_id, wq.storage.ptr.offset, dq.ptr.buffer_id, dq.ptr.offset, N, C, 3 * C, b_trans=True, b_gz=3)
 						self._dispatch_hgemm(dx_conf, *fa_ab, dxn_id, dxn_off, N, C, 3 * C, accum=0, out_bf16=0, is_bf16=True, is_fp8=True)
 					else:
 						self._dispatch_hgemm(dx_conf,
