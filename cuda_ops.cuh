@@ -1578,31 +1578,30 @@ __global__ __launch_bounds__(256, 2) void rope_qk_inplace_kernel(
         float* db_fp32           = reinterpret_cast<float*>(out_u8 + db_byte_off);
 #if __CUDA_ARCH__ >= 890
         if ((mode & 32u) != 0u) {
-            const uint32_t row_beg = blockIdx.x * 64u + warp_id * 8u;
-            if (row_beg >= N || C == 0u) return;
-            const uint32_t row_cnt = min(8u, N - row_beg);
+            const uint32_t row0 = blockIdx.x * 16u + warp_id * 2u;
+            if (row0 >= N || C == 0u) return;
+            const bool has_r1      = (row0 + 1u < N);
             const uint32_t m_str   = (N + 3u) & ~3u;
             const uint32_t h_pairs = H >> 1;
             uint8_t* dqkv_q        = out_u8 + db_byte_off + ((size_t(3u) * C * 4u + 63u) & ~size_t(63u));
             float* q_sfa           = reinterpret_cast<float*>(dqkv_q + ((size_t(N) * 3u * C + 15u) & ~size_t(15u)));
-            float c_rot[8], s_rot[8];
-            #pragma unroll
-            for (uint32_t r = 0u; r < 8u; ++r) {
-                if (r < row_cnt) {
-                    const uint32_t t = (row_beg + r) % T;
-                    c_rot[r] = __ldg(&cos_table[size_t(t) * 32u + lane]);
-                    s_rot[r] = -__ldg(&sin_table[size_t(t) * 32u + lane]);
-                }
-            }
+            const uint32_t t0      = row0 % T;
+            const uint32_t t1      = (t0 + 1u == T) ? 0u : (t0 + 1u);
+            const float cr0        = __ldg(&cos_table[size_t(t0) * 32u + lane]);
+            const float sr0        = -__ldg(&sin_table[size_t(t0) * 32u + lane]);
+            const float cr1        = has_r1 ? __ldg(&cos_table[size_t(t1) * 32u + lane]) : 0.f;
+            const float sr1        = has_r1 ? -__ldg(&sin_table[size_t(t1) * 32u + lane]) : 0.f;
             for (uint32_t qp = 0u; qp < h_pairs; ++qp) {
                 const size_t ho0 = size_t(qp * 2u) * 64u + lane, ho1 = ho0 + 64u;
                 float dbq00 = 0.f, dbq01 = 0.f, dbq10 = 0.f, dbq11 = 0.f;
                 float dbk00 = 0.f, dbk01 = 0.f, dbk10 = 0.f, dbk11 = 0.f;
                 float dbv00 = 0.f, dbv01 = 0.f, dbv10 = 0.f, dbv11 = 0.f;
-                for (uint32_t r = 0u; r < row_cnt; ++r) {
-                    const uint32_t row  = row_beg + r;
+                #pragma unroll
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    if (r == 1u && !has_r1) continue;
+                    const uint32_t row  = row0 + r;
                     const size_t base0  = size_t(row) * C + ho0, base1 = base0 + 64u;
-                    const float cr      = c_rot[r], sr = s_rot[r];
+                    const float cr      = (r == 0u) ? cr0 : cr1, sr = (r == 0u) ? sr0 : sr1;
                     const float q00 = dq_bf16 ? bf16_to_float(__ldg(&dq16_ptr[base0])) : __ldg(&dq_ptr[base0]);
                     const float q01 = dq_bf16 ? bf16_to_float(__ldg(&dq16_ptr[base0 + 32u])) : __ldg(&dq_ptr[base0 + 32u]);
                     const float q10 = dq_bf16 ? bf16_to_float(__ldg(&dq16_ptr[base1])) : __ldg(&dq_ptr[base1]);

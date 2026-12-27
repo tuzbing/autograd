@@ -97,6 +97,7 @@ class CudaContext {
                 {"cuda_hgemm_nt_tc_128_kernel",               (const void*)&cuda_hgemm_nt_tc_128_kernel},
                 {"cuda_hgemm_tn_tc_128_kernel",               (const void*)&cuda_hgemm_tn_tc_128_kernel},
                 {"cuda_hgemm_fp8_128_kernel",                 (const void*)&cuda_hgemm_fp8_128_kernel},
+                {"cuda_hgemm_dhidden_fp8_128_kernel",         (const void*)&cuda_hgemm_dhidden_fp8_128_kernel},
                 {"fused_linear_add_fp8_128_kernel",           (const void*)&fused_linear_add_fp8_128_kernel},
 	            {"cuda_sgemm_nn_128_kernel",                  (const void*)&cuda_sgemm_nn_128_kernel},
 	            {"cuda_sgemm_nt_128_kernel",                  (const void*)&cuda_sgemm_nt_128_kernel},

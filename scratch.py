@@ -628,19 +628,25 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 					fp8_dh = fp8_mlp_ok and (((xn_cap + dh_qb) <= work_cap_bwd) if (keep_xn and not (fp8_wgu and fuse_gu_swiglu) and wgu.requires_grad) else (dh_qb <= work_cap_bwd))
 					bwd_configs["dhidden"] = get_cuda_gemm_config(M=N, N=H, K=C, b_transpose=True, device_info=device_info, max_ws_splits=1, use_gemm=("fp8" if fp8_dh else "fp16"), use_bf16=True, out_bf16=2)
 				if need_dxn:
-					dxn_a_qb = fp16_quant_bytes(N, H2, (H2 >> 7) * align_up(N, 4), 1)
-					dxn_b_qb = fp16_quant_bytes(C, H2, (C >> 7) * (H2 >> 7), 1)
+					dxn_a_qb = align_up(fp16_quant_bytes(N, H2, (H2 >> 7) * align_up(N, 4), 1), 64)
+					dxn_b_qb = align_up(fp16_quant_bytes(C, H2, (C >> 7) * (H2 >> 7), 1), 64)
 					dxn_qb = dxn_a_qb + dxn_b_qb
-					dgu_q_base = max(xn_bytes, align_up(dxn_b_qb, 64), align_up(dh_qb, 64) if (need_bwd_gu and bwd_configs["dhidden"]["bk"] == 128) else 0)
+					dgu_q_base = max(dxn_b_qb, align_up(dh_qb, 64) if (need_bwd_gu and bwd_configs["dhidden"]["bk"] == 128) else 0)
+					dxn_chunk = N if (dgu_q_base + dxn_a_qb + xn_bytes <= work_cap_bwd) else min(N, 4864)
+					inv_b = align_up(dxn_chunk * 4, 64) if (dxn_chunk < N and len(inputs) == 4 and inputs[1] is not None and inputs[1].requires_grad) else 0
+					fuse_need = dgu_q_base + dxn_a_qb + align_up(dxn_chunk * C * 2, 64) + inv_b
 					fuse_cap = work_bytes - fa_stats_bytes
-					fuse_dgu = (need_bwd_gu and fp8_mlp_ok and (N * H2 * 2 >= N * C * 4) and dwgu_need == 0
+					fuse_dgu = (need_bwd_gu and fp8_mlp_ok and dwgu_need == 0
 						and not (keep_xn and not (fp8_wgu and fuse_gu_swiglu) and wgu.requires_grad)
-						and (dgu_q_base + align_up(dxn_a_qb, 64) <= fuse_cap))
+						and (fuse_need <= fuse_cap))
 					if fuse_dgu:
-						hid_need = max(hid_need, align_up((xn_bytes if recompute_fla else 0) + dgu_q_base + align_up(dxn_a_qb, 64), 64))
+						hid_need = max(hid_need, align_up((xn_bytes if recompute_fla else 0) + fuse_need, 64))
 						work_cap_bwd = hid_need - (xn_bytes if recompute_fla else 0)
-					fp8_dxn = fuse_dgu or (fp8_mlp_ok and (dxn_qb <= work_cap_bwd) and (N * H2 * 2 >= N * C * 4))
-					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N, N=C, K=H2, b_transpose=True, device_info=device_info, use_gemm=("fp8" if fp8_dxn else "fp16"), use_bf16=True, prequant_fp8=fuse_dgu)
+					fp8_dxn = fuse_dgu or (fp8_mlp_ok and (dxn_qb <= work_cap_bwd) and (N * H2 * 2 >= N * C * 2))
+					bwd_configs["dx_norm"] = get_cuda_gemm_config(M=N, N=C, K=H2, b_transpose=True, device_info=device_info, use_gemm=("fp8" if fp8_dxn else "fp16"), use_bf16=True, out_bf16=fp8_dxn, prequant_fp8=fuse_dgu)
+					if fuse_dgu and dxn_chunk < N:
+						for mr in sorted({min(dxn_chunk, N - r0) for r0 in range(0, N, dxn_chunk)}):
+							bwd_configs[("dx_norm", mr)] = get_cuda_gemm_config(M=mr, N=C, K=H2, b_transpose=True, device_info=device_info, use_gemm="fp8", use_bf16=True, out_bf16=True, prequant_fp8=True)
 				if hid_need != hid_bytes:
 					bwd_slots[1] = ('hidden', (hid_need // 4,), np.float32)
 				if fa_stats_bytes > 0 and (C // fla_node.inputs[1].op.op.n_head) == 64:
@@ -846,7 +852,7 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 						fa_dx_qb = (fp16_quant_bytes(3 * N_tok, C, 3 * (C >> 7) * align_up(N_tok, 4), 1) + fp16_quant_bytes(3 * C, C, 3 * (C >> 7) * (C >> 7), 1)) if (use_fp8_gemm and bf16_fa and (C & 127) == 0) else 0
 						fuse_dqkv = bool(fa_dx_qb and (align_up(N_tok * 3 * C * 2, 16) + align_up(3 * C * 4, 64) + align_up(fa_dx_qb, 64) <= bwd.slots["dq"][0] + align_up(N_tok * C * 2, 64)))
 						fa_dx_fp8 = fuse_dqkv or bool(fa_dx_qb and fa_dx_qb <= (bwd.slots["dv"][0] + nbytes_of(*bwd.slots["dv"][1:]) - bwd.slots["dq"][0]))
-						bwd_configs["dx_norm_3c"] = get_cuda_gemm_config(M=N_tok, N=C, K=3 * C, b_transpose=True, device_info=device_info, use_gemm=("fp8" if fa_dx_fp8 else tc16_gemm), prequant_fp16=tc_fa_bwd, use_bf16=bf16_fa, prequant_fp8=fuse_dqkv)
+						bwd_configs["dx_norm_3c"] = get_cuda_gemm_config(M=N_tok, N=C, K=3 * C, b_transpose=True, device_info=device_info, use_gemm=("fp8" if fa_dx_fp8 else tc16_gemm), prequant_fp16=tc_fa_bwd, use_bf16=bf16_fa, out_bf16=fuse_dqkv, prequant_fp8=fuse_dqkv)
 				bwd.gemm_configs = bwd_configs
 		else:
 			fwd = pack_slots([
