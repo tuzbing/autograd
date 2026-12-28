@@ -355,9 +355,13 @@ def main():
                 buffer_size=min(args.buffer_size, 4),
             )
             eval_steps = max(1, args.eval_tokens // (B * T))
-            for _ in range(eval_steps):
+            for eval_i in range(eval_steps):
+                if eval_i == 0 or (eval_i + 1) % 8 == 0 or eval_i + 1 == eval_steps:
+                    print(f"[EVAL] Prefetching validation batch {eval_i + 1}/{eval_steps}...", flush=True)
                 x_v, y_v, _ = next(val_loader)
                 val_batches.append((x_v, y_v))
+            val_loader.close()
+            del val_loader
         total_nats = 0.0
         total_bytes = 0
 

@@ -273,52 +273,69 @@ def iter_document_pieces(
                     wanted_cols.append(text_column)
                 if not wanted_cols:
                     raise KeyError(f"Could not find supported text columns in {filepath}: {pf.schema.names}")
-                for record_batch in pf.iter_batches(batch_size=parquet_batch_size, columns=wanted_cols):
-                    rows_done += record_batch.num_rows
-                    skip_resume = (
-                        start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg
-                    )
-                    if ds_name == "Telco-Common-Corpus" and "collection" in record_batch.schema.names:
-                        keep_rows = [i for i, v in enumerate(record_batch.column("collection").to_pylist()) if v == "IETF-RFCs"]
-                        if not keep_rows:
-                            batch_idx += 1
+                for rg_i in range(pf.num_row_groups):
+                    rg_rows = pf.metadata.row_group(rg_i).num_rows
+                    if ds_name == "Telco-Common-Corpus" and "collection" in schema_names:
+                        if "IETF-RFCs" not in pf.read_row_group(rg_i, columns=["collection"]).column(0).to_pylist():
+                            rows_done += rg_rows
+                            batch_idx += (rg_rows + parquet_batch_size - 1) // parquet_batch_size
                             continue
-                        record_batch = record_batch.take(keep_rows)
-                    elif ds_name == "olympiad-books-open-source" and "book_key" in record_batch.schema.names:
-                        keep_rows = [i for i, v in enumerate(record_batch.column("book_key").to_pylist()) if v in ("napkin", "openlogic")]
-                        if not keep_rows:
-                            batch_idx += 1
+                    elif ds_name == "olympiad-books-open-source" and "book_key" in schema_names:
+                        if not any(v in ("napkin", "openlogic") for v in pf.read_row_group(rg_i, columns=["book_key"]).column(0).to_pylist()):
+                            rows_done += rg_rows
+                            batch_idx += (rg_rows + parquet_batch_size - 1) // parquet_batch_size
                             continue
-                        record_batch = record_batch.take(keep_rows)
-                    elif ds_name == "OpenThoughts-114k" and "domain" in record_batch.schema.names:
-                        keep_rows = [i for i, v in enumerate(record_batch.column("domain").to_pylist()) if str(v or "").strip().lower() not in ("math", "code")]
-                        if not keep_rows:
-                            batch_idx += 1
+                    elif ds_name == "OpenThoughts-114k" and "domain" in schema_names:
+                        if not any(str(v or "").strip().lower() not in ("math", "code") for v in pf.read_row_group(rg_i, columns=["domain"]).column(0).to_pylist()):
+                            rows_done += rg_rows
+                            batch_idx += (rg_rows + parquet_batch_size - 1) // parquet_batch_size
                             continue
-                        record_batch = record_batch.take(keep_rows)
-                    pieces = []
-                    for row_obj in record_batch.to_pylist():
-                        text = _extract_record_text(row_obj, ds_name, text_column)
-                        if not text:
-                            continue
-                        take = (not use_row_split) or (
-                            ((kept_idx & 63) == 0) if split in ("val", "test") else ((kept_idx & 63) != 0)
+                    for record_batch in pf.iter_batches(batch_size=parquet_batch_size, row_groups=[rg_i], columns=wanted_cols):
+                        rows_done += record_batch.num_rows
+                        skip_resume = (
+                            start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg
                         )
-                        kept_idx += 1
-                        if not take or skip_resume:
-                            continue
-                        sub_texts = _split_long_text(str(text), max_chars=max_chars_per_piece)
-                        for idx, sub in enumerate(sub_texts):
-                            pieces.append((sub, idx == 0))
-                    if pieces:
-                        yielded_in_epoch = True
-                        yield pieces, {
-                            "epoch": epoch,
-                            "pq_idx": file_idx,
-                            "rg_idx": batch_idx,
-                            "progress": calc_progress(epoch, file_idx, rows_done / total_rows),
-                        }
-                    batch_idx += 1
+                        if ds_name == "Telco-Common-Corpus" and "collection" in record_batch.schema.names:
+                            keep_rows = [i for i, v in enumerate(record_batch.column("collection").to_pylist()) if v == "IETF-RFCs"]
+                            if not keep_rows:
+                                batch_idx += 1
+                                continue
+                            record_batch = record_batch.take(keep_rows)
+                        elif ds_name == "olympiad-books-open-source" and "book_key" in record_batch.schema.names:
+                            keep_rows = [i for i, v in enumerate(record_batch.column("book_key").to_pylist()) if v in ("napkin", "openlogic")]
+                            if not keep_rows:
+                                batch_idx += 1
+                                continue
+                            record_batch = record_batch.take(keep_rows)
+                        elif ds_name == "OpenThoughts-114k" and "domain" in record_batch.schema.names:
+                            keep_rows = [i for i, v in enumerate(record_batch.column("domain").to_pylist()) if str(v or "").strip().lower() not in ("math", "code")]
+                            if not keep_rows:
+                                batch_idx += 1
+                                continue
+                            record_batch = record_batch.take(keep_rows)
+                        pieces = []
+                        for row_obj in record_batch.to_pylist():
+                            text = _extract_record_text(row_obj, ds_name, text_column)
+                            if not text:
+                                continue
+                            take = (not use_row_split) or (
+                                ((kept_idx & 63) == 0) if split in ("val", "test") else ((kept_idx & 63) != 0)
+                            )
+                            kept_idx += 1
+                            if not take or skip_resume:
+                                continue
+                            sub_texts = _split_long_text(str(text), max_chars=max_chars_per_piece)
+                            for idx, sub in enumerate(sub_texts):
+                                pieces.append((sub, idx == 0))
+                        if pieces:
+                            yielded_in_epoch = True
+                            yield pieces, {
+                                "epoch": epoch,
+                                "pq_idx": file_idx,
+                                "rg_idx": batch_idx,
+                                "progress": calc_progress(epoch, file_idx, rows_done / total_rows),
+                            }
+                        batch_idx += 1
 
             elif filepath.name.lower().endswith((".jsonl", ".ndjson", ".json.gz", ".jsonl.gz")):
                 is_gz = filepath.name.lower().endswith(".gz")
@@ -351,7 +368,7 @@ def iter_document_pieces(
                         sub_texts = _split_long_text(str(text), max_chars=max_chars_per_piece)
                         for idx, sub in enumerate(sub_texts):
                             pieces.append((sub, idx == 0))
-                        if len(pieces) >= parquet_batch_size:
+                        if len(pieces) >= (16 if split == "train" else 4):
                             if not (start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg):
                                 yielded_in_epoch = True
                                 yield pieces, {
@@ -581,7 +598,9 @@ def universal_bestfit_dataloader(
                     position += remaining
 
         st_out = src_states[last_src].copy()
-        st_out["progress"] = max_progress
+        st_out["progress"] = float(
+            sum(weights[i] * (1.0 if eof_flags[i] else float(src_states[i].get("progress", 0.0))) for i in range(num_sources))
+        )
         st_out["sources"] = [s.copy() for s in src_states]
         x = row_buffer[:, :-1].copy()
         y = row_buffer[:, 1:].copy()
