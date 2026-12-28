@@ -136,7 +136,7 @@ def parse_args():
     p.add_argument("--final-lr-frac", type=float, default=0.05)
 
     # Dataloader tuning
-    p.add_argument("--parquet-batch-size", type=int, default=16)
+    p.add_argument("--parquet-batch-size", type=int, default=128)
     p.add_argument("--buffer-size", type=int, default=256)
 
     # Eval & checkpointing
@@ -340,23 +340,28 @@ def main():
     def get_weight_decay(progress):
         return args.weight_decay * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
 
+    val_batches = []
+
     def evaluate_bpb():
-        val_loader = universal_bestfit_dataloader(
-            data_spec=val_spec,
-            tokenizer=tokenizer,
-            batch_size=B,
-            sequence_len=T,
-            split="val",
-            text_column=args.text_column,
-            parquet_batch_size=args.parquet_batch_size,
-            buffer_size=args.buffer_size,
-        )
-        eval_steps = max(1, args.eval_tokens // (B * T))
+        if not val_batches:
+            val_loader = universal_bestfit_dataloader(
+                data_spec=val_spec,
+                tokenizer=tokenizer,
+                batch_size=B,
+                sequence_len=T,
+                split="val",
+                text_column=args.text_column,
+                parquet_batch_size=args.parquet_batch_size,
+                buffer_size=min(args.buffer_size, 4),
+            )
+            eval_steps = max(1, args.eval_tokens // (B * T))
+            for _ in range(eval_steps):
+                x_v, y_v, _ = next(val_loader)
+                val_batches.append((x_v, y_v))
         total_nats = 0.0
         total_bytes = 0
 
-        for _ in range(eval_steps):
-            x_val, y_val, _ = next(val_loader)
+        for x_val, y_val in val_batches:
             byte_counts = tokenizer.token_bytes[y_val]
             masked_targets = y_val.copy()
             masked_targets[byte_counts <= 0] = -1
@@ -414,7 +419,7 @@ def main():
             if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
                 val_bpb = evaluate_bpb()
                 min_val_bpb = min(min_val_bpb, val_bpb)
-                print(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
+                print(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}", flush=True)
                 wandb_run.log({
                     "step": step,
                     "total_training_flops": flops_so_far,
@@ -496,7 +501,8 @@ def main():
                 f"loss: {debiased_loss:.6f}{norm_str} | lrm: {lrm:.2f} | "
                 f"dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | "
                 f"bf16_mfu: {mfu:.2f} | epoch: {epoch_info} | "
-                f"total time: {total_training_time / 60:.2f}m{eta_str}"
+                f"total time: {total_training_time / 60:.2f}m{eta_str}",
+                flush=True,
             )
 
             if step % 50 == 0:

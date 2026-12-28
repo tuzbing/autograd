@@ -42,16 +42,10 @@ ROW_SPLIT_DATASETS = {
     "libretexts_filtered",
     "olympiad-books-open-source",
     "proofwiki-math",
-    "stackv2_edu_filtered",
-    "caselaw_access_project_filtered",
-    "Telco-Common-Corpus",
     "gsm8k",
     "hendrycks_math",
     "OpenMathReasoning",
-    "OpenCodeReasoning",
-    "OpenThoughts-114k",
     "natural_reasoning",
-    "dolmino-mix-1124",
 }
 
 def _discover_files(root_path):
@@ -284,13 +278,31 @@ def iter_document_pieces(
                     skip_resume = (
                         start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg
                     )
+                    if ds_name == "Telco-Common-Corpus" and "collection" in record_batch.schema.names:
+                        keep_rows = [i for i, v in enumerate(record_batch.column("collection").to_pylist()) if v == "IETF-RFCs"]
+                        if not keep_rows:
+                            batch_idx += 1
+                            continue
+                        record_batch = record_batch.take(keep_rows)
+                    elif ds_name == "olympiad-books-open-source" and "book_key" in record_batch.schema.names:
+                        keep_rows = [i for i, v in enumerate(record_batch.column("book_key").to_pylist()) if v in ("napkin", "openlogic")]
+                        if not keep_rows:
+                            batch_idx += 1
+                            continue
+                        record_batch = record_batch.take(keep_rows)
+                    elif ds_name == "OpenThoughts-114k" and "domain" in record_batch.schema.names:
+                        keep_rows = [i for i, v in enumerate(record_batch.column("domain").to_pylist()) if str(v or "").strip().lower() not in ("math", "code")]
+                        if not keep_rows:
+                            batch_idx += 1
+                            continue
+                        record_batch = record_batch.take(keep_rows)
                     pieces = []
                     for row_obj in record_batch.to_pylist():
                         text = _extract_record_text(row_obj, ds_name, text_column)
                         if not text:
                             continue
                         take = (not use_row_split) or (
-                            ((kept_idx & 63) == 63) if split in ("val", "test") else ((kept_idx & 63) != 63)
+                            ((kept_idx & 63) == 0) if split in ("val", "test") else ((kept_idx & 63) != 0)
                         )
                         kept_idx += 1
                         if not take or skip_resume:
@@ -318,12 +330,20 @@ def iter_document_pieces(
                         line = line.strip()
                         if not line:
                             continue
+                        if ds_name == "caselaw_access_project_filtered" and len(line) < 32768:
+                            continue
+                        if ds_name == "dolmino-mix-1124" and len(line) < 256:
+                            continue
+                        if ds_name == "stackv2_edu_filtered" and b'"int_score"' in line and not any(
+                            tag in line for tag in (b'"int_score":4', b'"int_score":5', b'"int_score": 4', b'"int_score": 5')
+                        ):
+                            continue
                         obj = json.loads(line)
                         text = _extract_record_text(obj, ds_name, text_column)
                         if not text:
                             continue
                         take = (not use_row_split) or (
-                            ((kept_idx & 63) == 63) if split in ("val", "test") else ((kept_idx & 63) != 63)
+                            ((kept_idx & 63) == 0) if split in ("val", "test") else ((kept_idx & 63) != 0)
                         )
                         kept_idx += 1
                         if not take:
@@ -494,6 +514,7 @@ def universal_bestfit_dataloader(
         fq.pop()
         return row
 
+    eff_buf = buffer_size if split == "train" else min(buffer_size, 4)
     active_weights = weights.copy()
     last_src = 0
     while True:
@@ -506,19 +527,19 @@ def universal_bestfit_dataloader(
                 src_idx = 0 if num_sources == 1 else int(rng.choice(num_sources, p=probs))
                 fq = full_queues[src_idx]
                 db = doc_buffers[src_idx]
-                while not eof_flags[src_idx] and len(fq) < buffer_size and len(db) < buffer_size:
+                while not eof_flags[src_idx] and len(fq) < eff_buf and len(db) < eff_buf:
                     refill(src_idx)
                 if fq or db:
                     break
                 active_weights[src_idx] = 0.0
             last_src = src_idx
-            if fq and (eof_flags[src_idx] or len(db) < buffer_size):
+            if fq and (eof_flags[src_idx] or len(db) < eff_buf):
                 row_buffer[row_idx, :] = pop_full_row(src_idx)
                 continue
 
             position = 0
             while position < row_capacity:
-                while not eof_flags[src_idx] and len(db) < buffer_size and not fq:
+                while not eof_flags[src_idx] and len(db) < eff_buf and not fq:
                     refill(src_idx)
 
                 if position == 0 and fq:
