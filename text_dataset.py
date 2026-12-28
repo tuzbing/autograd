@@ -15,6 +15,44 @@ import pyarrow.parquet as pq
 import gzip
 TEXT_COLUMN_CANDIDATES = ("text", "article", "content", "markdown", "body", "code")
 SUPPORTED_EXTS = (".parquet", ".json.gz", ".jsonl.gz", ".jsonl", ".ndjson", ".txt")
+DEFAULT_DATASET_WEIGHTS = {
+    "project_gutenberg_filtered": 0.16,
+    "cnn_dailymail": 0.06,
+    "libretexts_filtered": 0.14,
+    "olympiad-books-open-source": 0.01,
+    "proofwiki-math": 0.02,
+    "philpapers-2023-10-28": 0.05,
+    "stanford-encyclopedia-philosophy": 0.02,
+    "stackv2_edu_filtered": 0.15,
+    "python_enhancement_proposals_filtered": 0.01,
+    "public_domain_review_filtered": 0.005,
+    "us-crs-research-papers": 0.025,
+    "caselaw_access_project_filtered": 0.04,
+    "arxiv_papers_filtered": 0.06,
+    "Telco-Common-Corpus": 0.02,
+    "gsm8k": 0.01,
+    "hendrycks_math": 0.01,
+    "OpenMathReasoning": 0.08,
+    "OpenCodeReasoning": 0.05,
+    "OpenThoughts-114k": 0.02,
+    "natural_reasoning": 0.04,
+    "dolmino-mix-1124": 0.02,
+}
+ROW_SPLIT_DATASETS = {
+    "libretexts_filtered",
+    "olympiad-books-open-source",
+    "proofwiki-math",
+    "stackv2_edu_filtered",
+    "caselaw_access_project_filtered",
+    "Telco-Common-Corpus",
+    "gsm8k",
+    "hendrycks_math",
+    "OpenMathReasoning",
+    "OpenCodeReasoning",
+    "OpenThoughts-114k",
+    "natural_reasoning",
+    "dolmino-mix-1124",
+}
 
 def _discover_files(root_path):
     root = Path(root_path).expanduser().resolve()
@@ -40,7 +78,11 @@ def resolve_split_files(root_path, split):
     Prefer explicit filename split prefixes (train / validation|val|dev / test).
     Fallback to nanochat convention (all-but-last = train, last = val) for unsplit shards.
     """
-    files = _discover_files(root_path)
+    root = Path(root_path).expanduser().resolve()
+    files = _discover_files(root)
+    if root.name in ROW_SPLIT_DATASETS:
+        non_test = [p for p in files if not p.stem.lower().startswith(("test-", "test_", "test."))]
+        return non_test or files
 
     def match_prefix(prefixes):
         matched = []
@@ -61,7 +103,7 @@ def resolve_split_files(root_path, split):
     val_files = match_prefix(("validation", "val", "valid", "dev"))
     test_files = match_prefix(("test",))
 
-    has_explicit_splits = bool(train_files or val_files or test_files)
+    has_explicit_splits = bool(train_files and (val_files or test_files))
     if has_explicit_splits:
         if split == "train":
             if not train_files:
@@ -112,18 +154,75 @@ def _split_long_text(text, max_chars=32768):
         start = end
     return chunks
 
+def _extract_record_text(obj, ds_name, preferred_col=None):
+    if ds_name == "olympiad-books-open-source":
+        return obj.get("text") if obj.get("book_key") in ("napkin", "openlogic") else None
+    if ds_name == "proofwiki-math":
+        prob, sol = obj.get("problem"), obj.get("solution")
+        if not prob or not sol:
+            return None
+        title = obj.get("title") or ""
+        return f"{title}\n\nTheorem:\n{prob}\n\nProof:\n{sol}".strip()
+    if ds_name == "Telco-Common-Corpus":
+        return obj.get("text") if obj.get("collection") == "IETF-RFCs" else None
+    if ds_name == "libretexts_filtered":
+        meta_s = str(obj.get("metadata") or "").lower()
+        if "workforce.libretexts.org" in meta_s or "med.libretexts.org" in meta_s:
+            return None
+        return obj.get("text")
+    if ds_name == "stackv2_edu_filtered":
+        score = obj.get("int_score")
+        if score is not None and int(score) < 4:
+            return None
+        meta = obj.get("metadata")
+        ext = str(meta.get("extension", "") if isinstance(meta, dict) else "").lstrip(".").lower()
+        if ext and ext not in ("py", "c", "cpp", "cc", "cxx", "h", "hpp", "rs"):
+            return None
+        return obj.get("text")
+    if ds_name == "caselaw_access_project_filtered":
+        txt = obj.get("text")
+        return txt if (txt and len(txt) >= 32768) else None
+    if ds_name == "gsm8k":
+        q, a = obj.get("question"), obj.get("answer")
+        return f"Question:\n{q}\n\nReasoning:\n{a}" if (q and a) else None
+    if ds_name == "hendrycks_math":
+        p, s = obj.get("problem"), obj.get("solution")
+        return f"Problem:\n{p}\n\nSolution:\n{s}" if (p and s) else None
+    if ds_name == "OpenMathReasoning":
+        if str(obj.get("pass_rate_72b_tir") or "").strip() in ("0", "0.0"):
+            return None
+        p, s = obj.get("problem"), obj.get("generated_solution")
+        return f"Problem:\n{p}\n\n{s}" if (p and s) else None
+    if ds_name == "OpenCodeReasoning":
+        inp, out = obj.get("input"), obj.get("output")
+        return f"Problem:\n{inp}\n\n{out}" if (inp and out) else None
+    if ds_name == "OpenThoughts-114k":
+        if str(obj.get("domain") or "").strip().lower() in ("math", "code"):
+            return None
+        p = obj.get("problem")
+        r = obj.get("deepseek_reasoning") or ""
+        s = obj.get("deepseek_solution") or ""
+        return f"Problem:\n{p}\n\nReasoning:\n{r}\n\nSolution:\n{s}".strip() if (p and (r or s)) else None
+    if ds_name == "natural_reasoning":
+        q = obj.get("question")
+        ref = str(obj.get("reference_answer") or "").strip()
+        if not q or len(ref) < 32:
+            return None
+        resps = obj.get("responses")
+        ans = resps[0].get("response") if (isinstance(resps, list) and resps and isinstance(resps[0], dict)) else None
+        return f"Question:\n{q}\n\nReasoning:\n{ans or ref}"
+    if ds_name == "dolmino-mix-1124":
+        if "gsm8k" in str(obj.get("id") or "").lower():
+            return None
+        txt = obj.get("text")
+        return txt if (txt and len(txt) >= 256) else None
 
-def _pick_parquet_text_col(schema_names, preferred_col=None):
-    if preferred_col and preferred_col in schema_names:
-        return preferred_col
-    for candidate in TEXT_COLUMN_CANDIDATES:
-        if candidate in schema_names:
-            return candidate
-    raise KeyError(
-        f"Could not find text column in Parquet schema {schema_names}; "
-        f"pass --text-column explicitly."
-    )
-
+    if preferred_col and obj.get(preferred_col):
+        return str(obj[preferred_col])
+    for c in TEXT_COLUMN_CANDIDATES:
+        if obj.get(c):
+            return str(obj[c])
+    return None
 
 def iter_document_pieces(
     data_dir,
@@ -138,8 +237,13 @@ def iter_document_pieces(
     Yields batches of (text_piece, is_doc_start) tuples plus progress state.
     Uses pyarrow iter_batches() so giant PG-19 row groups never blow up RAM.
     """
-    files = resolve_split_files(data_dir, split)
+    root = Path(data_dir).expanduser().resolve()
+    ds_name = root.name
+    files = resolve_split_files(root, split)
     num_files = len(files)
+    use_row_split = (ds_name in ROW_SPLIT_DATASETS) or (
+        num_files == 1 and files == resolve_split_files(root, "val" if split == "train" else "train")
+    )
     epoch = int(start_state["epoch"]) if start_state else 1
     start_pq = int(start_state["pq_idx"]) if start_state else 0
     start_rg = int(start_state["rg_idx"]) if start_state else 0
@@ -149,6 +253,8 @@ def iter_document_pieces(
         return ((ep - 1) + ep_prog) / max_epochs if max_epochs else ep_prog
 
     while max_epochs is None or epoch <= max_epochs:
+        yielded_in_epoch = False
+        kept_idx = 0
         for file_idx, filepath in enumerate(files):
             if start_state and epoch == start_state["epoch"] and file_idx < start_pq:
                 continue
@@ -159,55 +265,75 @@ def iter_document_pieces(
                 pf = pq.ParquetFile(filepath)
                 total_rows = max(1, pf.metadata.num_rows)
                 rows_done = 0
-                col = _pick_parquet_text_col(pf.schema.names, text_column)
-                for record_batch in pf.iter_batches(batch_size=parquet_batch_size, columns=[col],):
+                schema_names = set(pf.schema.names)
+                wanted_cols = [
+                    c for c in (
+                        "text", "article", "content", "markdown", "body", "code",
+                        "book_key", "title", "problem", "solution", "collection",
+                        "question", "answer", "generated_solution", "pass_rate_72b_tir",
+                        "input", "output", "deepseek_reasoning", "deepseek_solution", "domain",
+                    )
+                    if c in schema_names
+                ]
+                if text_column and text_column in schema_names and text_column not in wanted_cols:
+                    wanted_cols.append(text_column)
+                if not wanted_cols:
+                    raise KeyError(f"Could not find supported text columns in {filepath}: {pf.schema.names}")
+                for record_batch in pf.iter_batches(batch_size=parquet_batch_size, columns=wanted_cols):
                     rows_done += record_batch.num_rows
-                    if (start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg):
-                        batch_idx += 1
-                        continue 
+                    skip_resume = (
+                        start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg
+                    )
                     pieces = []
-                    for text in record_batch.column(0).to_pylist():
+                    for row_obj in record_batch.to_pylist():
+                        text = _extract_record_text(row_obj, ds_name, text_column)
                         if not text:
                             continue
-                        sub_texts = _split_long_text(text, max_chars=max_chars_per_piece)
+                        take = (not use_row_split) or (
+                            ((kept_idx & 63) == 63) if split in ("val", "test") else ((kept_idx & 63) != 63)
+                        )
+                        kept_idx += 1
+                        if not take or skip_resume:
+                            continue
+                        sub_texts = _split_long_text(str(text), max_chars=max_chars_per_piece)
                         for idx, sub in enumerate(sub_texts):
                             pieces.append((sub, idx == 0))
                     if pieces:
-                        yield pieces, {"epoch": epoch, "pq_idx": file_idx, "rg_idx": batch_idx, 
-                                       "progress": calc_progress(epoch, file_idx, rows_done / total_rows)}
+                        yielded_in_epoch = True
+                        yield pieces, {
+                            "epoch": epoch,
+                            "pq_idx": file_idx,
+                            "rg_idx": batch_idx,
+                            "progress": calc_progress(epoch, file_idx, rows_done / total_rows),
+                        }
                     batch_idx += 1
 
             elif filepath.name.lower().endswith((".jsonl", ".ndjson", ".json.gz", ".jsonl.gz")):
                 is_gz = filepath.name.lower().endswith(".gz")
                 fsize = max(1, filepath.stat().st_size)
-                single_unsplit = (num_files == 1) and (
-                    files == resolve_split_files(data_dir, "val" if split == "train" else "train")
-                )
                 pieces = []
-                line_idx = 0
                 with (gzip.open(filepath, "rb") if is_gz else filepath.open("rb")) as f:
                     raw_f = f.fileobj if is_gz else f
                     for line in f:
                         line = line.strip()
                         if not line:
                             continue
-                        take = (not single_unsplit) or (
-                            ((line_idx & 63) == 63) if split in ("val", "test") else ((line_idx & 63) != 63)
+                        obj = json.loads(line)
+                        text = _extract_record_text(obj, ds_name, text_column)
+                        if not text:
+                            continue
+                        take = (not use_row_split) or (
+                            ((kept_idx & 63) == 63) if split in ("val", "test") else ((kept_idx & 63) != 63)
                         )
-                        line_idx += 1
+                        kept_idx += 1
                         if not take:
                             continue
-                        obj = json.loads(line)
-                        col = text_column if (text_column and text_column in obj) else next(
-                            (c for c in TEXT_COLUMN_CANDIDATES if c in obj), None
-                        )
-                        if col is None or not obj[col]:
-                            continue
-                        sub_texts = _split_long_text(str(obj[col]), max_chars=max_chars_per_piece)
+                        sub_texts = _split_long_text(str(text), max_chars=max_chars_per_piece)
                         for idx, sub in enumerate(sub_texts):
                             pieces.append((sub, idx == 0))
                         if len(pieces) >= parquet_batch_size:
                             if not (start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg):
+                                yielded_in_epoch = True
                                 yield pieces, {
                                     "epoch": epoch,
                                     "pq_idx": file_idx,
@@ -217,6 +343,7 @@ def iter_document_pieces(
                             pieces = []
                             batch_idx += 1
                 if pieces and not (start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg):
+                    yielded_in_epoch = True
                     yield pieces, {
                         "epoch": epoch,
                         "pq_idx": file_idx,
@@ -229,6 +356,7 @@ def iter_document_pieces(
                 sub_texts = _split_long_text(text, max_chars=max_chars_per_piece)
                 pieces = [(sub, idx == 0) for idx, sub in enumerate(sub_texts)]
                 for start in range(0, len(pieces), parquet_batch_size):
+                    yielded_in_epoch = True
                     yield pieces[start:start + parquet_batch_size], {
                         "epoch": epoch,
                         "pq_idx": file_idx,
@@ -236,8 +364,9 @@ def iter_document_pieces(
                     }
                     batch_idx += 1
 
+        if not yielded_in_epoch:
+            return
         epoch += 1
-
 
 def parse_data_specs(spec_str):
     """
@@ -256,6 +385,17 @@ def parse_data_specs(spec_str):
                 continue
             except ValueError:
                 pass
+        p = Path(item).expanduser().resolve()
+        if p.is_dir() and p.name not in DEFAULT_DATASET_WEIGHTS:
+            subdirs = sorted(c for c in p.iterdir() if c.is_dir() and not c.name.startswith("."))
+            if any(c.name in DEFAULT_DATASET_WEIGHTS for c in subdirs):
+                for c in subdirs:
+                    try:
+                        _discover_files(c)
+                    except RuntimeError:
+                        continue
+                    specs.append((str(c), DEFAULT_DATASET_WEIGHTS.get(c.name, 0.02)))
+                continue
         specs.append((item, 1.0))
     if not specs:
         raise ValueError("Empty --data-dir specification")
@@ -354,16 +494,24 @@ def universal_bestfit_dataloader(
         fq.pop()
         return row
 
+    active_weights = weights.copy()
     last_src = 0
     while True:
         for row_idx in range(batch_size):
-            src_idx = 0 if num_sources == 1 else int(rng.choice(num_sources, p=weights))
+            while True:
+                w_sum = float(active_weights.sum())
+                if w_sum <= 0.0:
+                    return
+                probs = active_weights / w_sum
+                src_idx = 0 if num_sources == 1 else int(rng.choice(num_sources, p=probs))
+                fq = full_queues[src_idx]
+                db = doc_buffers[src_idx]
+                while not eof_flags[src_idx] and len(fq) < buffer_size and len(db) < buffer_size:
+                    refill(src_idx)
+                if fq or db:
+                    break
+                active_weights[src_idx] = 0.0
             last_src = src_idx
-            fq = full_queues[src_idx]
-            db = doc_buffers[src_idx]
-
-            while not eof_flags[src_idx] and len(fq) < buffer_size and len(db) < buffer_size:
-                refill(src_idx)
             if fq and (eof_flags[src_idx] or len(db) < buffer_size):
                 row_buffer[row_idx, :] = pop_full_row(src_idx)
                 continue
@@ -382,7 +530,12 @@ def universal_bestfit_dataloader(
                     db.append(pop_full_row(src_idx))
 
                 if not db:
-                    return
+                    active_weights[src_idx] = 0.0
+                    if float(active_weights.sum()) <= 0.0:
+                        return
+                    row_buffer[row_idx, position:] = tokenizer.bos_id
+                    position = row_capacity
+                    break
 
                 remaining = row_capacity - position
                 best_idx = -1

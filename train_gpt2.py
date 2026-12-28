@@ -90,12 +90,8 @@ def parse_args():
     p.add_argument(
         "--data-dir",
         type=str,
-        default=",".join([
-            os.path.expanduser("~/Documents/datasets/project_gutenberg_filtered") + ":0.46",
-            os.path.expanduser("~/Documents/datasets/cnn_dailymail") + ":0.12",
-            os.path.expanduser("~/Documents/datasets/libretexts_filtered") + ":0.42",
-        ]),
-        help="Single dataset dir or weighted specs 'path1:0.46,path2:0.12,path3:0.42'",
+        default="../dataset",
+        help="Dataset root dir '../dataset', single dataset dir, or weighted specs 'p1:0.3,p2:0.7'",
     )
     p.add_argument(
         "--val-data-dir",

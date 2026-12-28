@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-python download_dataset.py --output=~/Documents/datasets/p19 --workers 10
+python download_dataset.py --output=../datasets --workers 10
 默认目标：https://huggingface.co/datasets/emozilla/pg19/tree/main/data
 """
 
@@ -215,10 +215,10 @@ def download_one(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="零依赖下载 Hugging Face 数据集目录")
-    parser.add_argument("--repo", default=None, help="数据集仓库 ID（不传则默认下载三元基础数据集）")
+    parser.add_argument("--repo", default=None, help="数据集仓库 ID（不传则默认下载完整预训练数据集）")
     parser.add_argument("--revision", default="main", help="分支或 commit")
     parser.add_argument("--subpath", default="", help="仓库内目标子目录")
-    parser.add_argument("-o", "--output", default="~/Documents/datasets", help="本地保存根目录")
+    parser.add_argument("-o", "--output", default="../dataset", help="本地保存根目录")
     parser.add_argument("-w", "--workers", type=int, default=3, help="并发下载线程数（建议 2-4）")
     parser.add_argument("--retries", type=int, default=5, help="单文件最大重试次数")
     parser.add_argument("--timeout", type=int, default=60, help="网络超时秒数")
@@ -237,32 +237,70 @@ def main() -> None:
 
     # output_dir = Path(args.output).resolve()
     base_output = Path(args.output).expanduser().resolve()
-    targets = (
-        [(args.repo, args.subpath, base_output)]
-        if args.repo
-        else [
-            ("common-pile/project_gutenberg_filtered", "", base_output / "project_gutenberg_filtered"),
-            ("abisee/cnn_dailymail", "3.0.0", base_output / "cnn_dailymail"),
-            ("common-pile/libretexts_filtered", "", base_output / "libretexts_filtered"),
+    default_specs = [
+        ("common-pile/project_gutenberg_filtered", "main", ""),
+        ("abisee/cnn_dailymail", "main", "3.0.0"),
+        ("yoonholee/olympiad-books-open-source", "main", "data"),
+        ("avewright/proofwiki-math", "refs%2Fconvert%2Fparquet", "default/train"),
+        ("malteos/philpapers-2023-10-28", "main", ""),
+        ("AiresPucrs/stanford-encyclopedia-philosophy", "main", ""),
+        ("common-pile/stackv2_edu_filtered", "main", ""),
+        ("common-pile/python_enhancement_proposals_filtered", "main", ""),
+        ("common-pile/libretexts_filtered", "main", ""),
+        ("common-pile/public_domain_review_filtered", "main", ""),
+        ("incrediblecrab/us-crs-research-papers", "main", "data"),
+        ("common-pile/caselaw_access_project_filtered", "main", ""),
+        ("common-pile/arxiv_papers_filtered", "main", ""),
+        ("PleIAs/Telco-Common-Corpus", "refs%2Fconvert%2Fparquet", "default/train"),
+        ("openai/gsm8k", "main", "socratic"),
+        ("EleutherAI/hendrycks_math", "main", ""),
+        ("nvidia/OpenMathReasoning", "main", "data"),
+        ("nvidia/OpenCodeReasoning", "main", "split_0"),
+        ("open-thoughts/OpenThoughts-114k", "main", "metadata"),
+        ("facebook/natural_reasoning", "main", ""),
+        ("allenai/dolmino-mix-1124", "main", "data/flan"),
+    ]
+    if args.repo:
+        repo_name = args.repo.split("/")[-1]
+        out_dir = base_output if base_output.name == repo_name else (base_output / repo_name)
+        targets = [(args.repo, urllib.parse.quote(args.revision, safe=""), args.subpath, out_dir)]
+    else:
+        targets = [
+            (repo_id, rev, subpath, base_output / repo_id.split("/")[-1])
+            for repo_id, rev, subpath in default_specs
         ]
-    )
     data_exts = (".parquet", ".json.gz", ".jsonl.gz", ".jsonl", ".ndjson", ".txt")
     all_failed: list[tuple[str, str]] = []
 
-    for repo_id, subpath, output_dir in targets:
-        tree_url = f"{args.endpoint}/datasets/{repo_id}/tree/{args.revision}/{subpath}".rstrip("/")
+    for repo_id, rev, subpath, output_dir in targets:
+        tree_url = f"{args.endpoint}/datasets/{repo_id}/tree/{rev}/{subpath}".rstrip("/")
         log(f"正在获取文件列表: {tree_url}")
 
         try:
             files = list_dataset_files(
                 repo_id=repo_id,
-                revision=args.revision,
+                revision=rev,
                 subpath=subpath,
                 endpoint=args.endpoint,
                 token=args.token,
                 timeout=args.timeout,
             )
             files = [f for f in files if f["path"].lower().endswith(data_exts)]
+            if not files and rev == "main":
+                rev = "refs%2Fconvert%2Fparquet"
+                files = list_dataset_files(
+                    repo_id=repo_id,
+                    revision=rev,
+                    subpath="",
+                    endpoint=args.endpoint,
+                    token=args.token,
+                    timeout=args.timeout,
+                )
+                files = [f for f in files if f["path"].lower().endswith(data_exts)]
+            if repo_id in ("openai/gsm8k", "EleutherAI/hendrycks_math"):
+                files = [f for f in files if not Path(f["path"]).name.lower().startswith("test-")]
+            elif repo_id == "nvidia/OpenMathReasoning":
+                files = [f for f in files if Path(f["path"]).name.lower().startswith(("cot-", "tir-"))]
         except Exception as e:
             log(f"获取文件列表失败 ({repo_id}): {e}")
             sys.exit(1)
@@ -284,7 +322,7 @@ def main() -> None:
                         download_one,
                         f,
                         repo_id,
-                        args.revision,
+                        rev,
                         args.endpoint,
                         output_dir,
                         args.token,
