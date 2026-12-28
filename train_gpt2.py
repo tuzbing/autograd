@@ -90,8 +90,12 @@ def parse_args():
     p.add_argument(
         "--data-dir",
         type=str,
-        default=os.path.expanduser("~/Documents/datasets/p19"),
-        help="Single dataset dir or weighted specs 'path1:0.3,path2:0.7'",
+        default=",".join([
+            os.path.expanduser("~/Documents/datasets/project_gutenberg_filtered") + ":0.46",
+            os.path.expanduser("~/Documents/datasets/cnn_dailymail") + ":0.12",
+            os.path.expanduser("~/Documents/datasets/libretexts_filtered") + ":0.42",
+        ]),
+        help="Single dataset dir or weighted specs 'path1:0.46,path2:0.12,path3:0.42'",
     )
     p.add_argument(
         "--val-data-dir",
@@ -210,9 +214,10 @@ def main():
     for path, weight in specs:
         train_files = resolve_split_files(path, "train")
         print(f"Dataset source ({weight * 100:.1f}%): {path} -> {len(train_files)} train file(s)")
-    val_spec = args.val_data_dir or specs[0][0]
-    val_files = resolve_split_files(val_spec, "val")
-    print(f"Validation source: {val_spec} -> {len(val_files)} val file(s)")
+    val_spec = args.val_data_dir or args.data_dir
+    for path, weight in parse_data_specs(val_spec):
+        val_files = resolve_split_files(path, "val")
+        print(f"Validation source ({weight * 100:.1f}%): {path} -> {len(val_files)} val file(s)")
 
     tokenizer = NanochatTokenizer(args.tokenizer_dir)
     vocab_size = tokenizer.vocab_size

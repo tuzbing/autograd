@@ -215,10 +215,10 @@ def download_one(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="零依赖下载 Hugging Face 数据集目录")
-    parser.add_argument("--repo", default="emozilla/pg19", help="数据集仓库 ID")
+    parser.add_argument("--repo", default=None, help="数据集仓库 ID（不传则默认下载三元基础数据集）")
     parser.add_argument("--revision", default="main", help="分支或 commit")
-    parser.add_argument("--subpath", default="data", help="仓库内目标子目录")
-    parser.add_argument("-o", "--output", default="./pg19_dataset", help="本地保存目录")
+    parser.add_argument("--subpath", default="", help="仓库内目标子目录")
+    parser.add_argument("-o", "--output", default="~/Documents/datasets", help="本地保存根目录")
     parser.add_argument("-w", "--workers", type=int, default=3, help="并发下载线程数（建议 2-4）")
     parser.add_argument("--retries", type=int, default=5, help="单文件最大重试次数")
     parser.add_argument("--timeout", type=int, default=60, help="网络超时秒数")
@@ -236,63 +236,79 @@ def main() -> None:
     args = parser.parse_args()
 
     # output_dir = Path(args.output).resolve()
-    output_dir = Path(args.output).expanduser().resolve()
-    log(f"正在获取文件列表: {args.endpoint}/datasets/{args.repo}/tree/{args.revision}/{args.subpath}")
+    base_output = Path(args.output).expanduser().resolve()
+    targets = (
+        [(args.repo, args.subpath, base_output)]
+        if args.repo
+        else [
+            ("common-pile/project_gutenberg_filtered", "", base_output / "project_gutenberg_filtered"),
+            ("abisee/cnn_dailymail", "3.0.0", base_output / "cnn_dailymail"),
+            ("common-pile/libretexts_filtered", "", base_output / "libretexts_filtered"),
+        ]
+    )
+    data_exts = (".parquet", ".json.gz", ".jsonl.gz", ".jsonl", ".ndjson", ".txt")
+    all_failed: list[tuple[str, str]] = []
 
-    try:
-        files = list_dataset_files(
-            repo_id=args.repo,
-            revision=args.revision,
-            subpath=args.subpath,
-            endpoint=args.endpoint,
-            token=args.token,
-            timeout=args.timeout,
-        )
-    except Exception as e:
-        log(f"获取文件列表失败: {e}")
-        sys.exit(1)
+    for repo_id, subpath, output_dir in targets:
+        tree_url = f"{args.endpoint}/datasets/{repo_id}/tree/{args.revision}/{subpath}".rstrip("/")
+        log(f"正在获取文件列表: {tree_url}")
 
-    if not files:
-        log("未找到任何文件，请检查仓库名或目录路径。")
-        sys.exit(1)
+        try:
+            files = list_dataset_files(
+                repo_id=repo_id,
+                revision=args.revision,
+                subpath=subpath,
+                endpoint=args.endpoint,
+                token=args.token,
+                timeout=args.timeout,
+            )
+            files = [f for f in files if f["path"].lower().endswith(data_exts)]
+        except Exception as e:
+            log(f"获取文件列表失败 ({repo_id}): {e}")
+            sys.exit(1)
 
-    total_size = sum(f["size"] or 0 for f in files)
-    log(f"共发现 {len(files)} 个文件，总大小约 {format_size(total_size)}，保存目录: {output_dir}\n")
+        if not files:
+            log(f"未找到任何数据文件 ({repo_id})，请检查仓库名或目录路径。")
+            sys.exit(1)
 
-    failed: list[tuple[str, str]] = []
-    start_time = time.monotonic()
+        total_size = sum(f["size"] or 0 for f in files)
+        log(f"[{repo_id}] 共发现 {len(files)} 个数据文件，总大小约 {format_size(total_size)}，保存目录: {output_dir}\n")
 
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
-            futures = [
-                executor.submit(
-                    download_one,
-                    f,
-                    args.repo,
-                    args.revision,
-                    args.endpoint,
-                    output_dir,
-                    args.token,
-                    not args.no_verify,
-                    args.retries,
-                    args.timeout,
-                )
-                for f in files
-            ]
-            for fut in concurrent.futures.as_completed(futures):
-                rel_path, ok, detail = fut.result()
-                if not ok:
-                    failed.append((rel_path, detail))
-    except KeyboardInterrupt:
-        log("\n用户中断下载。未完成的文件已保留为 .part，重新运行脚本将自动断点续传。")
-        sys.exit(130)
+        failed: list[tuple[str, str]] = []
+        start_time = time.monotonic()
 
-    elapsed = time.monotonic() - start_time
-    log(f"\n处理结束，耗时 {elapsed:.1f}s。成功: {len(files) - len(failed)}/{len(files)}")
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
+                futures = [
+                    executor.submit(
+                        download_one,
+                        f,
+                        repo_id,
+                        args.revision,
+                        args.endpoint,
+                        output_dir,
+                        args.token,
+                        not args.no_verify,
+                        args.retries,
+                        args.timeout,
+                    )
+                    for f in files
+                ]
+                for fut in concurrent.futures.as_completed(futures):
+                    rel_path, ok, detail = fut.result()
+                    if not ok:
+                        failed.append((f"{repo_id}/{rel_path}", detail))
+        except KeyboardInterrupt:
+            log("\n用户中断下载。未完成的文件已保留为 .part，重新运行脚本将自动断点续传。")
+            sys.exit(130)
 
-    if failed:
+        elapsed = time.monotonic() - start_time
+        log(f"\n[{repo_id}] 处理结束，耗时 {elapsed:.1f}s。成功: {len(files) - len(failed)}/{len(files)}\n")
+        all_failed.extend(failed)
+
+    if all_failed:
         log("以下文件下载失败（可直接重新运行脚本续传）：")
-        for path, reason in failed:
+        for path, reason in all_failed:
             log(f"  - {path}: {reason}")
         sys.exit(1)
 

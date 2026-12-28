@@ -12,10 +12,9 @@ import os
 from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
-
-TEXT_COLUMN_CANDIDATES = ("text", "content", "markdown", "body", "code")
-SUPPORTED_EXTS = (".parquet", ".jsonl", ".ndjson", ".txt")
-
+import gzip
+TEXT_COLUMN_CANDIDATES = ("text", "article", "content", "markdown", "body", "code")
+SUPPORTED_EXTS = (".parquet", ".json.gz", ".jsonl.gz", ".jsonl", ".ndjson", ".txt")
 
 def _discover_files(root_path):
     root = Path(root_path).expanduser().resolve()
@@ -27,7 +26,7 @@ def _discover_files(root_path):
     files = sorted(
         p for p in root.rglob("*")
         if p.is_file()
-        and p.suffix.lower() in SUPPORTED_EXTS
+        and p.name.lower().endswith(SUPPORTED_EXTS)
         and not p.name.endswith((".tmp", ".part"))
         and not p.name.startswith(".")
     )
@@ -178,12 +177,25 @@ def iter_document_pieces(
                                        "progress": calc_progress(epoch, file_idx, rows_done / total_rows)}
                     batch_idx += 1
 
-            elif suffix in (".jsonl", ".ndjson"):
+            elif filepath.name.lower().endswith((".jsonl", ".ndjson", ".json.gz", ".jsonl.gz")):
+                is_gz = filepath.name.lower().endswith(".gz")
+                fsize = max(1, filepath.stat().st_size)
+                single_unsplit = (num_files == 1) and (
+                    files == resolve_split_files(data_dir, "val" if split == "train" else "train")
+                )
                 pieces = []
-                with filepath.open("r", encoding="utf-8") as f:
+                line_idx = 0
+                with (gzip.open(filepath, "rb") if is_gz else filepath.open("rb")) as f:
+                    raw_f = f.fileobj if is_gz else f
                     for line in f:
                         line = line.strip()
                         if not line:
+                            continue
+                        take = (not single_unsplit) or (
+                            ((line_idx & 63) == 63) if split in ("val", "test") else ((line_idx & 63) != 63)
+                        )
+                        line_idx += 1
+                        if not take:
                             continue
                         obj = json.loads(line)
                         col = text_column if (text_column and text_column in obj) else next(
@@ -195,11 +207,22 @@ def iter_document_pieces(
                         for idx, sub in enumerate(sub_texts):
                             pieces.append((sub, idx == 0))
                         if len(pieces) >= parquet_batch_size:
-                            yield pieces, {"epoch": epoch, "pq_idx": file_idx, "rg_idx": batch_idx}
+                            if not (start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg):
+                                yield pieces, {
+                                    "epoch": epoch,
+                                    "pq_idx": file_idx,
+                                    "rg_idx": batch_idx,
+                                    "progress": calc_progress(epoch, file_idx, min(1.0, raw_f.tell() / fsize)),
+                                }
                             pieces = []
                             batch_idx += 1
-                if pieces:
-                    yield pieces, {"epoch": epoch, "pq_idx": file_idx, "rg_idx": batch_idx}
+                if pieces and not (start_state and epoch == start_state["epoch"] and file_idx == start_pq and batch_idx <= start_rg):
+                    yield pieces, {
+                        "epoch": epoch,
+                        "pq_idx": file_idx,
+                        "rg_idx": batch_idx,
+                        "progress": calc_progress(epoch, file_idx, 1.0),
+                    }
 
             elif suffix == ".txt":
                 text = filepath.read_text(encoding="utf-8", errors="ignore")
@@ -262,6 +285,8 @@ def universal_bestfit_dataloader(
     """
     row_capacity = sequence_len + 1
     parsed_specs = parse_data_specs(data_spec)
+    num_sources = len(parsed_specs)
+    saved_sources = start_state.get("sources") if isinstance(start_state, dict) else None
     sources = [
         iter_document_pieces(
             data_dir=path,
@@ -269,103 +294,121 @@ def universal_bestfit_dataloader(
             text_column=text_column,
             parquet_batch_size=parquet_batch_size,
             max_epochs=max_epochs,
-            start_state=start_state if len(parsed_specs) == 1 else None,
+            start_state=(
+                saved_sources[idx]
+                if (saved_sources and idx < len(saved_sources))
+                else (start_state if num_sources == 1 else None)
+            ),
         )
-        for path, _ in parsed_specs
+        for idx, (path, _) in enumerate(parsed_specs)
     ]
     weights = np.array([w for _, w in parsed_specs], dtype=np.float64)
     rng = np.random.default_rng(seed if split == "train" else seed + 1)
 
-    full_row_queue = []
-    doc_buffer = []
-    eof = False
-    state = {"epoch": 1, "pq_idx": 0, "rg_idx": 0}
+    full_queues = [[] for _ in range(num_sources)]
+    doc_buffers = [[] for _ in range(num_sources)]
+    eof_flags = [False] * num_sources
+    src_states = [
+        (saved_sources[i].copy() if (saved_sources and i < len(saved_sources)) else {"epoch": 1, "pq_idx": 0, "rg_idx": 0, "progress": 0.0})
+        for i in range(num_sources)
+    ]
+    max_progress = float(start_state.get("progress", 0.0)) if isinstance(start_state, dict) else 0.0
     row_buffer = np.empty((batch_size, row_capacity), dtype=np.int32)
 
-    def refill():
-        nonlocal state, eof
-        if eof:
+    def refill(src_idx):
+        nonlocal max_progress
+        if eof_flags[src_idx]:
             return
-        src_idx = 0 if len(sources) == 1 else int(rng.choice(len(sources), p=weights))
         try:
-            pieces, state = next(sources[src_idx])
+            pieces, st = next(sources[src_idx])
+            src_states[src_idx] = st
+            max_progress = max(max_progress, float(st.get("progress", 0.0)))
         except StopIteration:
-            eof = True
+            eof_flags[src_idx] = True
             return
         texts = [t for t, _ in pieces]
         is_starts = [s for _, s in pieces]
         encoded_list = tokenizer.encode_batch(texts, num_threads=tokenizer_threads)
 
+        fq = full_queues[src_idx]
+        db = doc_buffers[src_idx]
         for tokens, is_start in zip(encoded_list, is_starts):
             if not tokens:
                 continue
             seq = ([tokenizer.bos_id] + tokens) if is_start else tokens
-            # Slice full row_capacity windows losslessly for long texts (e.g. PG-19 books)
             pos = 0
             n = len(seq)
             while n - pos >= row_capacity:
-                full_row_queue.append(seq[pos:pos + row_capacity])
+                fq.append(seq[pos:pos + row_capacity])
                 pos += row_capacity
             if pos < n:
-                doc_buffer.append(seq[pos:])
+                db.append(seq[pos:])
 
-    def pop_full_row():
+    def pop_full_row(src_idx):
+        fq = full_queues[src_idx]
         if split != "train":
-            return full_row_queue.pop(0)
-        idx = int(rng.integers(len(full_row_queue)))
-        row = full_row_queue[idx]
-        full_row_queue[idx] = full_row_queue[-1]
-        full_row_queue.pop()
+            return fq.pop(0)
+        idx = int(rng.integers(len(fq)))
+        row = fq[idx]
+        fq[idx] = fq[-1]
+        fq.pop()
         return row
 
+    last_src = 0
     while True:
         for row_idx in range(batch_size):
-            while not eof and len(full_row_queue) < buffer_size and len(doc_buffer) < buffer_size:
-                refill()
-            # Fast path: complete contiguous windows from long books
-            if full_row_queue and (eof or len(doc_buffer) < buffer_size):
-                row_buffer[row_idx, :] = pop_full_row()
+            src_idx = 0 if num_sources == 1 else int(rng.choice(num_sources, p=weights))
+            last_src = src_idx
+            fq = full_queues[src_idx]
+            db = doc_buffers[src_idx]
+
+            while not eof_flags[src_idx] and len(fq) < buffer_size and len(db) < buffer_size:
+                refill(src_idx)
+            if fq and (eof_flags[src_idx] or len(db) < buffer_size):
+                row_buffer[row_idx, :] = pop_full_row(src_idx)
                 continue
 
             position = 0
             while position < row_capacity:
-                while not eof and len(doc_buffer) < buffer_size and not full_row_queue:
-                    refill()
+                while not eof_flags[src_idx] and len(db) < buffer_size and not fq:
+                    refill(src_idx)
 
-                if position == 0 and full_row_queue:
-                    row_buffer[row_idx, :] = pop_full_row()
+                if position == 0 and fq:
+                    row_buffer[row_idx, :] = pop_full_row(src_idx)
                     position = row_capacity
                     break
 
-                if not doc_buffer and full_row_queue:
-                    doc_buffer.append(pop_full_row())
+                if not db and fq:
+                    db.append(pop_full_row(src_idx))
 
-                if not doc_buffer:
+                if not db:
                     return
 
                 remaining = row_capacity - position
                 best_idx = -1
                 best_len = 0
-                for idx, tokens in enumerate(doc_buffer):
+                for idx, tokens in enumerate(db):
                     tlen = len(tokens)
                     if best_len < tlen <= remaining:
                         best_idx = idx
                         best_len = tlen
 
                 if best_idx >= 0:
-                    tokens = doc_buffer.pop(best_idx)
+                    tokens = db.pop(best_idx)
                     row_buffer[row_idx, position:position + best_len] = tokens
                     position += best_len
                 else:
-                    shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
-                    tokens = doc_buffer.pop(shortest_idx)
+                    shortest_idx = min(range(len(db)), key=lambda i: len(db[i]))
+                    tokens = db.pop(shortest_idx)
                     row_buffer[row_idx, position:position + remaining] = tokens[:remaining]
                     tail = tokens[remaining:]
-                    # Preserve non-trivial remainder instead of discarding it
                     if len(tail) >= 32:
-                        doc_buffer.append(tail)
+                        db.append(tail)
                     position += remaining
 
+        st_out = src_states[last_src].copy()
+        st_out["progress"] = max_progress
+        st_out["sources"] = [s.copy() for s in src_states]
         x = row_buffer[:, :-1].copy()
         y = row_buffer[:, 1:].copy()
-        yield x, y, state.copy()
+        yield x, y, st_out
