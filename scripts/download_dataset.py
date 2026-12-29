@@ -175,12 +175,14 @@ def download_one(
         dest_path.unlink(missing_ok=True)
     elif dest_path.exists():
         local_size = dest_path.stat().st_size
-        if expected_size is None or local_size == expected_size:
-            if not verify_hash or not expected_sha256 or calc_sha256(dest_path) == expected_sha256:
-                log(f"[跳过] {rel_path} ({format_size(local_size)})")
-                return rel_path, True, "skipped"
-            log(f"[校验失败，重新下载] {rel_path}")
-            dest_path.unlink()
+        if expected_size is not None and local_size == expected_size:
+            log(f"[跳过] {rel_path} ({format_size(local_size)})")
+            return rel_path, True, "skipped"
+        if expected_size is None and (not verify_hash or not expected_sha256 or calc_sha256(dest_path) == expected_sha256):
+            log(f"[跳过] {rel_path} ({format_size(local_size)})")
+            return rel_path, True, "skipped"
+        log(f"[文件大小或校验异常，重新下载] {rel_path}")
+        dest_path.unlink()
 
     encoded_path = urllib.parse.quote(rel_path, safe="/")
     url = f"{endpoint.rstrip('/')}/datasets/{repo_id}/resolve/{revision}/{encoded_path}"
