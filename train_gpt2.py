@@ -28,6 +28,8 @@ import gc
 import json
 import math
 import time
+import queue
+import threading
 import pickle
 import argparse
 from pathlib import Path
@@ -53,6 +55,74 @@ class DummyWandb:
 
     def finish(self):
         pass
+
+class PrefetchDataLoader:
+    def __init__(self, iterator, max_prefetch=128):
+        self._it = iterator
+        self._q = queue.Queue(maxsize=max_prefetch)
+        self._stop = threading.Event()
+        self._eof = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _put(self, item):
+        while not self._stop.is_set():
+            try:
+                self._q.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _worker(self):
+        try:
+            while not self._stop.is_set():
+                try:
+                    batch = next(self._it)
+                except StopIteration:
+                    self._put(("eof", None))
+                    return
+                if not self._put(("ok", batch)):
+                    return
+        except Exception as exc:
+            self._put(("err", exc))
+        finally:
+            if hasattr(self._it, "close"):
+                try:
+                    self._it.close()
+                except Exception:
+                    pass
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._eof:
+            raise StopIteration
+        waited = 0.0
+        while True:
+            try:
+                tag, payload = self._q.get(timeout=0.5)
+                break
+            except queue.Empty:
+                waited += 0.5
+                if waited > 0 and int(waited * 2) % 60 == 0:
+                    print(f"[DATA-IO] 预取队列已空，正在等待磁盘/云盘读取 ({int(waited)}s)...", flush=True)
+        if tag == "ok":
+            return payload
+        self._eof = True
+        if tag == "eof":
+            raise StopIteration
+        raise payload
+
+    def close(self):
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=2.0)
 
 
 class NanochatTokenizer:
@@ -395,18 +465,21 @@ def main():
 
         return float("inf") if total_bytes == 0 else total_nats / (math.log(2.0) * total_bytes)
 
-    train_loader = universal_bestfit_dataloader(
-        data_spec=args.data_dir,
-        tokenizer=tokenizer,
-        batch_size=B,
-        sequence_len=T,
-        split="train",
-        text_column=args.text_column,
-        parquet_batch_size=args.parquet_batch_size,
-        buffer_size=args.buffer_size,
-        max_epochs=args.epochs if num_iterations <= 0 else None,
-        start_state=resume_state,
-        dataset_version=args.dataset_version,
+    train_loader = PrefetchDataLoader(
+        universal_bestfit_dataloader(
+            data_spec=args.data_dir,
+            tokenizer=tokenizer,
+            batch_size=B,
+            sequence_len=T,
+            split="train",
+            text_column=args.text_column,
+            parquet_batch_size=args.parquet_batch_size,
+            buffer_size=args.buffer_size,
+            max_epochs=args.epochs if num_iterations <= 0 else None,
+            start_state=resume_state,
+            dataset_version=args.dataset_version,
+        ),
+        max_prefetch=128,
     )
     dataloader_state = resume_state or {"epoch": 1, "pq_idx": 0, "rg_idx": 0, "progress": 0.0}
     data_exhausted = False
@@ -568,6 +641,7 @@ def main():
         if val_bpb is not None:
             print(f"Minimum validation bpb: {min_val_bpb:.6f}")
     finally:
+        train_loader.close()
         backend.synchronize()
         wandb_run.finish()
         if gc_frozen:

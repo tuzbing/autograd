@@ -117,41 +117,53 @@ if not os.path.exists(csv_path):
     with open(csv_path, "w", newline="", encoding="utf-8") as cf:
         csv.writer(cf).writerow(["step", "tokens_B", "val_bpb"])
 
+step_re = re.compile(r"^step\s+(\d+)")
+log_buf = []
 with open(log_path, "a", encoding="utf-8") as log_f:
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    for line in proc.stdout:
-        print(line, end="", flush=True)
-        log_f.write(line)
-        log_f.flush()
+    try:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            log_buf.append(line)
 
-        stripped = line.strip()
-        m_val = val_re.search(stripped)
-        if m_val:
-            v_step, v_bpb = int(m_val.group(1)), float(m_val.group(2))
-            last_val_line = stripped
-            if not any(s == v_step for s, _ in val_records):
-                val_records.append((v_step, v_bpb))
-                val_records.sort()
-                with open(csv_path, "a", newline="", encoding="utf-8") as cf:
-                    csv.writer(cf).writerow([v_step, f"{v_step * TOTAL_BATCH_SIZE / 1e9:.4f}", f"{v_bpb:.6f}"])
-            scaling_forecast = fit_bpb_scaling_law(val_records)
-            print(f"[SCALING-LAW] {scaling_forecast}", flush=True)
-        elif stripped.startswith("Saved "):
-            last_ckpt_line = stripped
+            stripped = line.strip()
+            m_val = val_re.search(stripped)
+            m_step = step_re.match(stripped)
+            is_saved = stripped.startswith("Saved ")
+            if m_val:
+                v_step, v_bpb = int(m_val.group(1)), float(m_val.group(2))
+                last_val_line = stripped
+                if not any(s == v_step for s, _ in val_records):
+                    val_records.append((v_step, v_bpb))
+                    val_records.sort()
+                    with open(csv_path, "a", newline="", encoding="utf-8") as cf:
+                        csv.writer(cf).writerow([v_step, f"{v_step * TOTAL_BATCH_SIZE / 1e9:.4f}", f"{v_bpb:.6f}"])
+                scaling_forecast = fit_bpb_scaling_law(val_records)
+                sl_line = f"[SCALING-LAW] {scaling_forecast}\n"
+                print(sl_line, end="", flush=True)
+                log_buf.append(sl_line)
+            elif is_saved:
+                last_ckpt_line = stripped
 
-        if stripped.startswith("step ") or m_val or stripped.startswith("Saved "):
-            now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            tmp_status = status_path + ".tmp"
-            with open(tmp_status, "w", encoding="utf-8") as sf:
-                sf.write(
-                    f"实验名称: {EXP_NAME}\n"
-                    f"更新时间: {now_str}\n"
-                    f"最新状态: {stripped}\n"
-                    f"最近验证: {last_val_line}\n"
-                    f"外推预估: {scaling_forecast}\n"
-                    f"最近断点: {last_ckpt_line}\n"
-                )
-            os.replace(tmp_status, status_path)
+            if m_val or is_saved or (m_step and int(m_step.group(1)) % 50 == 0):
+                log_f.writelines(log_buf)
+                log_f.flush()
+                log_buf.clear()
+                now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                with open(status_path, "w", encoding="utf-8") as sf:
+                    sf.write(
+                        f"实验名称: {EXP_NAME}\n"
+                        f"更新时间: {now_str}\n"
+                        f"最新状态: {stripped}\n"
+                        f"最近验证: {last_val_line}\n"
+                        f"外推预估: {scaling_forecast}\n"
+                        f"最近断点: {last_ckpt_line}\n"
+                    )
+    finally:
+        if log_buf:
+            log_f.writelines(log_buf)
+            log_f.flush()
+            log_buf.clear()
 
     ret = proc.wait()
     if ret != 0:
