@@ -100,6 +100,18 @@ def parse_args():
         help="Optional separate validation dir (defaults to first path in --data-dir)",
     )
     p.add_argument(
+        "--dataset-version",
+        type=str,
+        default="v1",
+        help="Dataset version under --data-dir: 'v1' (21 core sets), 'v2' (all 26 sets), or comma-separated folder names",
+    )
+    p.add_argument(
+        "--val-dataset-version",
+        type=str,
+        default="v1",
+        help="Validation dataset version: 'v1' (default fixed benchmark), 'v2', 'same', or comma-separated folder names",
+    )
+    p.add_argument(
         "--tokenizer-dir",
         type=str,
         default=os.path.join(
@@ -206,14 +218,15 @@ def main():
     backend = runtime.backend
 
     # Verify dataset split resolution upfront
-    specs = parse_data_specs(args.data_dir)
+    specs = parse_data_specs(args.data_dir, dataset_version=args.dataset_version)
     for path, weight in specs:
         train_files = resolve_split_files(path, "train")
-        print(f"Dataset source ({weight * 100:.1f}%): {path} -> {len(train_files)} train file(s)")
+        print(f"Dataset source [{args.dataset_version}] ({weight * 100:.1f}%): {path} -> {len(train_files)} train file(s)")
     val_spec = args.val_data_dir or args.data_dir
-    for path, weight in parse_data_specs(val_spec):
+    val_ds_version = args.dataset_version if args.val_dataset_version == "same" else args.val_dataset_version
+    for path, weight in parse_data_specs(val_spec, dataset_version=val_ds_version):
         val_files = resolve_split_files(path, "val")
-        print(f"Validation source ({weight * 100:.1f}%): {path} -> {len(val_files)} val file(s)")
+        print(f"Validation source [{val_ds_version}] ({weight * 100:.1f}%): {path} -> {len(val_files)} val file(s)")
 
     tokenizer = NanochatTokenizer(args.tokenizer_dir)
     vocab_size = tokenizer.vocab_size
@@ -353,6 +366,7 @@ def main():
                 text_column=args.text_column,
                 parquet_batch_size=args.parquet_batch_size,
                 buffer_size=min(args.buffer_size, 4),
+                dataset_version=val_ds_version,
             )
             eval_steps = max(1, args.eval_tokens // (B * T))
             for eval_i in range(eval_steps):
@@ -392,6 +406,7 @@ def main():
         buffer_size=args.buffer_size,
         max_epochs=args.epochs if num_iterations <= 0 else None,
         start_state=resume_state,
+        dataset_version=args.dataset_version,
     )
     dataloader_state = resume_state or {"epoch": 1, "pq_idx": 0, "rg_idx": 0, "progress": 0.0}
     data_exhausted = False

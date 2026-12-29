@@ -37,7 +37,20 @@ DEFAULT_DATASET_WEIGHTS = {
     "OpenThoughts-114k": 0.02,
     "natural_reasoning": 0.04,
     "dolmino-mix-1124": 0.02,
+    "doab_filtered": 0.03,
+    "pubmed_filtered": 0.03,
+    "uk_hansard_filtered": 0.015,
+    "regulations_filtered": 0.015,
+    "stackexchange_filtered": 0.03,
 }
+V2_EXTRA_DATASETS = {
+    "doab_filtered",
+    "pubmed_filtered",
+    "uk_hansard_filtered",
+    "regulations_filtered",
+    "stackexchange_filtered",
+}
+
 ROW_SPLIT_DATASETS = {
     "libretexts_filtered",
     "olympiad-books-open-source",
@@ -405,7 +418,7 @@ def iter_document_pieces(
             return
         epoch += 1
 
-def parse_data_specs(spec_str):
+def parse_data_specs(spec_str, dataset_version="v2"):
     """
     Parse "path1:weight1,path2:weight2" or single "path1".
     """
@@ -426,7 +439,18 @@ def parse_data_specs(spec_str):
         if p.is_dir() and p.name not in DEFAULT_DATASET_WEIGHTS:
             subdirs = sorted(c for c in p.iterdir() if c.is_dir() and not c.name.startswith("."))
             if any(c.name in DEFAULT_DATASET_WEIGHTS for c in subdirs):
+                allowed = (
+                    None
+                    if dataset_version in (None, "all", "v2")
+                    else (
+                        {k for k in DEFAULT_DATASET_WEIGHTS if k not in V2_EXTRA_DATASETS}
+                        if dataset_version == "v1"
+                        else {x.strip() for x in str(dataset_version).split(",") if x.strip()}
+                    )
+                )
                 for c in subdirs:
+                    if allowed is not None and c.name not in allowed:
+                        continue
                     try:
                         _discover_files(c)
                     except RuntimeError:
@@ -453,6 +477,7 @@ def universal_bestfit_dataloader(
     seed=42,
     max_epochs=None,
     start_state=None,
+    dataset_version="v2",
 ):
     """
     Lossless long-document chunking + BOS-aligned best-fit packing:
@@ -461,7 +486,7 @@ def universal_bestfit_dataloader(
         dropping 99% of the book, and leftover tails enter doc_buffer for best-fit packing.
     """
     row_capacity = sequence_len + 1
-    parsed_specs = parse_data_specs(data_spec)
+    parsed_specs = parse_data_specs(data_spec, dataset_version=dataset_version)
     num_sources = len(parsed_specs)
     saved_sources = start_state.get("sources") if isinstance(start_state, dict) else None
     sources = [
