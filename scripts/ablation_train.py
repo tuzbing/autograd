@@ -10,7 +10,9 @@ import numpy as np
 os.chdir("/content/drive/MyDrive/colab_workspace/autograd")
 
 # ==================== 两版对比实验只需改这两行 ====================
-EXP_NAME = "v1_base21"            # 跑第二版时改为 "v2_expanded"
+# EXP_NAME = "v1_base21"            # 跑第二版时改为 "v2_expanded"
+EXP_NAME = "v2_expanded"          # 第一版为 "v1_base21"，第二版改为 "v2_expanded"
+DATASET_VERSION = "v2"            # 第一版为 "v1"（21个数据集），第二版改为 "v2"（全部26个数据集）
 TRAIN_DATA_DIR = "../datasets"    # 跑第二版时改为扩充后的数据目录，如 "../datasets_v2"
 # ================================================================
 FIXED_VAL_DATA_DIR = "../datasets"
@@ -81,12 +83,14 @@ cmd = [
     "--use-bf16", "1",
     "--data-dir", TRAIN_DATA_DIR,
     "--val-data-dir", FIXED_VAL_DATA_DIR,
+    "--dataset-version", DATASET_VERSION,
+    "--val-dataset-version", "v1",
     "--tokenizer-dir", "../tokenizer",
     "--depth", "18",
     "--aspect-ratio", "64",
     "--head-dim", "64",
     "--max-seq-len", "2048",
-    "--device-batch-size", "4",
+    "--device-batch-size", "16",
     "--total-batch-size", str(TOTAL_BATCH_SIZE),
     "--optimizer-state", "mini",
     "--grad-dtype", "bf16",
