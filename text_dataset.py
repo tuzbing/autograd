@@ -414,7 +414,7 @@ def iter_document_pieces(
                     }
                     batch_idx += 1
 
-        if not yielded_in_epoch:
+        if not yielded_in_epoch and not (start_state and epoch == start_state["epoch"] and (start_pq > 0 or start_rg > 0)):
             return
         epoch += 1
 

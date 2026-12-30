@@ -28,6 +28,10 @@ OFFLINE_FILTER_REPOS = {
     "common-pile/uk_hansard_filtered",
     "common-pile/regulations_filtered",
     "common-pile/stackexchange_filtered",
+    "PleIAs/Telco-Common-Corpus",
+    "open-thoughts/OpenThoughts-114k",
+    "common-pile/caselaw_access_project_filtered",
+    "common-pile/stackv2_edu_filtered",
 }
 STEM_SE_DOMAINS = (
     "://mathoverflow.net",
@@ -165,9 +169,8 @@ def download_one(
             saved_sha = parts[0]
             kept_cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
             hash_ok = (not verify_hash) or (not expected_sha256) or (saved_sha == expected_sha256)
-            file_ok = (kept_cnt == 0 and not dest_path.exists()) or (
-                kept_cnt > 0 and dest_path.exists() and dest_path.stat().st_size > 0
-            )
+            must_exist = kept_cnt > 0 or (rel_path.lower().endswith(".parquet") and bool(file_info.get("is_last")))
+            file_ok = (dest_path.exists() and dest_path.stat().st_size > 0) if must_exist else (not dest_path.exists())
             if hash_ok and file_ok:
                 sz_str = format_size(dest_path.stat().st_size) if dest_path.exists() else "0 B"
                 log(f"[跳过(已过滤)] {rel_path} ({sz_str}, 保留 {kept_cnt} 条)")
@@ -244,78 +247,143 @@ def download_one(
                     raise IOError(f"SHA-256 校验失败: 实际 {actual_sha256[:12]}, 期望 {expected_sha256[:12]}")
 
             if repo_id in OFFLINE_FILTER_REPOS:
+                is_pq = rel_path.lower().endswith(".parquet")
                 is_gz = rel_path.lower().endswith(".gz")
+                keep_empty = is_pq and bool(file_info.get("is_last"))
                 filt_tmp = dest_path.with_suffix(dest_path.suffix + ".filt.tmp")
                 total_cnt = 0
                 kept_cnt = 0
                 try:
-                    with (
-                        gzip.open(part_path, "rb") if is_gz else part_path.open("rb")
-                    ) as in_f, (
-                        gzip.open(filt_tmp, "wb", compresslevel=6) if is_gz else filt_tmp.open("wb")
-                    ) as out_f:
-                        for raw_line in in_f:
-                            raw_line = raw_line.strip()
-                            if not raw_line:
-                                continue
-                            total_cnt += 1
-                            if repo_id == "common-pile/doab_filtered" and len(raw_line) < 4096:
-                                continue
-                            if repo_id == "common-pile/pubmed_filtered" and len(raw_line) < 12000:
-                                continue
-                            if repo_id in ("common-pile/uk_hansard_filtered", "common-pile/regulations_filtered") and len(raw_line) < 16384:
-                                continue
-                            if repo_id == "common-pile/stackexchange_filtered" and (
-                                len(raw_line) < 1500 or not any(d in raw_line for d in STEM_SE_BYTES)
-                            ):
-                                continue
-                            obj = json.loads(raw_line)
-                            text = obj.get("text")
-                            if not isinstance(text, str) or not text:
-                                continue
-                            meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
-                            if repo_id == "common-pile/doab_filtered":
-                                lang = str(meta.get("language") or "en").strip().lower()
-                                if not lang.startswith("en") or len(text) < 4096:
+                    if is_pq:
+                        import pyarrow as pa
+                        import pyarrow.parquet as pq
+                        pf = pq.ParquetFile(part_path)
+                        total_cnt = pf.metadata.num_rows
+                        schema_names = set(pf.schema.names)
+                        if repo_id == "PleIAs/Telco-Common-Corpus":
+                            cols = [c for c in ("text", "collection") if c in schema_names]
+                        else:
+                            cols = [c for c in ("problem", "deepseek_reasoning", "deepseek_solution", "domain") if c in schema_names]
+                        out_schema = pa.schema([pf.schema_arrow.field(c) for c in cols])
+                        writer = None
+                        try:
+                            for rg_i in range(pf.num_row_groups):
+                                if repo_id == "PleIAs/Telco-Common-Corpus" and "collection" in schema_names:
+                                    if "IETF-RFCs" not in pf.read_row_group(rg_i, columns=["collection"]).column(0).to_pylist():
+                                        continue
+                                elif repo_id == "open-thoughts/OpenThoughts-114k" and "domain" in schema_names:
+                                    if not any(str(v or "").strip().lower() not in ("math", "code") for v in pf.read_row_group(rg_i, columns=["domain"]).column(0).to_pylist()):
+                                        continue
+                                for rb in pf.iter_batches(batch_size=2048, row_groups=[rg_i], columns=cols):
+                                    if repo_id == "PleIAs/Telco-Common-Corpus":
+                                        keep_idx = [
+                                            i for i, (c_v, t_v) in enumerate(zip(rb.column("collection").to_pylist(), rb.column("text").to_pylist()))
+                                            if c_v == "IETF-RFCs" and t_v
+                                        ]
+                                    else:
+                                        doms = rb.column("domain").to_pylist() if "domain" in cols else [""] * rb.num_rows
+                                        prbs = rb.column("problem").to_pylist()
+                                        rsns = rb.column("deepseek_reasoning").to_pylist() if "deepseek_reasoning" in cols else [""] * rb.num_rows
+                                        sols = rb.column("deepseek_solution").to_pylist() if "deepseek_solution" in cols else [""] * rb.num_rows
+                                        keep_idx = [
+                                            i for i, (d_v, p_v, r_v, s_v) in enumerate(zip(doms, prbs, rsns, sols))
+                                            if str(d_v or "").strip().lower() not in ("math", "code") and p_v and (r_v or s_v)
+                                        ]
+                                    if not keep_idx:
+                                        continue
+                                    if writer is None:
+                                        writer = pq.ParquetWriter(filt_tmp, out_schema, compression="zstd")
+                                    writer.write_batch(rb.take(keep_idx))
+                                    kept_cnt += len(keep_idx)
+                            if writer is None and keep_empty:
+                                writer = pq.ParquetWriter(filt_tmp, out_schema, compression="zstd")
+                        finally:
+                            if writer is not None:
+                                writer.close()
+                    else:
+                        with (
+                            gzip.open(part_path, "rb") if is_gz else part_path.open("rb")
+                        ) as in_f, (
+                            gzip.open(filt_tmp, "wb", compresslevel=6) if is_gz else filt_tmp.open("wb")
+                        ) as out_f:
+                            for raw_line in in_f:
+                                raw_line = raw_line.strip()
+                                if not raw_line:
                                     continue
-                            elif repo_id == "common-pile/pubmed_filtered":
-                                lang = str(meta.get("language") or "en").strip().lower()
-                                if not lang.startswith("en") or len(text) < 12000:
+                                total_cnt += 1
+                                if repo_id == "common-pile/doab_filtered" and len(raw_line) < 4096:
                                     continue
-                                head_low = text[:3000].lower()
-                                if any(
-                                    bad in head_low
-                                    for bad in ("case report", "a case of ", "patient was admitted", "study protocol", "corrigendum", "retraction", "erratum")
+                                if repo_id == "common-pile/pubmed_filtered" and len(raw_line) < 12000:
+                                    continue
+                                if repo_id in ("common-pile/uk_hansard_filtered", "common-pile/regulations_filtered") and len(raw_line) < 16384:
+                                    continue
+                                if repo_id == "common-pile/caselaw_access_project_filtered" and len(raw_line) < 32768:
+                                    continue
+                                if repo_id == "common-pile/stackv2_edu_filtered" and b'"int_score"' in raw_line and not any(
+                                    tag in raw_line for tag in (b'"int_score":4', b'"int_score":5', b'"int_score": 4', b'"int_score": 5')
                                 ):
                                     continue
-                                text_low = text.lower()
-                                has_method = any(
-                                    k in text_low
-                                    for k in ("materials and methods", "experimental procedures", "\n# methods", "\n## methods", "\n### methods", "methodology")
-                                )
-                                has_mech = any(
-                                    k in text_low
-                                    for k in ("\n# results", "\n## results", "\n### results", "mechanism", "pathway", "hypothesis")
-                                )
-                                if not (has_method and has_mech):
+                                if repo_id == "common-pile/stackexchange_filtered" and (
+                                    len(raw_line) < 1500 or not any(d in raw_line for d in STEM_SE_BYTES)
+                                ):
                                     continue
-                            elif repo_id == "common-pile/uk_hansard_filtered":
-                                lang = str(meta.get("language") or "en").strip().lower()
-                                if not lang.startswith("en") or len(text) < 16384:
+                                obj = json.loads(raw_line)
+                                text = obj.get("text")
+                                if not isinstance(text, str) or not text:
                                     continue
-                            elif repo_id == "common-pile/regulations_filtered":
-                                if len(text) < 16384:
-                                    continue
-                            elif repo_id == "common-pile/stackexchange_filtered":
-                                site_str = str(meta.get("url") or obj.get("url") or meta).lower()
-                                if len(text) < 1500 or not any(dom in site_str for dom in STEM_SE_DOMAINS):
-                                    continue
-                            out_f.write((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode("utf-8"))
-                            kept_cnt += 1
+                                meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+                                if repo_id == "common-pile/doab_filtered":
+                                    lang = str(meta.get("language") or "en").strip().lower()
+                                    if not lang.startswith("en") or len(text) < 4096:
+                                        continue
+                                elif repo_id == "common-pile/pubmed_filtered":
+                                    lang = str(meta.get("language") or "en").strip().lower()
+                                    if not lang.startswith("en") or len(text) < 12000:
+                                        continue
+                                    head_low = text[:3000].lower()
+                                    if any(
+                                        bad in head_low
+                                        for bad in ("case report", "a case of ", "patient was admitted", "study protocol", "corrigendum", "retraction", "erratum")
+                                    ):
+                                        continue
+                                    text_low = text.lower()
+                                    has_method = any(
+                                        k in text_low
+                                        for k in ("materials and methods", "experimental procedures", "\n# methods", "\n## methods", "\n### methods", "methodology")
+                                    )
+                                    has_mech = any(
+                                        k in text_low
+                                        for k in ("\n# results", "\n## results", "\n### results", "mechanism", "pathway", "hypothesis")
+                                    )
+                                    if not (has_method and has_mech):
+                                        continue
+                                elif repo_id == "common-pile/uk_hansard_filtered":
+                                    lang = str(meta.get("language") or "en").strip().lower()
+                                    if not lang.startswith("en") or len(text) < 16384:
+                                        continue
+                                elif repo_id == "common-pile/regulations_filtered":
+                                    if len(text) < 16384:
+                                        continue
+                                elif repo_id == "common-pile/caselaw_access_project_filtered":
+                                    if len(text) < 32768:
+                                        continue
+                                elif repo_id == "common-pile/stackv2_edu_filtered":
+                                    score = obj.get("int_score")
+                                    if score is not None and int(score) < 4:
+                                        continue
+                                    ext = str(meta.get("extension", "")).lstrip(".").lower()
+                                    if ext and ext not in ("py", "c", "cpp", "cc", "cxx", "h", "hpp", "rs"):
+                                        continue
+                                elif repo_id == "common-pile/stackexchange_filtered":
+                                    site_str = str(meta.get("url") or obj.get("url") or meta).lower()
+                                    if len(text) < 1500 or not any(dom in site_str for dom in STEM_SE_DOMAINS):
+                                        continue
+                                out_f.write((json.dumps({"text": text}, ensure_ascii=False) + "\n").encode("utf-8"))
+                                kept_cnt += 1
                 except Exception:
                     filt_tmp.unlink(missing_ok=True)
                     raise
-                if kept_cnt > 0:
+                if kept_cnt > 0 or keep_empty:
                     filt_tmp.replace(dest_path)
                     kept_size = dest_path.stat().st_size
                 else:
@@ -446,6 +514,7 @@ def main() -> None:
             log(f"未找到任何数据文件 ({repo_id})，请检查仓库名或目录路径。")
             sys.exit(1)
 
+        max(files, key=lambda x: x["path"])["is_last"] = True
         total_size = sum(f["size"] or 0 for f in files)
         log(f"[{repo_id}] 共发现 {len(files)} 个数据文件，总大小约 {format_size(total_size)}，保存目录: {output_dir}\n")
 
