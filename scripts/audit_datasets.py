@@ -55,6 +55,8 @@ CODE_OR_SYMBOLIC_DATASETS = {
     "hendrycks_math",
     "proofwiki-math",
     "olympiad-books-open-source",
+    "procedural-pile",
+    "finemath",
 }
 
 EN_STOPWORDS = (" the ", " of ", " and ", " to ", " in ", " is ", " that ", " for ", " with ", " as ")
@@ -70,14 +72,25 @@ WIDGET_GARBAGE_PATTERNS = (
 HYPHEN_BREAK_RE = re.compile(r"[a-z]{2,}-\n\s*[a-z]{2,}")
 WORD_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
 
-# 固定种子的 64 路确定性 MinHash 线性变换常数（质数域 Mersenne 2^61 - 1，不受 PYTHONHASHSEED 影响）
+# 固定种子的 128 路确定性无溢出 MinHash 线性变换常数（质数域 Mersenne 2^61 - 1，不受 PYTHONHASHSEED 影响）
 MERSENNE_PRIME = (1 << 61) - 1
+_MH_P = np.uint64(MERSENNE_PRIME)
+_MH_MASK30 = np.uint64((1 << 30) - 1)
+_MH_MASK31 = np.uint64((1 << 31) - 1)
 _MH_RNG = np.random.default_rng(20261231)
-MINHASH_NUM_PERM = 64
-MINHASH_BANDS = 16
+MINHASH_NUM_PERM = 128
+MINHASH_BANDS = 32
 MINHASH_ROWS = 4
 _MH_A = _MH_RNG.integers(1, MERSENNE_PRIME - 1, size=(1, MINHASH_NUM_PERM), dtype=np.uint64) | np.uint64(1)
+_MH_A_LO = _MH_A & _MH_MASK30
+_MH_A_HI = _MH_A >> np.uint64(30)
 _MH_B = _MH_RNG.integers(0, MERSENNE_PRIME - 1, size=(1, MINHASH_NUM_PERM), dtype=np.uint64)
+_SM_C0 = np.uint64(0x9E3779B97F4A7C15)
+_SM_C1 = np.uint64(0xBF58476D1CE4E5B9)
+_SM_C2 = np.uint64(0x94D049BB133111EB)
+_SM_C3 = np.uint64(0xD6E8FEB86659FD93)
+_SM_C4 = np.uint64(0xA0761D6478BD642F)
+_WORD_HASH_CACHE = {}
 
 
 class AuditTokenizer:
@@ -263,7 +276,10 @@ def sample_dataset_split(
                 if c in schema_names
             ]
             if wanted_cols:
-                rg_indices = select_evenly_spaced_files(list(range(pf.num_row_groups)), min(8, max(1, pf.num_row_groups)))
+                if split == "train":
+                    rg_indices = select_evenly_spaced_files(list(range(pf.num_row_groups)), min(8, max(1, pf.num_row_groups)))
+                else:
+                    rg_indices = [(ri, ri) for ri in range(min(8, max(1, pf.num_row_groups)))]
                 for _, rg_i in rg_indices:
                     if len(docs) - shard_docs_before >= quota_per_shard or shard_raw >= max_raw_rows_per_shard:
                         break
@@ -447,30 +463,45 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
 
     alpha_num_words = [w for w in word_list if w[0].isalnum()]
     if len(alpha_num_words) >= 10:
-        n5 = len(alpha_num_words) - 4
-        grams5 = [" ".join(alpha_num_words[i:i + 5]) for i in range(min(n5, 4096))]
-        unique_g5 = sorted(set(grams5))
-        dup_5gram_frac = 1.0 - (len(unique_g5) / len(grams5))
-        if len(unique_g5) > 1024:
-            step5 = len(unique_g5) / 1024.0
-            sampled_g5 = [unique_g5[int(i * step5)] for i in range(1024)]
-        else:
-            sampled_g5 = unique_g5
-        shingle_hashes = np.fromiter(
-            (
-                int.from_bytes(hashlib.blake2b(g.encode("utf-8"), digest_size=8).digest(), "little") & MERSENNE_PRIME
-                for g in sampled_g5
-            ),
-            dtype=np.uint64,
-            count=len(sampled_g5),
-        )
+        w_slice = alpha_num_words[:4100]
+        if len(_WORD_HASH_CACHE) > 250000:
+            _WORD_HASH_CACHE.clear()
+        for w in set(w_slice):
+            if w not in _WORD_HASH_CACHE:
+                _WORD_HASH_CACHE[w] = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), digest_size=8).digest(), "little")
+        wh = np.fromiter((_WORD_HASH_CACHE[w] for w in w_slice), dtype=np.uint64, count=len(w_slice))
+        with np.errstate(over="ignore"):
+            h5 = (
+                (wh[:-4] * _SM_C0)
+                ^ (wh[1:-3] * _SM_C1)
+                ^ (wh[2:-2] * _SM_C2)
+                ^ (wh[3:-1] * _SM_C3)
+                ^ (wh[4:] * _SM_C4)
+            )
+            h5 = (h5 ^ (h5 >> np.uint64(30))) * _SM_C1
+            h5 = (h5 ^ (h5 >> np.uint64(27))) * _SM_C2
+            h5 = (h5 ^ (h5 >> np.uint64(31))) & _MH_P
+        shingle_hashes = np.unique(h5)
+        dup_5gram_frac = 1.0 - (shingle_hashes.size / h5.size)
     else:
         dup_5gram_frac = 0.0
         shingle_hashes = np.array([], dtype=np.uint64)
 
-    # 64-perm 确定性 MinHash 签名
+    # 128-perm 确定性无溢出 GF(2^61 - 1) MinHash 签名（高低 30/31 位拆分避免 uint64 乘法截断溢出）
     if shingle_hashes.size >= 4:
-        vals = (shingle_hashes[:, None] * _MH_A + _MH_B) % np.uint64(MERSENNE_PRIME)
+        x_lo = (shingle_hashes & _MH_MASK30)[:, None]
+        x_hi = (shingle_hashes >> np.uint64(30))[:, None]
+        p0 = x_lo * _MH_A_LO
+        p1 = x_lo * _MH_A_HI + x_hi * _MH_A_LO
+        p2 = x_hi * _MH_A_HI
+        t1 = ((p1 & _MH_MASK31) << np.uint64(30)) + (p1 >> np.uint64(31))
+        t2 = ((p2 & np.uint64(1)) << np.uint64(60)) + (p2 >> np.uint64(1))
+        vals = p0 + t1
+        vals = (vals & _MH_P) + (vals >> np.uint64(61))
+        vals = vals + t2 + _MH_B
+        vals = (vals & _MH_P) + (vals >> np.uint64(61))
+        vals = (vals & _MH_P) + (vals >> np.uint64(61))
+        vals = np.where(vals == _MH_P, np.uint64(0), vals)
         minhash_sig = vals.min(axis=0)
     else:
         minhash_sig = None
@@ -503,6 +534,7 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
         "is_high_rep": (dup_5gram_frac > 0.25 or dup_line_frac > 0.30),
         "exact_hash": exact_hash,
         "minhash_sig": minhash_sig,
+        "shingle_hashes": shingle_hashes,
         "grams13": grams13,
     }
 
@@ -553,10 +585,15 @@ def compute_minhash_lsh_overlaps(doc_records, jaccard_threshold):
         is_exact = bool(ra["exact_hash"] and ra["exact_hash"] == rb["exact_hash"])
         if is_exact:
             jac = 1.0
-        elif ra["minhash_sig"] is not None and rb["minhash_sig"] is not None:
-            jac = float(np.mean(ra["minhash_sig"] == rb["minhash_sig"]))
         else:
-            continue
+            sa, sb = ra["shingle_hashes"], rb["shingle_hashes"]
+            if sa.size == 0 or sb.size == 0:
+                continue
+            inter_n = int(np.intersect1d(sa, sb, assume_unique=True).size)
+            union_n = int(sa.size + sb.size - inter_n)
+            if union_n <= 0:
+                continue
+            jac = inter_n / union_n
 
         if jac < jaccard_threshold:
             continue
@@ -590,7 +627,8 @@ def evaluate_reference_model_bpb_quantiles(
     from tensor import Tensor
     from module import GPT2
     from runtime import Runtime
-    from gguf_checkpoint import load_gguf, read_gguf_metadata
+    import struct
+    from gguf_checkpoint import _read_exact, _read_string, _read_value, load_gguf, read_gguf_metadata
 
     meta = read_gguf_metadata(str(ckpt_path))
     cfg = json.loads(meta.get("autograd.model_config", "{}"))
@@ -602,6 +640,20 @@ def evaluate_reference_model_bpb_quantiles(
     if V != tokenizer.vocab_size:
         raise ValueError(f"参考模型词表大小 ({V}) 与当前分词器 ({tokenizer.vocab_size}) 不一致")
 
+    gguf_tensors = set()
+    with open(ckpt_path, "rb") as gf:
+        gf.seek(4)
+        _, t_cnt, m_cnt = struct.unpack("<IQQ", _read_exact(gf, 20))
+        for _ in range(m_cnt):
+            _read_string(gf)
+            _read_value(gf, struct.unpack("<I", _read_exact(gf, 4))[0])
+        for _ in range(t_cnt):
+            t_name = _read_string(gf)
+            n_dims = struct.unpack("<I", _read_exact(gf, 4))[0]
+            _read_exact(gf, 8 * n_dims + 12)
+            gguf_tensors.add(t_name)
+    has_final_norm = "final_norm_weight" in gguf_tensors
+
     eff_gemm = use_gemm if device == "cuda" else ("fp16" if (device == "mps" and use_gemm == "fp8") else use_gemm)
     eff_bf16 = bool(use_bf16) if device == "cuda" else False
 
@@ -610,12 +662,20 @@ def evaluate_reference_model_bpb_quantiles(
     backend = runtime.backend
 
     model = GPT2(V, C, T, n_head, 1, n_layer, np.float32, device)
+    if not has_final_norm and hasattr(model, "final_norm_weight"):
+        model.final_norm_weight.requires_grad = False
     for param in model.parameters():
         param.grad_dtype = "bf16" if runtime.use_bf16 else np.float32
 
     input_ids = Tensor((1, T), np.int32, device=device, requires_grad=False, init_val=None)
     labels = Tensor((1, T), np.int32, device=device, requires_grad=False, init_val=None)
-    loss_tensor = model(input_ids, targets=labels)
+    if has_final_norm:
+        loss_tensor = model(input_ids, targets=labels)
+    else:
+        x = model.tok_emb(input_ids)
+        for blk in model.blocks:
+            x = blk(x, model.rope_cos, model.rope_sin, mode="train")
+        loss_tensor = x.fused_linear_cross_entropy(model.lm_head.weight, labels)
 
     runtime.loss = loss_tensor
     runtime.build_topo(loss_tensor)
@@ -623,9 +683,10 @@ def evaluate_reference_model_bpb_quantiles(
     runtime.is_compiled = True
 
     load_gguf(str(ckpt_path), model, backend, cfg)
+    arch_tag = "含FinalRMSNorm" if has_final_norm else "旧版无FinalRMSNorm兼容图"
     print(
         f"[MODEL] 已加载参考模型 {ckpt_path.name} (step={meta.get('autograd.training_step')}, "
-        f"d{n_layer}, T={T}, device={device})，开始测算单文档 bpb 分位数...",
+        f"d{n_layer}, T={T}, {arch_tag}, device={device})，开始测算单文档 bpb 分位数...",
         flush=True,
     )
 
@@ -889,16 +950,20 @@ def main():
     ref_ckpt = None if args.no_model else auto_discover_ref_ckpt(args.ref_ckpt, ROOT_DIR.parent)
     if ref_ckpt is not None:
         t_bpb = time.perf_counter()
-        bpb_stats = evaluate_reference_model_bpb_quantiles(
-            ckpt_path=ref_ckpt,
-            per_ds_docs=per_ds_train_docs,
-            tokenizer=tokenizer,
-            device=args.device_type,
-            use_gemm=args.use_gemm,
-            use_bf16=args.use_bf16,
-            bpb_docs_per_dataset=args.bpb_docs_per_dataset,
-        )
-        print(f"[MODEL] 参考模型 bpb 分位数测算完成 ({time.perf_counter() - t_bpb:.1f}s)\n", flush=True)
+        try:
+            bpb_stats = evaluate_reference_model_bpb_quantiles(
+                ckpt_path=ref_ckpt,
+                per_ds_docs=per_ds_train_docs,
+                tokenizer=tokenizer,
+                device=args.device_type,
+                use_gemm=args.use_gemm,
+                use_bf16=args.use_bf16,
+                bpb_docs_per_dataset=args.bpb_docs_per_dataset,
+            )
+            print(f"[MODEL] 参考模型 bpb 分位数测算完成 ({time.perf_counter() - t_bpb:.1f}s)\n", flush=True)
+        except Exception as exc:
+            bpb_stats = {}
+            print(f"[MODEL-SKIP] 参考模型加载或推理跳过 ({exc})，继续输出全量文本与 MinHash 体检报告。\n", flush=True)
     else:
         print("[MODEL] 未启用或未找到参考 GGUF 模型，本次跳过 bpb 分位数探针（可用 --ref-ckpt 指定）。\n", flush=True)
 
