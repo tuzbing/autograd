@@ -1918,6 +1918,7 @@ class CudaBackend(Backend):
 			sub_r0 = 0
 			lg_off = (dl_base + ((rows * dl_ld * 2 + 63) & ~63)) if (need_grad and use_tc16) else dl_base
 			for sr in sub_map[rows]:
+				lg_off = (dl_base + (sub_r0 + sr) * dl_ld * 2) if (need_grad and use_tc16) else dl_base
 				logits_conf = scratch.gemm_configs[("logits", sr)]
 				if use_bf16:
 					self._dispatch_hgemm(logits_conf,
@@ -1935,7 +1936,7 @@ class CudaBackend(Backend):
 				self.ctx.dispatch("fused_linear_ce_logits_to_dlogits_kernel",
 					[work_id, targets.storage.ptr.buffer_id, row_loss.ptr.buffer_id, lse_id, rs_id],
 					[lg_off, targets.storage.ptr.offset, row_loss.ptr.offset, lse_off, rs_off],
-					[sr, V, row_base + sub_r0, N, scale_bits, (ng_flag | (lg_off - dl_base - sub_r0 * dl_ld * 2)) if (need_grad and use_tc16) else ng_flag, ignore_bits, z_bits],
+					[sr, V, row_base + sub_r0, N, scale_bits, ng_flag, ignore_bits, z_bits],
 					sr, 1, 1, ce_block_x)
 				sub_r0 += sr
 

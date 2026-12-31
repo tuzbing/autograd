@@ -368,10 +368,10 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 			else:
 				work_bytes = max(work_bytes, align_up(min_need, 64))
 
-			l2_cap = max(4 * V, 16 * 1024 * 1024, l2_bytes // 3)
+			l2_cap = max(4 * V, int(l2_bytes * 0.75))
 			raw_sr = max(1, min(N, l2_cap // (4 * V)))
 			sr_max = (raw_sr // 128) * 128 if raw_sr >= 128 else ((raw_sr // 16) * 16 if raw_sr >= 16 else raw_sr)
-			min_bm = 128 if (sr_max >= 128 and work_bytes >= (0 if use_xg_xnorm else align_up(128 * C * xn_eb, 64)) + align_up(128 * dl_ld * 2, 64) + 128 * V * 4) else 1
+			min_bm = 128 if sr_max >= 128 else 1
 
 			macro_rows, macro_subs = 1, (1,)
 			cand_ms = ([N] if N < 128 or N % 128 == 0 else []) + list(range((N // 128) * 128, 0, -128)) + [N] + list(range(min(N, 127), 0, -1))
@@ -387,15 +387,21 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 						macro_rows, macro_subs = m_cand, (m_cand,)
 						break
 					continue
-				dl_b = align_up(m_cand * dl_ld * 2, 64)
-				eval_xn_b = align_up(m_cand * C * xn_eb, 64) if use_xg_xnorm else 0
-				cap_r = min(m_cand, sr_max, (work_bytes - meta_b - max(dl_b, eval_xn_b)) // (4 * V))
-				if meta_b + dl_b + dxn_b > work_bytes or cap_r <= 0 or (m_cand >= min_bm and cap_r < min_bm):
+				if meta_b + align_up(m_cand * dl_ld * 2, 64) + dxn_b > work_bytes:
 					continue
-				sr_step = m_cand if m_cand <= cap_r else ((cap_r // 128) * 128 if cap_r >= 128 else ((cap_r // 16) * 16 if cap_r >= 16 else cap_r))
-				q_sr, r_sr = divmod(m_cand, sr_step)
-				macro_rows, macro_subs = m_cand, (sr_step,) * q_sr + ((r_sr,) if r_sr else ())
-				break
+				subs_tmp, r_cur, ok_m = [], 0, True
+				while r_cur < m_cand:
+					rem_r = m_cand - r_cur
+					cap_r = min(rem_r, sr_max, (work_bytes - meta_b - 2 * r_cur * dl_ld) // (2 * dl_ld + 4 * V))
+					if cap_r <= 0 or (rem_r >= min_bm and cap_r < min_bm):
+						ok_m = False
+						break
+					sr_cur = rem_r if rem_r <= cap_r else ((cap_r // 128) * 128 if cap_r >= 128 else ((cap_r // 16) * 16 if cap_r >= 16 else cap_r))
+					subs_tmp.append(sr_cur)
+					r_cur += sr_cur
+				if ok_m:
+					macro_rows, macro_subs = m_cand, tuple(subs_tmp)
+					break
 
 			sub_map = {macro_rows: macro_subs}
 			tail_m = N % macro_rows
@@ -404,12 +410,14 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 					sub_map[tail_m] = (tail_m,)
 				else:
 					meta_t = 0 if use_xg_xnorm else align_up(tail_m * C * xn_eb, 64)
-					dl_t = align_up(tail_m * dl_ld * 2, 64)
-					eval_xn_t = align_up(tail_m * C * xn_eb, 64) if use_xg_xnorm else 0
-					cap_t = min(tail_m, sr_max, (work_bytes - meta_t - max(dl_t, eval_xn_t)) // (4 * V))
-					sr_t = tail_m if tail_m <= cap_t else ((cap_t // 128) * 128 if cap_t >= 128 else ((cap_t // 16) * 16 if cap_t >= 16 else cap_t))
-					q_t, r_t = divmod(tail_m, sr_t)
-					sub_map[tail_m] = (sr_t,) * q_t + ((r_t,) if r_t else ())
+					subs_t, r_cur = [], 0
+					while r_cur < tail_m:
+						rem_r = tail_m - r_cur
+						cap_r = min(rem_r, sr_max, (work_bytes - meta_t - 2 * r_cur * dl_ld) // (2 * dl_ld + 4 * V))
+						sr_cur = rem_r if rem_r <= cap_r else ((cap_r // 128) * 128 if cap_r >= 128 else ((cap_r // 16) * 16 if cap_r >= 16 else cap_r))
+						subs_t.append(sr_cur)
+						r_cur += sr_cur
+					sub_map[tail_m] = tuple(subs_t)
 
 			slots = [
 				('row_loss', (N, 1), x.dtype),

@@ -4336,9 +4336,8 @@ __global__ __launch_bounds__(1024, 1) void fused_linear_ce_logits_to_dlogits_ker
     const bool compact_u16 = (need_grad & 8u) != 0u;
     const float z_loss = __uint_as_float(z_loss_bits);
     const uint32_t dl_ld = (V + 7u) & ~7u;
-    const size_t dl_back_u16 = (need_grad & ~15u) ? (size_t(need_grad & ~15u) >> 1) : (size_t(rows) * dl_ld);
     uint16_t* const out_u16_row = compact_u16
-        ? (reinterpret_cast<uint16_t*>(logits) - dl_back_u16 + size_t(r) * dl_ld)
+        ? (reinterpret_cast<uint16_t*>(logits) - size_t(rows) * dl_ld + size_t(r) * dl_ld)
         : reinterpret_cast<uint16_t*>(row_ptr);
 
     if (!valid) {
