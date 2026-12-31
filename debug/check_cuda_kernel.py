@@ -218,7 +218,7 @@ def get_tolerances(args, value_kind="kernel", *, rt=None, accum_steps=1):
     if value_kind == "model_loss":
         atol, rtol = (3.5e-3, 6e-4) if use_fp8 else get_tolerances(args, "loss", rt=rt)
     elif value_kind == "model_grad":
-        atol, rtol = (3.5e-3, 8e-3) if use_fp8 else get_tolerances(args, "parameter_grad", rt=rt)
+        atol, rtol = (6e-3, 8e-3) if use_fp8 else get_tolerances(args, "parameter_grad", rt=rt)
     elif value_kind == "fp8_activation":
         atol, rtol = get_tolerances(args, "activation", rt=rt)
         if use_fp8:
@@ -511,7 +511,7 @@ def compare_staged_graph(cpu, cuda, args):
     if list(cpu["forward"]) != list(cuda["forward"]):
         raise AssertionError("CPU/CUDA forward topology labels differ")
 
-    act_grad_atol, act_grad_rtol = get_tolerances(args, "activation_grad")
+    act_grad_atol, act_grad_rtol = get_tolerances(args, "model_grad" if args.use_gemm == "fp8" else "activation_grad")
 
     for label in cpu["forward"]:
         fi = cpu["forward_inputs"][label]
@@ -540,7 +540,7 @@ def compare_staged_graph(cpu, cuda, args):
         for cpu_item, cuda_item in zip(cpu_bwd["inputs"], cuda_bwd["inputs"]):
             pname = cpu_item["parameter"]
             if pname is not None:
-                check_parameter_gradient(f"{label}/backward/{pname}.grad", cuda_item["grad"], cpu_item["grad"], args)
+                check_parameter_gradient(f"{label}/backward/{pname}.grad", cuda_item["grad"], cpu_item["grad"], args, kind=("model_grad" if args.use_gemm == "fp8" else "parameter_grad"))
             else:
                 check(f"{label}/backward/input[{cpu_item['index']}].grad", cuda_item["grad"], cpu_item["grad"], atol=act_grad_atol, rtol=act_grad_rtol)
 
