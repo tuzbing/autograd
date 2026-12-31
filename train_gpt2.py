@@ -28,6 +28,8 @@ import gc
 import json
 import math
 import time
+import queue
+import threading
 import pickle
 import argparse
 from pathlib import Path
@@ -53,6 +55,74 @@ class DummyWandb:
 
     def finish(self):
         pass
+
+class PrefetchDataLoader:
+    def __init__(self, iterator, max_prefetch=128):
+        self._it = iterator
+        self._q = queue.Queue(maxsize=max_prefetch)
+        self._stop = threading.Event()
+        self._eof = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _put(self, item):
+        while not self._stop.is_set():
+            try:
+                self._q.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _worker(self):
+        try:
+            while not self._stop.is_set():
+                try:
+                    batch = next(self._it)
+                except StopIteration:
+                    self._put(("eof", None))
+                    return
+                if not self._put(("ok", batch)):
+                    return
+        except Exception as exc:
+            self._put(("err", exc))
+        finally:
+            if hasattr(self._it, "close"):
+                try:
+                    self._it.close()
+                except Exception:
+                    pass
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._eof:
+            raise StopIteration
+        waited = 0.0
+        while True:
+            try:
+                tag, payload = self._q.get(timeout=0.5)
+                break
+            except queue.Empty:
+                waited += 0.5
+                if waited > 0 and int(waited * 2) % 60 == 0:
+                    print(f"[DATA-IO] 预取队列已空，正在等待磁盘/云盘读取 ({int(waited)}s)...", flush=True)
+        if tag == "ok":
+            return payload
+        self._eof = True
+        if tag == "eof":
+            raise StopIteration
+        raise payload
+
+    def close(self):
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=2.0)
 
 
 class NanochatTokenizer:
@@ -90,14 +160,26 @@ def parse_args():
     p.add_argument(
         "--data-dir",
         type=str,
-        default=os.path.expanduser("~/Documents/datasets/p19"),
-        help="Single dataset dir or weighted specs 'path1:0.3,path2:0.7'",
+        default="../dataset",
+        help="Dataset root dir '../dataset', single dataset dir, or weighted specs 'p1:0.3,p2:0.7'",
     )
     p.add_argument(
         "--val-data-dir",
         type=str,
         default=None,
         help="Optional separate validation dir (defaults to first path in --data-dir)",
+    )
+    p.add_argument(
+        "--dataset-version",
+        type=str,
+        default="v1",
+        help="Dataset version under --data-dir: 'v1' (21 core sets), 'v2' (all 26 sets), or comma-separated folder names",
+    )
+    p.add_argument(
+        "--val-dataset-version",
+        type=str,
+        default="v1",
+        help="Validation dataset version: 'v1' (default fixed benchmark), 'v2', 'same', or comma-separated folder names",
     )
     p.add_argument(
         "--tokenizer-dir",
@@ -117,9 +199,8 @@ def parse_args():
     p.add_argument("--window-pattern", type=str, default="L")
 
     # Hardware & memory efficiency options
-    p.add_argument("--use-fp16-gemm", type=int, choices=[0, 1], default=1)
+    p.add_argument("--use-gemm", choices=["fp32", "fp16", "fp8"], default="fp32")
     p.add_argument("--use-bf16", type=int, choices=[0, 1], default=0)
-    p.add_argument("--use-fp8-gemm", type=int, choices=[0, 1], default=0)
     p.add_argument("--grad-dtype", choices=["fp32", "bf16"], default="fp32")
     p.add_argument("--optimizer-state", choices=["fp32", "8bit", "mini"], default="mini")
     p.add_argument("--max-norm", type=float, default=1.0)
@@ -137,7 +218,7 @@ def parse_args():
     p.add_argument("--final-lr-frac", type=float, default=0.05)
 
     # Dataloader tuning
-    p.add_argument("--parquet-batch-size", type=int, default=16)
+    p.add_argument("--parquet-batch-size", type=int, default=128)
     p.add_argument("--buffer-size", type=int, default=256)
 
     # Eval & checkpointing
@@ -198,38 +279,24 @@ def main():
     np.random.seed(42)
 
     device = args.device_type
-    use_bf16 = bool(args.use_bf16) and device == "cuda"
-    use_fp8_gemm = bool(args.use_fp8_gemm) and device == "cuda"
-    use_fp16_gemm = bool(args.use_fp16_gemm) and device in ("mps", "cuda")
     Runtime._default_runtime = Runtime(
         device=device,
-        use_fp16_gemm=use_fp16_gemm,
-        use_bf16=use_bf16,
-        use_fp8_gemm=use_fp8_gemm,
+        use_gemm=args.use_gemm,
+        use_bf16=bool(args.use_bf16),
     )
     runtime = Runtime.get_default()
     backend = runtime.backend
-    if bool(args.use_bf16) and not runtime.use_bf16:
-        print(
-            f"WARNING: --use-bf16 requires CUDA sm_80+ GPU "
-            f"(got device={device}, arch=sm_{runtime.device_info[3]}); "
-            f"falling back to bf16=False, fp16_gemm={runtime.use_fp16_gemm}"
-        )
-    if bool(args.use_fp8_gemm) and not runtime.use_fp8_gemm:
-        print(
-            f"WARNING: --use-fp8-gemm requires CUDA sm_89+ GPU "
-            f"(got device={device}, arch=sm_{runtime.device_info[3]}); "
-            f"falling back to fp8_gemm=False"
-        )
 
     # Verify dataset split resolution upfront
-    specs = parse_data_specs(args.data_dir)
+    specs = parse_data_specs(args.data_dir, dataset_version=args.dataset_version)
     for path, weight in specs:
         train_files = resolve_split_files(path, "train")
-        print(f"Dataset source ({weight * 100:.1f}%): {path} -> {len(train_files)} train file(s)")
-    val_spec = args.val_data_dir or specs[0][0]
-    val_files = resolve_split_files(val_spec, "val")
-    print(f"Validation source: {val_spec} -> {len(val_files)} val file(s)")
+        print(f"Dataset source [{args.dataset_version}] ({weight * 100:.1f}%): {path} -> {len(train_files)} train file(s)")
+    val_spec = args.val_data_dir or args.data_dir
+    val_ds_version = args.dataset_version if args.val_dataset_version == "same" else args.val_dataset_version
+    for path, weight in parse_data_specs(val_spec, dataset_version=val_ds_version):
+        val_files = resolve_split_files(path, "val")
+        print(f"Validation source [{val_ds_version}] ({weight * 100:.1f}%): {path} -> {len(val_files)} val file(s)")
 
     tokenizer = NanochatTokenizer(args.tokenizer_dir)
     vocab_size = tokenizer.vocab_size
@@ -302,7 +369,7 @@ def main():
         print(f"Planned training tokens : {total_tokens:,} ({total_tokens / matrix_params:.2f} tok/matrix_param)")
     else:
         print(f"Planned training        : {args.epochs} full epoch(s) over dataset")
-    print(f"Optimizer & precision   : state={args.optimizer_state}, grad={args.grad_dtype}, fp16_gemm={runtime.use_fp16_gemm}, bf16={runtime.use_bf16}, fp8_gemm={runtime.use_fp8_gemm}")
+    print(f"Optimizer & precision   : state={args.optimizer_state}, grad={args.grad_dtype}, use_gemm={runtime.use_gemm}, bf16={runtime.use_bf16}")
 
     input_ids = Tensor((B, T), np.int32, device=device, requires_grad=False, init_val=None)
     labels = Tensor((B, T), np.int32, device=device, requires_grad=False, init_val=None)
@@ -356,23 +423,33 @@ def main():
     def get_weight_decay(progress):
         return args.weight_decay * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
 
+    val_batches = []
+
     def evaluate_bpb():
-        val_loader = universal_bestfit_dataloader(
-            data_spec=val_spec,
-            tokenizer=tokenizer,
-            batch_size=B,
-            sequence_len=T,
-            split="val",
-            text_column=args.text_column,
-            parquet_batch_size=args.parquet_batch_size,
-            buffer_size=args.buffer_size,
-        )
-        eval_steps = max(1, args.eval_tokens // (B * T))
+        if not val_batches:
+            val_loader = universal_bestfit_dataloader(
+                data_spec=val_spec,
+                tokenizer=tokenizer,
+                batch_size=B,
+                sequence_len=T,
+                split="val",
+                text_column=args.text_column,
+                parquet_batch_size=args.parquet_batch_size,
+                buffer_size=min(args.buffer_size, 4),
+                dataset_version=val_ds_version,
+            )
+            eval_steps = max(1, args.eval_tokens // (B * T))
+            for eval_i in range(eval_steps):
+                if eval_i == 0 or (eval_i + 1) % 8 == 0 or eval_i + 1 == eval_steps:
+                    print(f"[EVAL] Prefetching validation batch {eval_i + 1}/{eval_steps}...", flush=True)
+                x_v, y_v, _ = next(val_loader)
+                val_batches.append((x_v, y_v))
+            val_loader.close()
+            del val_loader
         total_nats = 0.0
         total_bytes = 0
 
-        for _ in range(eval_steps):
-            x_val, y_val, _ = next(val_loader)
+        for x_val, y_val in val_batches:
             byte_counts = tokenizer.token_bytes[y_val]
             masked_targets = y_val.copy()
             masked_targets[byte_counts <= 0] = -1
@@ -388,17 +465,21 @@ def main():
 
         return float("inf") if total_bytes == 0 else total_nats / (math.log(2.0) * total_bytes)
 
-    train_loader = universal_bestfit_dataloader(
-        data_spec=args.data_dir,
-        tokenizer=tokenizer,
-        batch_size=B,
-        sequence_len=T,
-        split="train",
-        text_column=args.text_column,
-        parquet_batch_size=args.parquet_batch_size,
-        buffer_size=args.buffer_size,
-        max_epochs=args.epochs if num_iterations <= 0 else None,
-        start_state=resume_state,
+    train_loader = PrefetchDataLoader(
+        universal_bestfit_dataloader(
+            data_spec=args.data_dir,
+            tokenizer=tokenizer,
+            batch_size=B,
+            sequence_len=T,
+            split="train",
+            text_column=args.text_column,
+            parquet_batch_size=args.parquet_batch_size,
+            buffer_size=args.buffer_size,
+            max_epochs=args.epochs if num_iterations <= 0 else None,
+            start_state=resume_state,
+            dataset_version=args.dataset_version,
+        ),
+        max_prefetch=128,
     )
     dataloader_state = resume_state or {"epoch": 1, "pq_idx": 0, "rg_idx": 0, "progress": 0.0}
     data_exhausted = False
@@ -430,7 +511,7 @@ def main():
             if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
                 val_bpb = evaluate_bpb()
                 min_val_bpb = min(min_val_bpb, val_bpb)
-                print(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
+                print(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}", flush=True)
                 wandb_run.log({
                     "step": step,
                     "total_training_flops": flops_so_far,
@@ -512,7 +593,8 @@ def main():
                 f"loss: {debiased_loss:.6f}{norm_str} | lrm: {lrm:.2f} | "
                 f"dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | "
                 f"bf16_mfu: {mfu:.2f} | epoch: {epoch_info} | "
-                f"total time: {total_training_time / 60:.2f}m{eta_str}"
+                f"total time: {total_training_time / 60:.2f}m{eta_str}",
+                flush=True,
             )
 
             if step % 50 == 0:
@@ -559,6 +641,7 @@ def main():
         if val_bpb is not None:
             print(f"Minimum validation bpb: {min_val_bpb:.6f}")
     finally:
+        train_loader.close()
         backend.synchronize()
         wandb_run.finish()
         if gc_frozen:

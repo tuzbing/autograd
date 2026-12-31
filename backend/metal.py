@@ -583,7 +583,7 @@ class MetalBackend(Backend):
 		dw_bf16 = w.requires_grad and np.dtype(w.grad.storage.dtype) == np.dtype(np.uint16)
 
 		accumulate = bool(getattr(self, "accumulate_parameter_grads", False))
-		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False))
+		use_fp16_gemm = (getattr(self, "use_gemm", "fp32") == "fp16")
 		ce_fp16 = use_fp16_gemm and row_scale is None
 		need_grad = x.requires_grad or w.requires_grad
 		if row_scale is None:
@@ -1010,7 +1010,7 @@ class MetalBackend(Backend):
 		H = H2 // 2
 
 		eps_bits = struct.unpack("<i", struct.pack("<f", out.op.op.eps))[0]
-		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False))
+		use_fp16_gemm = (getattr(self, "use_gemm", "fp32") == "fp16")
 
 		gu = scratch["gu"]
 		hidden = scratch["hidden"]
@@ -1143,7 +1143,7 @@ class MetalBackend(Backend):
 		eps = out.op.op.eps 
 		eps_bits = struct.unpack('<i', struct.pack('<f', eps))[0]
 		accumulate = int(bool(getattr(self, "accumulate_parameter_grads", False)))
-		use_fp16_gemm = bool(getattr(self, "use_fp16_gemm", False))
+		use_fp16_gemm = (getattr(self, "use_gemm", "fp32") == "fp16")
 
 		gu = scratch['gu']
 		hidden = scratch['hidden']
