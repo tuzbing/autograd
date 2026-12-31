@@ -1916,6 +1916,7 @@ class CudaBackend(Backend):
 
 			# 2. L2 常驻子分块计算 FP32 logits_sub 并无竞争紧凑拼装为 16-bit dlogits [rows, V] (lda = V)
 			sub_r0 = 0
+			lg_off = (dl_base + ((rows * dl_ld * 2 + 63) & ~63)) if (need_grad and use_tc16) else dl_base
 			for sr in sub_map[rows]:
 				lg_off = (dl_base + (sub_r0 + sr) * dl_ld * 2) if (need_grad and use_tc16) else dl_base
 				logits_conf = scratch.gemm_configs[("logits", sr)]
