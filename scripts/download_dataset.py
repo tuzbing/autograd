@@ -19,9 +19,39 @@ import urllib.request
 from pathlib import Path
 
 import gzip
+import sqlite3
 
 PRINT_LOCK = threading.Lock()
 CHUNK_SIZE = 1024 * 1024  # 1 MB
+BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
+WIKI_TAIL_RE = re.compile(
+    r"\n##+\s*(?:See also|References|External links|Further reading|Notes|Bibliography)[ \t]*(?:\r?\n|$)",
+    re.IGNORECASE,
+)
+WIKI_TRIVIA_TITLE_RE = re.compile(
+    r"(?:^(?:list of |lists of |index of |bibliography of |timeline of \d|\d{3,4}s?$|\d{3,4}\s+in\s+)"
+    r"|^(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}$"
+    r"|\b(?:disambiguation|discography|filmography|videography|season \d+|episode \d+|episodes\)|football club|f\.c\.|infantry regiment|volunteer infantry|tank corps)\b"
+    r"|\bat the \d{4} (?:summer|winter) olympics\b"
+    r"|\b\d{4}\b.*\b(?:season|championships?|grand prix|nfl draft|nba draft|box office)\b)"
+)
+WIKI_META_PREFIXES = (
+    "wikipedia:", "template:", "category:", "portal:", "help:", "file:",
+    "image:", "special:", "module:", "draft:", "talk:", "user:", "mediawiki:",
+)
+EN_STOPWORDS = (" the ", " of ", " and ", " to ", " in ", " is ", " that ", " for ", " with ", " as ")
+LOGIC_DEDUCTION_TASKS = {
+    "logic_qa", "multistep_nli", "multistep_abduction", "defeasible_nli",
+    "logic_derivation", "unification_entailment", "rewrite_system", "lambda_reduction",
+    "metamath_core_select", "metamath_entailment", "analogical_case_matching",
+}
+FINEMATH_SKIP_DOMAINS = (
+    "libretexts.org", "stackexchange.com", "mathoverflow.net",
+    "arxiv.org", "proofwiki.org", "books.google.",
+)
+COSMO_BAD_FORMATS = ("story", "poem", "blog", "wikihow", "forum", "reddit", "social")
+COSMO_BAD_AUDIENCES = ("child", "kid", "grade_school", "middle_school", "layperson")
+WIKI_CORE_TITLES: set[str] = set()
 OFFLINE_FILTER_REPOS = {
     "common-pile/doab_filtered",
     "common-pile/pubmed_filtered",
@@ -32,6 +62,12 @@ OFFLINE_FILTER_REPOS = {
     "open-thoughts/OpenThoughts-114k",
     "common-pile/caselaw_access_project_filtered",
     "common-pile/stackv2_edu_filtered",
+    "yoonholee/olympiad-books-open-source",
+    "JackHsieh/peS2o-humanities",
+    "reasoning-core/procedural-pile",
+    "HuggingFaceTB/finemath",
+    "HuggingFaceTB/cosmopedia",
+    "HuggingFaceFW/finewiki",
 }
 STEM_SE_DOMAINS = (
     "://mathoverflow.net",
@@ -260,11 +296,36 @@ def download_one(
                         pf = pq.ParquetFile(part_path)
                         total_cnt = pf.metadata.num_rows
                         schema_names = set(pf.schema.names)
+                        text_only_repo = repo_id in (
+                            "JackHsieh/peS2o-humanities",
+                            "reasoning-core/procedural-pile",
+                            "HuggingFaceTB/finemath",
+                            "HuggingFaceTB/cosmopedia",
+                            "HuggingFaceFW/finewiki",
+                        )
                         if repo_id == "PleIAs/Telco-Common-Corpus":
                             cols = [c for c in ("text", "collection") if c in schema_names]
-                        else:
+                        elif repo_id == "open-thoughts/OpenThoughts-114k":
                             cols = [c for c in ("problem", "deepseek_reasoning", "deepseek_solution", "domain") if c in schema_names]
-                        out_schema = pa.schema([pf.schema_arrow.field(c) for c in cols])
+                        elif repo_id == "yoonholee/olympiad-books-open-source":
+                            cols = [c for c in ("text", "book_key") if c in schema_names]
+                        elif repo_id == "JackHsieh/peS2o-humanities":
+                            cols = [c for c in ("text", "s2_fields") if c in schema_names]
+                        elif repo_id == "reasoning-core/procedural-pile":
+                            cols = [c for c in ("task", "prompt", "answer") if c in schema_names]
+                        elif repo_id == "HuggingFaceTB/finemath":
+                            cols = [c for c in ("text", "url", "int_score", "token_count", "language", "language_score") if c in schema_names]
+                        elif repo_id == "HuggingFaceTB/cosmopedia":
+                            cols = [c for c in ("text", "format", "audience") if c in schema_names]
+                        else:
+                            cols = [c for c in ("title", "text", "in_language") if c in schema_names]
+                        if text_only_repo:
+                            out_schema = pa.schema([pa.field("text", pa.string())])
+                        elif repo_id == "yoonholee/olympiad-books-open-source":
+                            out_schema = pa.schema([pa.field("text", pa.string()), pa.field("book_key", pa.string())])
+                        else:
+                            out_schema = pa.schema([pf.schema_arrow.field(c) for c in cols])
+                        seen_olympiad: set[bytes] = set()
                         writer = None
                         try:
                             for rg_i in range(pf.num_row_groups):
@@ -274,27 +335,174 @@ def download_one(
                                 elif repo_id == "open-thoughts/OpenThoughts-114k" and "domain" in schema_names:
                                     if not any(str(v or "").strip().lower() not in ("math", "code") for v in pf.read_row_group(rg_i, columns=["domain"]).column(0).to_pylist()):
                                         continue
-                                for rb in pf.iter_batches(batch_size=2048, row_groups=[rg_i], columns=cols):
-                                    if repo_id == "PleIAs/Telco-Common-Corpus":
-                                        keep_idx = [
-                                            i for i, (c_v, t_v) in enumerate(zip(rb.column("collection").to_pylist(), rb.column("text").to_pylist()))
-                                            if c_v == "IETF-RFCs" and t_v
-                                        ]
-                                    else:
-                                        doms = rb.column("domain").to_pylist() if "domain" in cols else [""] * rb.num_rows
-                                        prbs = rb.column("problem").to_pylist()
-                                        rsns = rb.column("deepseek_reasoning").to_pylist() if "deepseek_reasoning" in cols else [""] * rb.num_rows
-                                        sols = rb.column("deepseek_solution").to_pylist() if "deepseek_solution" in cols else [""] * rb.num_rows
-                                        keep_idx = [
-                                            i for i, (d_v, p_v, r_v, s_v) in enumerate(zip(doms, prbs, rsns, sols))
-                                            if str(d_v or "").strip().lower() not in ("math", "code") and p_v and (r_v or s_v)
-                                        ]
-                                    if not keep_idx:
+                                elif repo_id == "yoonholee/olympiad-books-open-source" and "book_key" in schema_names:
+                                    if not any(v in ("napkin", "openlogic") for v in pf.read_row_group(rg_i, columns=["book_key"]).column(0).to_pylist()):
                                         continue
+                                elif repo_id == "JackHsieh/peS2o-humanities" and "s2_fields" in schema_names:
+                                    if not any("Philosophy" in (v or ()) for v in pf.read_row_group(rg_i, columns=["s2_fields"]).column(0).to_pylist()):
+                                        continue
+                                elif repo_id == "reasoning-core/procedural-pile" and "task" in schema_names:
+                                    if not (set(pf.read_row_group(rg_i, columns=["task"]).column(0).to_pylist()) & LOGIC_DEDUCTION_TASKS):
+                                        continue
+                                for rb in pf.iter_batches(batch_size=2048, row_groups=[rg_i], columns=cols):
+                                    if repo_id in ("PleIAs/Telco-Common-Corpus", "open-thoughts/OpenThoughts-114k"):
+                                        if repo_id == "PleIAs/Telco-Common-Corpus":
+                                            keep_idx = [
+                                                i for i, (c_v, t_v) in enumerate(zip(rb.column("collection").to_pylist(), rb.column("text").to_pylist()))
+                                                if c_v == "IETF-RFCs" and t_v
+                                            ]
+                                        else:
+                                            doms = rb.column("domain").to_pylist() if "domain" in cols else [""] * rb.num_rows
+                                            prbs = rb.column("problem").to_pylist()
+                                            rsns = rb.column("deepseek_reasoning").to_pylist() if "deepseek_reasoning" in cols else [""] * rb.num_rows
+                                            sols = rb.column("deepseek_solution").to_pylist() if "deepseek_solution" in cols else [""] * rb.num_rows
+                                            keep_idx = [
+                                                i for i, (d_v, p_v, r_v, s_v) in enumerate(zip(doms, prbs, rsns, sols))
+                                                if str(d_v or "").strip().lower() not in ("math", "code") and p_v and (r_v or s_v)
+                                            ]
+                                        if not keep_idx:
+                                            continue
+                                        out_rb = rb.take(keep_idx)
+                                    elif repo_id == "yoonholee/olympiad-books-open-source":
+                                        out_texts, out_bks = [], []
+                                        bks = rb.column("book_key").to_pylist() if "book_key" in cols else [""] * rb.num_rows
+                                        for t_v, bk_v in zip(rb.column("text").to_pylist(), bks):
+                                            if bk_v not in ("napkin", "openlogic") or not t_v:
+                                                continue
+                                            raw_t = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
+                                            if not raw_t or "ko-fi.com" in raw_t.lower():
+                                                continue
+                                            dedup_p, seen_p = [], set()
+                                            for para in raw_t.split("\n\n"):
+                                                ps = para.strip()
+                                                if not ps:
+                                                    continue
+                                                if len(ps) >= 80:
+                                                    if ps in seen_p:
+                                                        continue
+                                                    seen_p.add(ps)
+                                                dedup_p.append(ps)
+                                            clean_t = "\n\n".join(dedup_p)
+                                            if not clean_t:
+                                                continue
+                                            h_key = hashlib.blake2b(clean_t.encode("utf-8"), digest_size=16).digest()
+                                            if h_key in seen_olympiad:
+                                                continue
+                                            seen_olympiad.add(h_key)
+                                            out_texts.append(clean_t)
+                                            out_bks.append(str(bk_v))
+                                        if not out_texts:
+                                            continue
+                                        out_rb = pa.RecordBatch.from_arrays(
+                                            [pa.array(out_texts, type=pa.string()), pa.array(out_bks, type=pa.string())],
+                                            schema=out_schema,
+                                        )
+                                    else:
+                                        out_texts = []
+                                        if repo_id == "JackHsieh/peS2o-humanities":
+                                            flds = rb.column("s2_fields").to_pylist() if "s2_fields" in cols else [["Philosophy"]] * rb.num_rows
+                                            keep_i = [i for i, f_v in enumerate(flds) if "Philosophy" in (f_v or ())]
+                                            if keep_i:
+                                                for t_v in rb.take(keep_i).column("text").to_pylist():
+                                                    if not t_v:
+                                                        continue
+                                                    t_s = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
+                                                    if len(t_s) < 4096:
+                                                        continue
+                                                    smp = t_s[:8192]
+                                                    toks = smp.split()
+                                                    if (
+                                                        sum(ord(ch) < 128 for ch in smp) / len(smp) < 0.96
+                                                        or sum(sw in smp.lower() for sw in EN_STOPWORDS) < 4
+                                                        or len(toks) < 200
+                                                        or sum(any(ch.isalpha() for ch in w) for w in toks) / len(toks) < 0.68
+                                                    ):
+                                                        continue
+                                                    out_texts.append(t_s)
+                                        elif repo_id == "reasoning-core/procedural-pile":
+                                            keep_i = [i for i, k_v in enumerate(rb.column("task").to_pylist()) if k_v in LOGIC_DEDUCTION_TASKS]
+                                            if keep_i:
+                                                sub_rb = rb.take(keep_i)
+                                                for p_v, a_v in zip(sub_rb.column("prompt").to_pylist(), sub_rb.column("answer").to_pylist()):
+                                                    if not p_v or not a_v:
+                                                        continue
+                                                    p_s = BAD_CHARS_RE.sub("", str(p_v)).strip()
+                                                    a_s = BAD_CHARS_RE.sub("", str(a_v)).strip()
+                                                    if p_s and a_s:
+                                                        out_texts.append(f"{p_s}\n\nAnswer:\n{a_s}")
+                                        elif repo_id == "HuggingFaceTB/finemath":
+                                            txts = rb.column("text").to_pylist()
+                                            urls = rb.column("url").to_pylist() if "url" in cols else [""] * rb.num_rows
+                                            scrs = rb.column("int_score").to_pylist() if "int_score" in cols else [4] * rb.num_rows
+                                            tkcs = rb.column("token_count").to_pylist() if "token_count" in cols else [1024] * rb.num_rows
+                                            lngs = rb.column("language").to_pylist() if "language" in cols else ["en"] * rb.num_rows
+                                            lscs = rb.column("language_score").to_pylist() if "language_score" in cols else [1.0] * rb.num_rows
+                                            for t_v, u_v, sc_v, tk_v, lg_v, ls_v in zip(txts, urls, scrs, tkcs, lngs, lscs):
+                                                if (
+                                                    not t_v
+                                                    or (sc_v is not None and int(sc_v) < 4)
+                                                    or (lg_v and str(lg_v).strip().lower() != "en")
+                                                    or (ls_v is not None and float(ls_v) < 0.88)
+                                                    or (tk_v is not None and not (256 <= int(tk_v) <= 16384))
+                                                ):
+                                                    continue
+                                                u_low = str(u_v or "").lower()
+                                                if any(dom in u_low for dom in FINEMATH_SKIP_DOMAINS):
+                                                    continue
+                                                t_s = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
+                                                smp = t_s[:8192]
+                                                if len(t_s) < 1024 or sum(ord(ch) < 128 for ch in smp) / len(smp) < 0.95:
+                                                    continue
+                                                out_texts.append(t_s)
+                                        elif repo_id == "HuggingFaceTB/cosmopedia":
+                                            txts = rb.column("text").to_pylist()
+                                            fmts = rb.column("format").to_pylist() if "format" in cols else [""] * rb.num_rows
+                                            auds = rb.column("audience").to_pylist() if "audience" in cols else [""] * rb.num_rows
+                                            for t_v, fm_v, au_v in zip(txts, fmts, auds):
+                                                if not t_v:
+                                                    continue
+                                                fm_low = str(fm_v or "").strip().lower()
+                                                au_low = str(au_v or "").strip().lower()
+                                                if any(b in fm_low for b in COSMO_BAD_FORMATS) or any(b in au_low for b in COSMO_BAD_AUDIENCES):
+                                                    continue
+                                                t_s = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
+                                                if len(t_s) >= 1500:
+                                                    out_texts.append(t_s)
+                                        else:
+                                            ttls = rb.column("title").to_pylist() if "title" in cols else [""] * rb.num_rows
+                                            lngs = rb.column("in_language").to_pylist() if "in_language" in cols else ["en"] * rb.num_rows
+                                            keep_i = [
+                                                i for i, (ttl_v, lg_v) in enumerate(zip(ttls, lngs))
+                                                if (not lg_v or str(lg_v).strip().lower() == "en")
+                                                and re.sub(r"[\s_]+", " ", str(ttl_v or "").strip()).lower() in WIKI_CORE_TITLES
+                                            ]
+                                            if keep_i:
+                                                for t_v in rb.take(keep_i).column("text").to_pylist():
+                                                    if not t_v:
+                                                        continue
+                                                    t_s = str(t_v).replace("\x0c", "\n")
+                                                    tail_m = WIKI_TAIL_RE.search(t_s)
+                                                    if tail_m:
+                                                        t_s = t_s[:tail_m.start()]
+                                                    t_s = BAD_CHARS_RE.sub("", t_s).strip()
+                                                    if len(t_s) > 12000:
+                                                        cut = t_s.rfind("\n\n", 6000, 12000)
+                                                        if cut == -1:
+                                                            cut = t_s.rfind("\n", 6000, 12000)
+                                                        if cut == -1:
+                                                            cut = t_s.rfind(". ", 6000, 12000)
+                                                            if cut != -1:
+                                                                cut += 1
+                                                        t_s = t_s[:cut if cut != -1 else 12000].strip()
+                                                    if len(t_s) >= 1200:
+                                                        out_texts.append(t_s)
+                                        if not out_texts:
+                                            continue
+                                        out_rb = pa.RecordBatch.from_arrays([pa.array(out_texts, type=pa.string())], schema=out_schema)
                                     if writer is None:
                                         writer = pq.ParquetWriter(filt_tmp, out_schema, compression="zstd")
-                                    writer.write_batch(rb.take(keep_idx))
-                                    kept_cnt += len(keep_idx)
+                                    writer.write_batch(out_rb)
+                                    kept_cnt += out_rb.num_rows
                             if writer is None and keep_empty:
                                 writer = pq.ParquetWriter(filt_tmp, out_schema, compression="zstd")
                         finally:
@@ -332,9 +540,21 @@ def download_one(
                                 if not isinstance(text, str) or not text:
                                     continue
                                 meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
+                                text = BAD_CHARS_RE.sub("", text.replace("\x0c", "\n")).strip()
+                                if not text:
+                                    continue
                                 if repo_id == "common-pile/doab_filtered":
                                     lang = str(meta.get("language") or "en").strip().lower()
                                     if not lang.startswith("en") or len(text) < 4096:
+                                        continue
+                                    smp = text[:16384]
+                                    toks = smp.split()
+                                    if (
+                                        sum(ord(ch) < 128 for ch in smp) / len(smp) < 0.94
+                                        or len(toks) < 200
+                                        or sum(any(ch.isalpha() for ch in w) for w in toks) / len(toks) < 0.68
+                                        or len({tuple(toks[i:i + 5]) for i in range(len(toks) - 4)}) / max(1, len(toks) - 4) < 0.78
+                                    ):
                                         continue
                                 elif repo_id == "common-pile/pubmed_filtered":
                                     lang = str(meta.get("language") or "en").strip().lower()
@@ -364,6 +584,15 @@ def download_one(
                                 elif repo_id == "common-pile/regulations_filtered":
                                     if len(text) < 16384:
                                         continue
+                                    smp = text[:16384]
+                                    toks = smp.split()
+                                    if (
+                                        sum(ord(ch) < 128 for ch in smp) / len(smp) < 0.94
+                                        or len(toks) < 200
+                                        or sum(any(ch.isalpha() for ch in w) for w in toks) / len(toks) < 0.68
+                                        or len({tuple(toks[i:i + 5]) for i in range(len(toks) - 4)}) / max(1, len(toks) - 4) < 0.78
+                                    ):
+                                        continue
                                 elif repo_id == "common-pile/caselaw_access_project_filtered":
                                     if len(text) < 32768:
                                         continue
@@ -373,6 +602,8 @@ def download_one(
                                         continue
                                     ext = str(meta.get("extension", "")).lstrip(".").lower()
                                     if ext and ext not in ("py", "c", "cpp", "cc", "cxx", "h", "hpp", "rs"):
+                                        continue
+                                    if sum(ord(ch) < 128 for ch in text) / len(text) < 0.96:
                                         continue
                                 elif repo_id == "common-pile/stackexchange_filtered":
                                     site_str = str(meta.get("url") or obj.get("url") or meta).lower()
@@ -442,11 +673,15 @@ def main() -> None:
         ("abisee/cnn_dailymail", "main", "3.0.0"),
         ("yoonholee/olympiad-books-open-source", "main", "data"),
         ("avewright/proofwiki-math", "refs%2Fconvert%2Fparquet", "default/train"),
-        ("malteos/philpapers-2023-10-28", "main", ""),
+        ("JackHsieh/peS2o-humanities", "main", ""),
+        ("reasoning-core/procedural-pile", "refs%2Fconvert%2Fparquet", "default/train"),
         ("AiresPucrs/stanford-encyclopedia-philosophy", "main", ""),
         ("common-pile/stackv2_edu_filtered", "main", ""),
         ("common-pile/python_enhancement_proposals_filtered", "main", ""),
         ("common-pile/libretexts_filtered", "main", ""),
+        ("HuggingFaceTB/finemath", "main", "finemath-4plus"),
+        ("HuggingFaceTB/cosmopedia", "main", "data"),
+        ("HuggingFaceFW/finewiki", "main", "data/enwiki"),
         ("common-pile/public_domain_review_filtered", "main", ""),
         ("incrediblecrab/us-crs-research-papers", "main", "data"),
         ("common-pile/caselaw_access_project_filtered", "main", ""),
@@ -506,6 +741,8 @@ def main() -> None:
                 files = [f for f in files if not Path(f["path"]).name.lower().startswith("test-")]
             elif repo_id == "nvidia/OpenMathReasoning":
                 files = [f for f in files if Path(f["path"]).name.lower().startswith(("cot-", "tir-"))]
+            elif repo_id == "HuggingFaceTB/cosmopedia":
+                files = [f for f in files if any(seg in f["path"] for seg in ("/stanford/", "/openstax/", "/auto_math_text/"))]
         except Exception as e:
             log(f"获取文件列表失败 ({repo_id}): {e}")
             sys.exit(1)
@@ -517,6 +754,117 @@ def main() -> None:
         max(files, key=lambda x: x["path"])["is_last"] = True
         total_size = sum(f["size"] or 0 for f in files)
         log(f"[{repo_id}] 共发现 {len(files)} 个数据文件，总大小约 {format_size(total_size)}，保存目录: {output_dir}\n")
+
+        if repo_id == "HuggingFaceFW/finewiki" and not WIKI_CORE_TITLES:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            wiki_cache = output_dir / ".wiki_core_titles.json"
+            if wiki_cache.exists():
+                WIKI_CORE_TITLES.update(json.loads(wiki_cache.read_text(encoding="utf-8")))
+            else:
+                log("[finewiki] 正在构建中高频核心世界知识白名单 (Wikipedia Vital L5 + NeuML pageviews.sqlite)...")
+                opener = urllib.request.build_opener(SafeRedirectHandler())
+                vital_base = os.environ.get("WIKI_VITAL_BASE", "https://en.wikipedia.org/wiki/Wikipedia:Vital_articles/data").rstrip("/")
+                raw_titles: set[str] = set()
+                for vk in list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["others"]:
+                    v_url = f"{vital_base}/{vk}.json?action=raw"
+                    for att in range(1, args.retries + 1):
+                        try:
+                            v_req = urllib.request.Request(
+                                v_url,
+                                headers={"User-Agent": "autograd-pretrain-downloader/1.0 (research)"},
+                            )
+                            with opener.open(v_req, timeout=args.timeout) as v_resp:
+                                v_obj = json.loads(v_resp.read().decode("utf-8"))
+                            if isinstance(v_obj, dict):
+                                for tk in v_obj:
+                                    raw_titles.add(re.sub(r"[\s_]+", " ", str(tk).strip()).lower())
+                            break
+                        except Exception as e:
+                            if att == args.retries:
+                                raise RuntimeError(f"拉取 Vital L5 ({vk}.json) 失败: {e}") from e
+                            time.sleep(min(2**att, 15))
+                pv_url = f"{args.endpoint.rstrip('/')}/datasets/NeuML/wikipedia-20240101/resolve/main/pageviews.sqlite"
+                pv_tmp = output_dir / ".pageviews.sqlite.part"
+                for att in range(1, args.retries + 1):
+                    try:
+                        pv_exist = pv_tmp.stat().st_size if pv_tmp.exists() else 0
+                        pv_hdr = {"Range": f"bytes={pv_exist}-"} if pv_exist > 0 else {}
+                        pv_req = urllib.request.Request(pv_url, headers=make_headers(args.token, pv_hdr))
+                        try:
+                            with opener.open(pv_req, timeout=args.timeout) as pv_resp:
+                                pv_mode = "ab" if (pv_exist > 0 and pv_resp.status == 206) else "wb"
+                                with pv_tmp.open(pv_mode) as pf_out:
+                                    while pv_chunk := pv_resp.read(CHUNK_SIZE):
+                                        pf_out.write(pv_chunk)
+                        except urllib.error.HTTPError as he:
+                            if he.code == 416 and pv_exist > 0:
+                                pass
+                            else:
+                                raise
+                        conn = sqlite3.connect(str(pv_tmp))
+                        pv_titles: set[str] = set()
+                        try:
+                            cur = conn.cursor()
+                            tbls = [
+                                r[0] for r in cur.execute(
+                                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                                ).fetchall()
+                            ]
+                            picked_sql = None
+                            t_prio = {"title": 0, "page": 1, "article": 2, "name": 3}
+                            n_prio = {"views": 0, "pageviews": 1, "count": 2, "total": 3, "percentile": 4, "score": 5}
+                            for tb in tbls:
+                                sample_rows = cur.execute(f'SELECT * FROM "{tb}" LIMIT 20').fetchall()
+                                if not sample_rows:
+                                    continue
+                                col_names = [d[0] for d in cur.description]
+                                str_cands, num_cands = [], []
+                                for ci, cn in enumerate(col_names):
+                                    cl = cn.lower()
+                                    vals = [r[ci] for r in sample_rows if r[ci] is not None]
+                                    if not vals:
+                                        continue
+                                    if all(isinstance(v, (int, float)) for v in vals):
+                                        num_cands.append((n_prio.get(cl, 10 + ci), cn))
+                                    elif any(isinstance(v, str) and any(ch.isalpha() for ch in v) for v in vals):
+                                        if cl not in ("project", "domain", "lang", "language", "wiki", "wikiname"):
+                                            str_cands.append((t_prio.get(cl, 10 + ci), cn))
+                                if str_cands and num_cands:
+                                    str_cands.sort()
+                                    num_cands.sort()
+                                    picked_sql = f'SELECT "{str_cands[0][1]}" FROM "{tb}" ORDER BY "{num_cands[0][1]}" DESC LIMIT 150000'
+                                    break
+                            if not picked_sql:
+                                raise RuntimeError(f"无法识别 pageviews.sqlite 表结构: {tbls}")
+                            for (raw_t,) in cur.execute(picked_sql):
+                                if raw_t:
+                                    uq_t = urllib.parse.unquote(str(raw_t))
+                                    pv_titles.add(re.sub(r"[\s_]+", " ", uq_t.strip()).lower())
+                        finally:
+                            conn.close()
+                        if len(pv_titles) < 50000:
+                            raise RuntimeError(f"pageviews.sqlite 独立词条异常过少 ({len(pv_titles)} 条)")
+                        raw_titles.update(pv_titles)
+                        pv_tmp.unlink(missing_ok=True)
+                        break
+                    except Exception as e:
+                        if isinstance(e, sqlite3.DatabaseError):
+                            pv_tmp.unlink(missing_ok=True)
+                        if att == args.retries:
+                            raise RuntimeError(f"处理 pageviews.sqlite 失败: {e}") from e
+                        time.sleep(min(2**att, 15))
+                clean_titles = sorted(
+                    nt for nt in raw_titles
+                    if nt
+                    and nt != "main page"
+                    and not nt.startswith(WIKI_META_PREFIXES)
+                    and not WIKI_TRIVIA_TITLE_RE.search(nt)
+                )
+                if len(clean_titles) < 30000:
+                    raise RuntimeError(f"finewiki 核心白名单异常过少 ({len(clean_titles)} 条)，中止缓存")
+                wiki_cache.write_text(json.dumps(clean_titles, ensure_ascii=False), encoding="utf-8")
+                WIKI_CORE_TITLES.update(clean_titles)
+            log(f"[finewiki] 核心实体与概念白名单就绪: 共 {len(WIKI_CORE_TITLES)} 个词条")
 
         failed: list[tuple[str, str]] = []
         start_time = time.monotonic()
