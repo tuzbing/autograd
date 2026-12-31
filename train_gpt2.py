@@ -170,18 +170,6 @@ def parse_args():
         help="Optional separate validation dir (defaults to first path in --data-dir)",
     )
     p.add_argument(
-        "--dataset-version",
-        type=str,
-        default="v1",
-        help="Dataset version under --data-dir: 'v1' (21 core sets), 'v2' (all 26 sets), or comma-separated folder names",
-    )
-    p.add_argument(
-        "--val-dataset-version",
-        type=str,
-        default="v1",
-        help="Validation dataset version: 'v1' (default fixed benchmark), 'v2', 'same', or comma-separated folder names",
-    )
-    p.add_argument(
         "--tokenizer-dir",
         type=str,
         default=os.path.join(
@@ -204,6 +192,7 @@ def parse_args():
     p.add_argument("--grad-dtype", choices=["fp32", "bf16"], default="fp32")
     p.add_argument("--optimizer-state", choices=["fp32", "8bit", "mini"], default="mini")
     p.add_argument("--max-norm", type=float, default=1.0)
+    p.add_argument("--z-loss", type=float, default=1e-4)
 
     # Batch & optimization schedule
     p.add_argument("--num-iterations", type=int, default=-1, help="Max steps (-1 = train full dataset for --epochs)")
@@ -288,15 +277,14 @@ def main():
     backend = runtime.backend
 
     # Verify dataset split resolution upfront
-    specs = parse_data_specs(args.data_dir, dataset_version=args.dataset_version)
+    specs = parse_data_specs(args.data_dir)
     for path, weight in specs:
         train_files = resolve_split_files(path, "train")
-        print(f"Dataset source [{args.dataset_version}] ({weight * 100:.1f}%): {path} -> {len(train_files)} train file(s)")
+        print(f"Dataset source ({weight * 100:.1f}%): {path} -> {len(train_files)} train file(s)")
     val_spec = args.val_data_dir or args.data_dir
-    val_ds_version = args.dataset_version if args.val_dataset_version == "same" else args.val_dataset_version
-    for path, weight in parse_data_specs(val_spec, dataset_version=val_ds_version):
+    for path, weight in parse_data_specs(val_spec):
         val_files = resolve_split_files(path, "val")
-        print(f"Validation source [{val_ds_version}] ({weight * 100:.1f}%): {path} -> {len(val_files)} val file(s)")
+        print(f"Validation source ({weight * 100:.1f}%): {path} -> {len(val_files)} val file(s)")
 
     tokenizer = NanochatTokenizer(args.tokenizer_dir)
     vocab_size = tokenizer.vocab_size
@@ -342,6 +330,7 @@ def main():
         args.depth,
         np.float32,
         device,
+        z_loss=args.z_loss,
     )
     param_grad_dtype = {"fp32": np.float32, "bf16": "bf16"}[args.grad_dtype]
     for param in model.parameters():
@@ -436,7 +425,6 @@ def main():
                 text_column=args.text_column,
                 parquet_batch_size=args.parquet_batch_size,
                 buffer_size=min(args.buffer_size, 4),
-                dataset_version=val_ds_version,
             )
             eval_steps = max(1, args.eval_tokens // (B * T))
             for eval_i in range(eval_steps):
@@ -449,19 +437,27 @@ def main():
         total_nats = 0.0
         total_bytes = 0
 
-        for x_val, y_val in val_batches:
-            byte_counts = tokenizer.token_bytes[y_val]
-            masked_targets = y_val.copy()
-            masked_targets[byte_counts <= 0] = -1
+        ce_op = loss.op.op
+        saved_z_loss = getattr(ce_op, "z_loss", 0.0)
+        ce_op.z_loss = 0.0
+        backend._eval_no_grad = True
+        try:
+            for x_val, y_val in val_batches:
+                byte_counts = tokenizer.token_bytes[y_val]
+                masked_targets = y_val.copy()
+                masked_targets[byte_counts <= 0] = -1
 
-            backend.copy_from_host(input_ids, x_val)
-            backend.copy_from_host(labels, masked_targets)
-            runtime.forward()
-            backend.synchronize()
+                backend.copy_from_host(input_ids, x_val)
+                backend.copy_from_host(labels, masked_targets)
+                runtime.forward()
+                backend.synchronize()
 
-            mean_nll = float(np.asarray(backend.copy_to_host(loss)).reshape(-1)[0])
-            total_nats += mean_nll * B * T
-            total_bytes += int(byte_counts.sum())
+                mean_nll = float(np.asarray(backend.copy_to_host(loss)).reshape(-1)[0])
+                total_nats += mean_nll * B * T
+                total_bytes += int(byte_counts.sum())
+        finally:
+            ce_op.z_loss = saved_z_loss
+            backend._eval_no_grad = False
 
         return float("inf") if total_bytes == 0 else total_nats / (math.log(2.0) * total_bytes)
 
@@ -477,7 +473,6 @@ def main():
             buffer_size=args.buffer_size,
             max_epochs=args.epochs if num_iterations <= 0 else None,
             start_state=resume_state,
-            dataset_version=args.dataset_version,
         ),
         max_prefetch=128,
     )

@@ -13,6 +13,9 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 import gzip
+import re
+
+BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
 TEXT_COLUMN_CANDIDATES = ("text", "article", "content", "markdown", "body", "code")
 SUPPORTED_EXTS = (".parquet", ".json.gz", ".jsonl.gz", ".jsonl", ".ndjson", ".txt")
 DEFAULT_DATASET_WEIGHTS = {
@@ -21,10 +24,14 @@ DEFAULT_DATASET_WEIGHTS = {
     "libretexts_filtered": 0.14,
     "olympiad-books-open-source": 0.01,
     "proofwiki-math": 0.02,
-    "philpapers-2023-10-28": 0.05,
+    "peS2o-humanities": 0.025,
+    "procedural-pile": 0.035,
     "stanford-encyclopedia-philosophy": 0.02,
     "stackv2_edu_filtered": 0.15,
     "python_enhancement_proposals_filtered": 0.01,
+    "finemath": 0.10,
+    "cosmopedia": 0.06,
+    "finewiki": 0.06,
     "public_domain_review_filtered": 0.005,
     "us-crs-research-papers": 0.025,
     "caselaw_access_project_filtered": 0.04,
@@ -43,18 +50,15 @@ DEFAULT_DATASET_WEIGHTS = {
     "regulations_filtered": 0.015,
     "stackexchange_filtered": 0.03,
 }
-V2_EXTRA_DATASETS = {
-    "doab_filtered",
-    "pubmed_filtered",
-    "uk_hansard_filtered",
-    "regulations_filtered",
-    "stackexchange_filtered",
-}
 
 ROW_SPLIT_DATASETS = {
     "libretexts_filtered",
     "olympiad-books-open-source",
     "proofwiki-math",
+    "peS2o-humanities",
+    "stackv2_edu_filtered",
+    "cosmopedia",
+    "finewiki",
     "gsm8k",
     "hendrycks_math",
     "OpenMathReasoning",
@@ -162,22 +166,39 @@ def _split_long_text(text, max_chars=32768):
     return chunks
 
 def _extract_record_text(obj, ds_name, preferred_col=None):
+    txt = None
     if ds_name == "olympiad-books-open-source":
-        return obj.get("text") if obj.get("book_key") in ("napkin", "openlogic") else None
-    if ds_name == "proofwiki-math":
+        if obj.get("book_key") not in ("napkin", "openlogic"):
+            return None
+        raw_t = str(obj.get("text") or "").strip()
+        if not raw_t or "ko-fi.com" in raw_t.lower():
+            return None
+        dedup_paras = []
+        seen_paras = set()
+        for para in raw_t.split("\n\n"):
+            p_strip = para.strip()
+            if not p_strip:
+                continue
+            if len(p_strip) >= 80:
+                if p_strip in seen_paras:
+                    continue
+                seen_paras.add(p_strip)
+            dedup_paras.append(p_strip)
+        txt = "\n\n".join(dedup_paras)
+    elif ds_name == "proofwiki-math":
         prob, sol = obj.get("problem"), obj.get("solution")
         if not prob or not sol:
             return None
         title = obj.get("title") or ""
-        return f"{title}\n\nTheorem:\n{prob}\n\nProof:\n{sol}".strip()
-    if ds_name == "Telco-Common-Corpus":
-        return obj.get("text") if obj.get("collection") == "IETF-RFCs" else None
-    if ds_name == "libretexts_filtered":
+        txt = f"{title}\n\nTheorem:\n{prob}\n\nProof:\n{sol}".strip()
+    elif ds_name == "Telco-Common-Corpus":
+        txt = obj.get("text") if obj.get("collection") == "IETF-RFCs" else None
+    elif ds_name == "libretexts_filtered":
         meta_s = str(obj.get("metadata") or "").lower()
         if "workforce.libretexts.org" in meta_s or "med.libretexts.org" in meta_s:
             return None
-        return obj.get("text")
-    if ds_name == "stackv2_edu_filtered":
+        txt = obj.get("text")
+    elif ds_name == "stackv2_edu_filtered":
         score = obj.get("int_score")
         if score is not None and int(score) < 4:
             return None
@@ -185,51 +206,80 @@ def _extract_record_text(obj, ds_name, preferred_col=None):
         ext = str(meta.get("extension", "") if isinstance(meta, dict) else "").lstrip(".").lower()
         if ext and ext not in ("py", "c", "cpp", "cc", "cxx", "h", "hpp", "rs"):
             return None
-        return obj.get("text")
-    if ds_name == "caselaw_access_project_filtered":
-        txt = obj.get("text")
-        return txt if (txt and len(txt) >= 32768) else None
-    if ds_name == "gsm8k":
+        raw_t = str(obj.get("text") or "")
+        if not raw_t or sum(ord(ch) < 128 for ch in raw_t) / len(raw_t) < 0.96:
+            return None
+        txt = raw_t
+    elif ds_name == "caselaw_access_project_filtered":
+        raw_t = obj.get("text")
+        txt = raw_t if (raw_t and len(raw_t) >= 32768) else None
+    elif ds_name == "gsm8k":
         q, a = obj.get("question"), obj.get("answer")
-        return f"Question:\n{q}\n\nReasoning:\n{a}" if (q and a) else None
-    if ds_name == "hendrycks_math":
+        txt = f"Question:\n{q}\n\nReasoning:\n{a}" if (q and a) else None
+    elif ds_name == "hendrycks_math":
         p, s = obj.get("problem"), obj.get("solution")
-        return f"Problem:\n{p}\n\nSolution:\n{s}" if (p and s) else None
-    if ds_name == "OpenMathReasoning":
+        txt = f"Problem:\n{p}\n\nSolution:\n{s}" if (p and s) else None
+    elif ds_name == "OpenMathReasoning":
         if str(obj.get("pass_rate_72b_tir") or "").strip() in ("0", "0.0"):
             return None
         p, s = obj.get("problem"), obj.get("generated_solution")
-        return f"Problem:\n{p}\n\n{s}" if (p and s) else None
-    if ds_name == "OpenCodeReasoning":
+        txt = f"Problem:\n{p}\n\n{s}" if (p and s) else None
+    elif ds_name == "OpenCodeReasoning":
         inp, out = obj.get("input"), obj.get("output")
-        return f"Problem:\n{inp}\n\n{out}" if (inp and out) else None
-    if ds_name == "OpenThoughts-114k":
+        txt = f"Problem:\n{inp}\n\n{out}" if (inp and out) else None
+    elif ds_name == "OpenThoughts-114k":
         if str(obj.get("domain") or "").strip().lower() in ("math", "code"):
             return None
         p = obj.get("problem")
         r = obj.get("deepseek_reasoning") or ""
         s = obj.get("deepseek_solution") or ""
-        return f"Problem:\n{p}\n\nReasoning:\n{r}\n\nSolution:\n{s}".strip() if (p and (r or s)) else None
-    if ds_name == "natural_reasoning":
+        txt = f"Problem:\n{p}\n\nReasoning:\n{r}\n\nSolution:\n{s}".strip() if (p and (r or s)) else None
+    elif ds_name == "natural_reasoning":
         q = obj.get("question")
         ref = str(obj.get("reference_answer") or "").strip()
         if not q or len(ref) < 32:
             return None
         resps = obj.get("responses")
         ans = resps[0].get("response") if (isinstance(resps, list) and resps and isinstance(resps[0], dict)) else None
-        return f"Question:\n{q}\n\nReasoning:\n{ans or ref}"
-    if ds_name == "dolmino-mix-1124":
+        txt = f"Question:\n{q}\n\nReasoning:\n{ans or ref}"
+    elif ds_name == "dolmino-mix-1124":
         if "gsm8k" in str(obj.get("id") or "").lower():
             return None
-        txt = obj.get("text")
-        return txt if (txt and len(txt) >= 256) else None
+        raw_t = str(obj.get("text") or "")
+        if len(raw_t) < 256:
+            return None
+        head_low = raw_t[:400].lower()
+        if "translate " in head_low or "translation " in head_low or sum(ord(ch) < 128 for ch in raw_t) / len(raw_t) < 0.97:
+            return None
+        txt = raw_t
+    else:
+        if preferred_col and obj.get(preferred_col):
+            txt = str(obj[preferred_col])
+        else:
+            for c in TEXT_COLUMN_CANDIDATES:
+                if obj.get(c):
+                    txt = str(obj[c])
+                    break
 
-    if preferred_col and obj.get(preferred_col):
-        return str(obj[preferred_col])
-    for c in TEXT_COLUMN_CANDIDATES:
-        if obj.get(c):
-            return str(obj[c])
-    return None
+    if not txt:
+        return None
+    if "\x0c" in txt:
+        txt = txt.replace("\x0c", "\n")
+    txt = BAD_CHARS_RE.sub("", txt)
+    if ds_name in ("doab_filtered", "regulations_filtered"):
+        min_len = 4096 if ds_name == "doab_filtered" else 16384
+        if len(txt) < min_len:
+            return None
+        smp = txt[:16384]
+        toks = smp.split()
+        if (
+            sum(ord(ch) < 128 for ch in smp) / len(smp) < 0.94
+            or len(toks) < 200
+            or sum(any(ch.isalpha() for ch in w) for w in toks) / len(toks) < 0.68
+            or len({tuple(toks[i:i + 5]) for i in range(len(toks) - 4)}) / max(1, len(toks) - 4) < 0.78
+        ):
+            return None
+    return txt if txt.strip() else None
 
 def iter_document_pieces(
     data_dir,
@@ -418,7 +468,7 @@ def iter_document_pieces(
             return
         epoch += 1
 
-def parse_data_specs(spec_str, dataset_version="v2"):
+def parse_data_specs(spec_str):
     """
     Parse "path1:weight1,path2:weight2" or single "path1".
     """
@@ -439,23 +489,14 @@ def parse_data_specs(spec_str, dataset_version="v2"):
         if p.is_dir() and p.name not in DEFAULT_DATASET_WEIGHTS:
             subdirs = sorted(c for c in p.iterdir() if c.is_dir() and not c.name.startswith("."))
             if any(c.name in DEFAULT_DATASET_WEIGHTS for c in subdirs):
-                allowed = (
-                    None
-                    if dataset_version in (None, "all", "v2")
-                    else (
-                        {k for k in DEFAULT_DATASET_WEIGHTS if k not in V2_EXTRA_DATASETS}
-                        if dataset_version == "v1"
-                        else {x.strip() for x in str(dataset_version).split(",") if x.strip()}
-                    )
-                )
                 for c in subdirs:
-                    if allowed is not None and c.name not in allowed:
+                    if c.name not in DEFAULT_DATASET_WEIGHTS:
                         continue
                     try:
                         _discover_files(c)
                     except RuntimeError:
                         continue
-                    specs.append((str(c), DEFAULT_DATASET_WEIGHTS.get(c.name, 0.02)))
+                    specs.append((str(c), DEFAULT_DATASET_WEIGHTS[c.name]))
                 continue
         specs.append((item, 1.0))
     if not specs:
@@ -477,7 +518,6 @@ def universal_bestfit_dataloader(
     seed=42,
     max_epochs=None,
     start_state=None,
-    dataset_version="v2",
 ):
     """
     Lossless long-document chunking + BOS-aligned best-fit packing:
@@ -486,7 +526,7 @@ def universal_bestfit_dataloader(
         dropping 99% of the book, and leftover tails enter doc_buffer for best-fit packing.
     """
     row_capacity = sequence_len + 1
-    parsed_specs = parse_data_specs(data_spec, dataset_version=dataset_version)
+    parsed_specs = parse_data_specs(data_spec)
     num_sources = len(parsed_specs)
     saved_sources = start_state.get("sources") if isinstance(start_state, dict) else None
     sources = [

@@ -110,9 +110,9 @@ class Tensor():
 		from op import FusedLinearCrossEntropyOp
 		return FusedLinearCrossEntropyOp()(self, weight, targets, row_scale)
 
-	def fused_rmsnorm_linear_cross_entropy(self, weight, norm_weight, targets, row_scale=None, eps=1e-6):
+	def fused_rmsnorm_linear_cross_entropy(self, weight, norm_weight, targets, row_scale=None, eps=1e-6, ignore_index=-1, z_loss=0.0):
 		from op import FusedRMSNormLinearCrossEntropyOp
-		return FusedRMSNormLinearCrossEntropyOp(eps=eps)(self, weight, norm_weight, targets, row_scale)
+		return FusedRMSNormLinearCrossEntropyOp(eps=eps, ignore_index=ignore_index, z_loss=z_loss)(self, weight, norm_weight, targets, row_scale)
 
 	def attn_out_contiguous(self):
 		from op import AttnOutContiguousOp

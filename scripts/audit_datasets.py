@@ -1,0 +1,1155 @@
+#!/usr/bin/env python3
+"""
+只读预训练数据集全自动准入质检脚本 (Pre-flight Data Audit Gate)
+
+在正式开启长程预训练前，对全部预训练数据集进行单遍分层抽样只读体检（默认零写盘）：
+  1. 分片健康度与过滤留存率：检测空分片（防 Google Drive I/O 假死）、低留存率与空 Val 分片
+  2. 分词压缩率与语种纯度：基于 nanochat BPE 词表测算 Bytes/Token、非英文混入率与 UTF-8 损坏率
+  3. 版式乱码与抽取残骸率：检测 PDF 跨行断词、无标点碎行、字母词占比异常与网页交互控件残骸
+  4. 文档内部重复率：测算单篇文档内部重复行字符占比与 5-gram 词级复读率（防注意力坍缩与梯度尖峰）
+  5. 库内/跨库 MinHash 重叠率与 Val 污染审计：基于确定性 64-perm 5-gram MinHash LSH + 13-gram 泄漏检测
+  6. 参考模型 bpb 分位数探针：复用已有 GGUF 模型测算单文档 bpb 的 P10 / P50 / P90 / P99 分位数
+  7. 自动分级问题清单与极端坏样本抽检摘要：按 [FAIL] / [WARN] / [INFO] 输出可直接执行的修复清单
+
+用法（Colab 或本地均可直接运行，纯只读不改任何数据文件）：
+  !python /content/drive/MyDrive/colab_workspace/autograd/scripts/audit_datasets.py
+"""
+
+import argparse
+import gzip
+import hashlib
+import json
+import math
+import pickle
+import re
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+
+ROOT_DIR = Path(__file__).resolve().parent
+if not (ROOT_DIR / "train_gpt2.py").exists() and (ROOT_DIR.parent / "train_gpt2.py").exists():
+    ROOT_DIR = ROOT_DIR.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from text_dataset import (
+    DEFAULT_DATASET_WEIGHTS,
+    ROW_SPLIT_DATASETS,
+    _discover_files,
+    _extract_record_text,
+    resolve_split_files,
+)
+
+# 代码与强公式/符号型数据集（其天然 Bytes/Token 略低于纯英文散文，且短行/符号占比更高）
+CODE_OR_SYMBOLIC_DATASETS = {
+    "stackv2_edu_filtered",
+    "OpenCodeReasoning",
+    "python_enhancement_proposals_filtered",
+    "Telco-Common-Corpus",
+    "arxiv_papers_filtered",
+    "OpenMathReasoning",
+    "hendrycks_math",
+    "proofwiki-math",
+    "olympiad-books-open-source",
+}
+
+EN_STOPWORDS = (" the ", " of ", " and ", " to ", " in ", " is ", " that ", " for ", " with ", " as ")
+WIDGET_GARBAGE_PATTERNS = (
+    "drag the letters",
+    "drop zone",
+    "click the check button",
+    "click on the squares",
+    "enable javascript",
+    "accept all cookies",
+    "interactive h5p",
+)
+HYPHEN_BREAK_RE = re.compile(r"[a-z]{2,}-\n\s*[a-z]{2,}")
+WORD_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+
+# 固定种子的 64 路确定性 MinHash 线性变换常数（质数域 Mersenne 2^61 - 1，不受 PYTHONHASHSEED 影响）
+MERSENNE_PRIME = (1 << 61) - 1
+_MH_RNG = np.random.default_rng(20261231)
+MINHASH_NUM_PERM = 64
+MINHASH_BANDS = 16
+MINHASH_ROWS = 4
+_MH_A = _MH_RNG.integers(1, MERSENNE_PRIME - 1, size=(1, MINHASH_NUM_PERM), dtype=np.uint64) | np.uint64(1)
+_MH_B = _MH_RNG.integers(0, MERSENNE_PRIME - 1, size=(1, MINHASH_NUM_PERM), dtype=np.uint64)
+
+
+class AuditTokenizer:
+    def __init__(self, tokenizer_dir):
+        tokenizer_path = Path(tokenizer_dir).expanduser().resolve() / "tokenizer.pkl"
+        if not tokenizer_path.exists():
+            raise FileNotFoundError(f"未找到分词器文件: {tokenizer_path}")
+        with tokenizer_path.open("rb") as f:
+            self.enc = pickle.load(f)
+        self.vocab_size = self.enc.n_vocab
+        self.bos_id = self.enc.encode_single_token("<|bos|>")
+        self.special_ids = {
+            self.enc.encode_single_token(tok) for tok in self.enc.special_tokens_set
+        }
+        self.token_bytes = np.zeros(self.vocab_size, dtype=np.int64)
+        for tid in range(self.vocab_size):
+            if tid not in self.special_ids:
+                self.token_bytes[tid] = len(self.enc.decode_single_token_bytes(tid))
+
+    def encode_batch(self, texts, num_threads=4):
+        return self.enc.encode_ordinary_batch(texts, num_threads=num_threads)
+
+
+def parse_args():
+    default_ws = ROOT_DIR.parent
+    p = argparse.ArgumentParser(description="只读预训练数据集全自动质量、版式、重复率与 bpb 分位数质检脚本")
+    p.add_argument(
+        "--data-dir",
+        type=str,
+        default=str(default_ws / "datasets"),
+        help="数据集根目录（默认 ../datasets）",
+    )
+    p.add_argument(
+        "--tokenizer-dir",
+        type=str,
+        default=str(default_ws / "tokenizer"),
+        help="包含 tokenizer.pkl 的目录（默认 ../tokenizer）",
+    )
+    p.add_argument(
+        "--ref-ckpt",
+        type=str,
+        default="auto",
+        help="参考 GGUF 模型路径；默认 'auto' 自动查找 ../checkpoint 下最新模型，传 'none' 跳过模型 bpb 探针",
+    )
+    p.add_argument("--no-model", action="store_true", help="跳过参考模型 bpb 分位数计算（纯 CPU 极速模式）")
+    p.add_argument("--device-type", choices=["cuda", "mps", "cpu"], default="cuda")
+    p.add_argument("--use-gemm", choices=["fp32", "fp16", "fp8"], default="fp8")
+    p.add_argument("--use-bf16", type=int, choices=[0, 1], default=1)
+    p.add_argument(
+        "--docs-per-dataset",
+        type=int,
+        default=240,
+        help="每个数据集分层抽样检查的训练文档数（默认 240）",
+    )
+    p.add_argument(
+        "--val-docs-per-dataset",
+        type=int,
+        default=48,
+        help="每个数据集抽样检查的验证集文档数，用于验证集健康度与 Train-Val 泄漏审计（默认 48）",
+    )
+    p.add_argument(
+        "--max-shards-per-dataset",
+        type=int,
+        default=6,
+        help="每个数据集跨头/中/尾均匀抽样的最大分片数，避免遍历百 GB 冷云盘文件（默认 6）",
+    )
+    p.add_argument(
+        "--max-raw-rows-per-shard",
+        type=int,
+        default=12000,
+        help="单个分片最多扫描的原始行数上限，超限即截断并记录低留存风险（默认 12000）",
+    )
+    p.add_argument(
+        "--bpb-docs-per-dataset",
+        type=int,
+        default=32,
+        help="每个数据集送入参考模型测算单文档 bpb 分位数的样本数（默认 32）",
+    )
+    p.add_argument(
+        "--jaccard-threshold",
+        type=float,
+        default=0.70,
+        help="MinHash 近似重复判定的 Jaccard 阈值（默认 0.70）",
+    )
+    p.add_argument(
+        "--include-unlisted",
+        action="store_true",
+        help="同时扫描 --data-dir 下存在但未列入 DEFAULT_DATASET_WEIGHTS 的子目录",
+    )
+    p.add_argument(
+        "--json-out",
+        type=str,
+        default=None,
+        help="可选：将完整质检指标与问题清单导出为 JSON 文件（默认不写任何文件）",
+    )
+    return p.parse_args()
+
+
+def auto_discover_ref_ckpt(ref_arg, workspace_dir):
+    if not ref_arg or str(ref_arg).strip().lower() in ("none", "off", "0", "false"):
+        return None
+    if ref_arg != "auto":
+        p = Path(ref_arg).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"指定的 --ref-ckpt 不存在: {p}")
+        return p
+
+    preferred = workspace_dir / "checkpoint/gpt2_d18_v2_expanded/model_020000.gguf"
+    if preferred.is_file():
+        return preferred
+
+    ckpt_root = workspace_dir / "checkpoint"
+    candidates = []
+    if ckpt_root.is_dir():
+        candidates.extend(ckpt_root.rglob("model_*.gguf"))
+    local_ckpt_root = ROOT_DIR / "checkpoints"
+    if local_ckpt_root.is_dir():
+        candidates.extend(local_ckpt_root.rglob("model_*.gguf"))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x.stat().st_mtime, x.name))
+    return candidates[-1]
+
+
+def select_evenly_spaced_files(files, max_shards):
+    n = len(files)
+    if n <= max_shards:
+        return list(enumerate(files))
+    indices = sorted({int(round(i)) for i in np.linspace(0, n - 1, max_shards)})
+    return [(idx, files[idx]) for idx in indices]
+
+
+def sample_dataset_split(
+    ds_dir,
+    split,
+    target_docs,
+    max_shards,
+    max_raw_rows_per_shard,
+):
+    """
+    严格只读、与 text_dataset.py 过滤和切分语义一致的分层抽样器。
+    对按行切分数据集 (use_row_split=True)，在每个独立分片/行组起点对齐局部有效行序号，
+    确保分片截断抽样时 train ((idx & 63) != 0) 与 val ((idx & 63) == 0) 严格互斥无假阳性重叠。
+    """
+    ds_name = ds_dir.name
+    all_files = _discover_files(ds_dir)
+    zero_byte_files = sum(1 for p in all_files if p.stat().st_size == 0)
+    split_files = resolve_split_files(ds_dir, split)
+    other_split = "val" if split == "train" else "train"
+    use_row_split = (ds_name in ROW_SPLIT_DATASETS) or (
+        len(split_files) == 1 and split_files == resolve_split_files(ds_dir, other_split)
+    )
+
+    chosen_shards = select_evenly_spaced_files(split_files, max_shards)
+    quota_per_shard = max(1, math.ceil(target_docs / max(1, len(chosen_shards))))
+
+    docs = []
+    raw_scanned = 0
+    raw_kept = 0
+    empty_sampled_shards = []
+
+    for shard_pos, filepath in chosen_shards:
+        if filepath.stat().st_size == 0:
+            empty_sampled_shards.append(filepath.name)
+            continue
+
+        shard_docs_before = len(docs)
+        shard_raw = 0
+        shard_valid_before_split = 0
+        suffix = filepath.suffix.lower()
+
+        if suffix == ".parquet":
+            pf = pq.ParquetFile(filepath)
+            schema_names = set(pf.schema.names)
+            wanted_cols = [
+                c for c in (
+                    "text", "article", "content", "markdown", "body", "code",
+                    "book_key", "title", "problem", "solution", "collection",
+                    "question", "answer", "generated_solution", "pass_rate_72b_tir",
+                    "input", "output", "deepseek_reasoning", "deepseek_solution", "domain",
+                    "metadata", "id", "responses", "reference_answer",
+                )
+                if c in schema_names
+            ]
+            if wanted_cols:
+                rg_indices = select_evenly_spaced_files(list(range(pf.num_row_groups)), min(8, max(1, pf.num_row_groups)))
+                for _, rg_i in rg_indices:
+                    if len(docs) - shard_docs_before >= quota_per_shard or shard_raw >= max_raw_rows_per_shard:
+                        break
+                    local_kept_idx = 0
+                    for rb in pf.iter_batches(batch_size=128, row_groups=[rg_i], columns=wanted_cols):
+                        for row_obj in rb.to_pylist():
+                            shard_raw += 1
+                            raw_scanned += 1
+                            txt = _extract_record_text(row_obj, ds_name)
+                            if not txt:
+                                if shard_raw >= max_raw_rows_per_shard:
+                                    break
+                                continue
+                            shard_valid_before_split += 1
+                            raw_kept += 1
+                            take = (not use_row_split) or (
+                                ((local_kept_idx & 63) == 0) if split in ("val", "test") else ((local_kept_idx & 63) != 0)
+                            )
+                            local_kept_idx += 1
+                            if take:
+                                docs.append({"text": str(txt), "shard": filepath.name, "shard_idx": shard_pos})
+                                if len(docs) - shard_docs_before >= quota_per_shard or len(docs) >= target_docs:
+                                    break
+                            if shard_raw >= max_raw_rows_per_shard:
+                                break
+                        if len(docs) - shard_docs_before >= quota_per_shard or len(docs) >= target_docs or shard_raw >= max_raw_rows_per_shard:
+                            break
+
+        elif filepath.name.lower().endswith((".jsonl", ".ndjson", ".json.gz", ".jsonl.gz")):
+            is_gz = filepath.name.lower().endswith(".gz")
+            local_kept_idx = 0
+            with (gzip.open(filepath, "rb") if is_gz else filepath.open("rb")) as f:
+                for raw_line in f:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    shard_raw += 1
+                    raw_scanned += 1
+                    try:
+                        obj = json.loads(raw_line)
+                    except Exception:
+                        if shard_raw >= max_raw_rows_per_shard:
+                            break
+                        continue
+                    txt = _extract_record_text(obj, ds_name)
+                    if not txt:
+                        if shard_raw >= max_raw_rows_per_shard:
+                            break
+                        continue
+                    shard_valid_before_split += 1
+                    raw_kept += 1
+                    take = (not use_row_split) or (
+                        ((local_kept_idx & 63) == 0) if split in ("val", "test") else ((local_kept_idx & 63) != 0)
+                    )
+                    local_kept_idx += 1
+                    if take:
+                        docs.append({"text": str(txt), "shard": filepath.name, "shard_idx": shard_pos})
+                        if len(docs) - shard_docs_before >= quota_per_shard or len(docs) >= target_docs:
+                            break
+                    if shard_raw >= max_raw_rows_per_shard:
+                        break
+
+        elif suffix == ".txt":
+            raw_txt = filepath.read_text(encoding="utf-8", errors="replace")
+            chunks = [c for c in raw_txt.split("\n\n") if len(c.strip()) >= 64]
+            if not chunks and raw_txt.strip():
+                chunks = [raw_txt[:32768]]
+            local_kept_idx = 0
+            for chunk in chunks:
+                shard_raw += 1
+                raw_scanned += 1
+                shard_valid_before_split += 1
+                raw_kept += 1
+                take = (not use_row_split) or (
+                    ((local_kept_idx & 63) == 0) if split in ("val", "test") else ((local_kept_idx & 63) != 0)
+                )
+                local_kept_idx += 1
+                if take:
+                    docs.append({"text": chunk, "shard": filepath.name, "shard_idx": shard_pos})
+                    if len(docs) - shard_docs_before >= quota_per_shard or len(docs) >= target_docs:
+                        break
+                if shard_raw >= max_raw_rows_per_shard:
+                    break
+
+        if shard_valid_before_split == 0:
+            empty_sampled_shards.append(filepath.name)
+        if len(docs) >= target_docs:
+            break
+
+    return docs[:target_docs], {
+        "total_files": len(all_files),
+        "split_files": len(split_files),
+        "zero_byte_files": zero_byte_files,
+        "sampled_shards": len(chosen_shards),
+        "empty_sampled_shards": empty_sampled_shards,
+        "raw_scanned": raw_scanned,
+        "raw_kept": raw_kept,
+        "keep_rate": (raw_kept / raw_scanned) if raw_scanned > 0 else 0.0,
+        "use_row_split": use_row_split,
+    }
+
+
+def analyze_single_document(text, tokens, is_code_or_symbolic):
+    """
+    计算单篇文档的分词压缩率、语种纯度、版式乱码指标、内部重复率以及跨进程确定性哈希指纹。
+    对超长书籍截取前 32,768 字符参与细粒度文本与 n-gram 统计，保证单篇耗时在毫秒级。
+    """
+    sample_text = text[:32768]
+    utf8_bytes = sample_text.encode("utf-8", errors="replace")
+    n_bytes = len(utf8_bytes)
+    n_chars = max(1, len(sample_text))
+    n_tokens = max(1, len(tokens))
+    bpt = n_bytes / n_tokens
+
+    # 1. 编码损坏与非英语特征
+    repl_cnt = sample_text.count("\ufffd")
+    ctrl_cnt = sum(
+        1 for ch in sample_text
+        if (ord(ch) < 32 and ch not in ("\n", "\r", "\t")) or (0xE000 <= ord(ch) <= 0xF8FF)
+    )
+    non_ascii_chars = sum(1 for ch in sample_text if ord(ch) > 127)
+    non_ascii_ratio = non_ascii_chars / n_chars
+
+    low_pad = " " + sample_text[:12000].lower().replace("\n", " ") + " "
+    stop_hits = sum(low_pad.count(sw) for sw in EN_STOPWORDS)
+    word_list = WORD_RE.findall(sample_text.lower())
+    n_words = max(1, len(word_list))
+    stop_density = stop_hits / n_words
+    is_non_english = (
+        (not is_code_or_symbolic)
+        and len(sample_text) >= 300
+        and ((non_ascii_ratio > 0.12 and stop_density < 0.025) or (len(sample_text) >= 600 and stop_density < 0.012))
+    )
+
+    # 2. 版式乱码与抽取残骸特征 (Gopher / C4 / PDFBox / Web Widget)
+    ws_tokens = sample_text.split()
+    n_ws = max(1, len(ws_tokens))
+    alpha_words = sum(1 for w in ws_tokens if any(c.isalpha() for c in w))
+    alpha_word_ratio = alpha_words / n_ws
+
+    non_empty_lines = [ln.strip() for ln in sample_text.splitlines() if ln.strip()]
+    n_lines = max(1, len(non_empty_lines))
+    short_unpunct_lines = sum(
+        1 for ln in non_empty_lines
+        if len(ln) < 35 and ln[-1] not in (".", "!", "?", ":", ";", '"', "'", ")", "]", "}")
+    )
+    short_line_ratio = short_unpunct_lines / n_lines if len(non_empty_lines) >= 6 else 0.0
+    hyphen_breaks = len(HYPHEN_BREAK_RE.findall(sample_text))
+    hyphen_per_1k_words = (hyphen_breaks * 1000.0) / n_words
+    has_widget_garbage = any(pat in low_pad for pat in WIDGET_GARBAGE_PATTERNS)
+
+    garble_reasons = []
+    if repl_cnt > 0 or ctrl_cnt > 2:
+        garble_reasons.append("unicode_mojibake")
+    if has_widget_garbage:
+        garble_reasons.append("web_widget_remnant")
+    if is_code_or_symbolic:
+        if alpha_word_ratio < 0.30 and len(ws_tokens) >= 40:
+            garble_reasons.append("low_alpha_ratio")
+    else:
+        if alpha_word_ratio < 0.65 and len(ws_tokens) >= 40:
+            garble_reasons.append("low_alpha_ratio")
+        if short_line_ratio > 0.60 and len(non_empty_lines) >= 12:
+            garble_reasons.append("fragmented_short_lines")
+        if hyphen_per_1k_words > 12.0:
+            garble_reasons.append("pdf_hyphen_breaks")
+
+    # 3. 内部重复率（行级重复字符占比 + 5-gram 词级重复占比）
+    seen_lines = set()
+    dup_line_chars = 0
+    total_line_chars = 0
+    for ln in non_empty_lines:
+        l_len = len(ln)
+        total_line_chars += l_len
+        if l_len >= 20:
+            if ln in seen_lines:
+                dup_line_chars += l_len
+            else:
+                seen_lines.add(ln)
+    dup_line_frac = (dup_line_chars / total_line_chars) if total_line_chars > 0 else 0.0
+
+    alpha_num_words = [w for w in word_list if w[0].isalnum()]
+    if len(alpha_num_words) >= 10:
+        n5 = len(alpha_num_words) - 4
+        grams5 = [" ".join(alpha_num_words[i:i + 5]) for i in range(min(n5, 4096))]
+        unique_g5 = sorted(set(grams5))
+        dup_5gram_frac = 1.0 - (len(unique_g5) / len(grams5))
+        if len(unique_g5) > 1024:
+            step5 = len(unique_g5) / 1024.0
+            sampled_g5 = [unique_g5[int(i * step5)] for i in range(1024)]
+        else:
+            sampled_g5 = unique_g5
+        shingle_hashes = np.fromiter(
+            (
+                int.from_bytes(hashlib.blake2b(g.encode("utf-8"), digest_size=8).digest(), "little") & MERSENNE_PRIME
+                for g in sampled_g5
+            ),
+            dtype=np.uint64,
+            count=len(sampled_g5),
+        )
+    else:
+        dup_5gram_frac = 0.0
+        shingle_hashes = np.array([], dtype=np.uint64)
+
+    # 64-perm 确定性 MinHash 签名
+    if shingle_hashes.size >= 4:
+        vals = (shingle_hashes[:, None] * _MH_A + _MH_B) % np.uint64(MERSENNE_PRIME)
+        minhash_sig = vals.min(axis=0)
+    else:
+        minhash_sig = None
+
+    # 13-gram 精确指纹（用于 Train-Val 污染检测）
+    grams13 = set()
+    if len(alpha_num_words) >= 13:
+        step = max(1, (len(alpha_num_words) - 12) // 64)
+        for i in range(0, min(len(alpha_num_words) - 12, 2048), step):
+            g13 = " ".join(alpha_num_words[i:i + 13]).encode("utf-8")
+            grams13.add(hashlib.blake2b(g13, digest_size=8).digest())
+
+    norm_flat = " ".join(alpha_num_words[:2048]).encode("utf-8")
+    exact_hash = hashlib.blake2b(norm_flat, digest_size=16).hexdigest() if alpha_num_words else ""
+
+    return {
+        "bpt": bpt,
+        "n_tokens": len(tokens),
+        "n_chars": len(text),
+        "non_ascii_ratio": non_ascii_ratio,
+        "is_non_english": is_non_english,
+        "repl_or_ctrl": repl_cnt + ctrl_cnt,
+        "alpha_word_ratio": alpha_word_ratio,
+        "short_line_ratio": short_line_ratio,
+        "hyphen_per_1k": hyphen_per_1k_words,
+        "is_garbled": bool(garble_reasons),
+        "garble_reasons": garble_reasons,
+        "dup_line_frac": dup_line_frac,
+        "dup_5gram_frac": dup_5gram_frac,
+        "is_high_rep": (dup_5gram_frac > 0.25 or dup_line_frac > 0.30),
+        "exact_hash": exact_hash,
+        "minhash_sig": minhash_sig,
+        "grams13": grams13,
+    }
+
+
+def compute_minhash_lsh_overlaps(doc_records, jaccard_threshold):
+    """
+    利用 16 Bands × 4 Rows LSH 桶快速检索全部文档间的近似重复对 (Jaccard >= threshold)。
+    同时统计：
+      - 各数据集内部重复文档占比 (intra_dup_doc_ids)
+      - 跨数据集重叠文档集合 cross_overlap_doc_ids[(ds_a, ds_b)]
+    """
+    buckets = defaultdict(list)
+    for idx, rec in enumerate(doc_records):
+        sig = rec["minhash_sig"]
+        if sig is None:
+            continue
+        for band_i in range(MINHASH_BANDS):
+            band_tuple = (band_i, *map(int, sig[band_i * MINHASH_ROWS:(band_i + 1) * MINHASH_ROWS]))
+            buckets[band_tuple].append(idx)
+
+    candidate_pairs = set()
+    exact_buckets = defaultdict(list)
+    for idx, rec in enumerate(doc_records):
+        if rec["exact_hash"]:
+            exact_buckets[rec["exact_hash"]].append(idx)
+
+    for group in exact_buckets.values():
+        if len(group) > 1:
+            for i in range(len(group)):
+                for j in range(i + 1, min(len(group), i + 64)):
+                    a, b = (group[i], group[j]) if group[i] < group[j] else (group[j], group[i])
+                    candidate_pairs.add((a, b))
+
+    for group in buckets.values():
+        if len(group) > 1:
+            cap_group = group[:128]
+            for i in range(len(cap_group)):
+                for j in range(i + 1, len(cap_group)):
+                    a, b = (cap_group[i], cap_group[j]) if cap_group[i] < cap_group[j] else (cap_group[j], cap_group[i])
+                    candidate_pairs.add((a, b))
+
+    intra_dup_doc_ids = defaultdict(set)
+    cross_overlap_doc_ids = defaultdict(set)
+    sample_cross_hits = []
+
+    for a, b in sorted(candidate_pairs):
+        ra, rb = doc_records[a], doc_records[b]
+        is_exact = bool(ra["exact_hash"] and ra["exact_hash"] == rb["exact_hash"])
+        if is_exact:
+            jac = 1.0
+        elif ra["minhash_sig"] is not None and rb["minhash_sig"] is not None:
+            jac = float(np.mean(ra["minhash_sig"] == rb["minhash_sig"]))
+        else:
+            continue
+
+        if jac < jaccard_threshold:
+            continue
+
+        ds_a, ds_b = ra["ds_name"], rb["ds_name"]
+        if ds_a == ds_b:
+            intra_dup_doc_ids[ds_a].add(b)
+        else:
+            cross_overlap_doc_ids[(ds_a, ds_b)].add(a)
+            cross_overlap_doc_ids[(ds_b, ds_a)].add(b)
+            if len(sample_cross_hits) < 20:
+                sample_cross_hits.append((jac, ds_a, ra["snippet"], ds_b, rb["snippet"]))
+
+    sample_cross_hits.sort(key=lambda x: -x[0])
+    return intra_dup_doc_ids, cross_overlap_doc_ids, sample_cross_hits
+
+
+def evaluate_reference_model_bpb_quantiles(
+    ckpt_path,
+    per_ds_docs,
+    tokenizer,
+    device,
+    use_gemm,
+    use_bf16,
+    bpb_docs_per_dataset,
+):
+    """
+    使用 batch_size=1, seq_len=T 的静态前向计算图逐篇计算真实单文档 bpb（短文档尾部 padding 置 -1 掩码，
+    无跨文档拼接混叠），输出每个数据集精确的 P10 / P50 / P90 / P99 分位数与极端高 bpb 异常样本。
+    """
+    from tensor import Tensor
+    from module import GPT2
+    from runtime import Runtime
+    from gguf_checkpoint import load_gguf, read_gguf_metadata
+
+    meta = read_gguf_metadata(str(ckpt_path))
+    cfg = json.loads(meta.get("autograd.model_config", "{}"))
+    T = int(cfg["sequence_len"])
+    V = int(cfg["vocab_size"])
+    n_layer = int(cfg["n_layer"])
+    n_head = int(cfg["n_head"])
+    C = int(cfg["n_embd"])
+    if V != tokenizer.vocab_size:
+        raise ValueError(f"参考模型词表大小 ({V}) 与当前分词器 ({tokenizer.vocab_size}) 不一致")
+
+    eff_gemm = use_gemm if device == "cuda" else ("fp16" if (device == "mps" and use_gemm == "fp8") else use_gemm)
+    eff_bf16 = bool(use_bf16) if device == "cuda" else False
+
+    Runtime._default_runtime = Runtime(device=device, use_gemm=eff_gemm, use_bf16=eff_bf16)
+    runtime = Runtime.get_default()
+    backend = runtime.backend
+
+    model = GPT2(V, C, T, n_head, 1, n_layer, np.float32, device)
+    for param in model.parameters():
+        param.grad_dtype = "bf16" if runtime.use_bf16 else np.float32
+
+    input_ids = Tensor((1, T), np.int32, device=device, requires_grad=False, init_val=None)
+    labels = Tensor((1, T), np.int32, device=device, requires_grad=False, init_val=None)
+    loss_tensor = model(input_ids, targets=labels)
+
+    runtime.loss = loss_tensor
+    runtime.build_topo(loss_tensor)
+    runtime.bind_memory()
+    runtime.is_compiled = True
+
+    load_gguf(str(ckpt_path), model, backend, cfg)
+    print(
+        f"[MODEL] 已加载参考模型 {ckpt_path.name} (step={meta.get('autograd.training_step')}, "
+        f"d{n_layer}, T={T}, device={device})，开始测算单文档 bpb 分位数...",
+        flush=True,
+    )
+
+    x_buf = np.empty((1, T), dtype=np.int32)
+    y_buf = np.empty((1, T), dtype=np.int32)
+    bpb_stats = {}
+
+    for ds_name, doc_list in per_ds_docs.items():
+        if not doc_list:
+            continue
+        chosen = select_evenly_spaced_files(doc_list, bpb_docs_per_dataset)
+        doc_bpbs = []
+        worst_samples = []
+        for _, doc in chosen:
+            toks = doc["tokens"]
+            if len(toks) < 16:
+                continue
+            seq = [tokenizer.bos_id] + toks[:T]
+            valid_len = len(seq) - 1
+            x_buf.fill(tokenizer.bos_id)
+            y_buf.fill(-1)
+            x_buf[0, :valid_len] = seq[:-1]
+            target_slice = np.asarray(seq[1:], dtype=np.int32)
+            byte_counts = tokenizer.token_bytes[target_slice]
+            total_bytes = int(byte_counts.sum())
+            if total_bytes <= 0:
+                continue
+            target_masked = target_slice.copy()
+            target_masked[byte_counts <= 0] = -1
+            y_buf[0, :valid_len] = target_masked
+
+            backend.copy_from_host(input_ids, x_buf)
+            backend.copy_from_host(labels, y_buf)
+            runtime.forward()
+            backend.synchronize()
+
+            # FusedLinearCrossEntropy 在所有后端均按 N = 1 * T 归一化，因此乘回 T 即得非掩码 token 的精确总 nats
+            mean_nll = float(np.asarray(backend.copy_to_host(loss_tensor)).reshape(-1)[0])
+            total_nats = mean_nll * T
+            bpb = total_nats / (math.log(2.0) * total_bytes)
+            if math.isfinite(bpb):
+                doc["bpb"] = bpb
+                doc_bpbs.append(bpb)
+                worst_samples.append((bpb, doc["shard"], doc["snippet"]))
+
+        if doc_bpbs:
+            arr = np.asarray(doc_bpbs, dtype=np.float64)
+            p10, p50, p90, p99 = np.percentile(arr, [10, 50, 90, 99])
+            worst_samples.sort(key=lambda x: -x[0])
+            bpb_stats[ds_name] = {
+                "count": len(doc_bpbs),
+                "mean": float(arr.mean()),
+                "p10": float(p10),
+                "p50": float(p50),
+                "p90": float(p90),
+                "p99": float(p99),
+                "worst": worst_samples[:2],
+            }
+    return bpb_stats
+
+
+def clean_snippet(text, max_len=110):
+    s = " ".join(text[:400].split())
+    return (s[:max_len] + "...") if len(s) > max_len else s
+
+
+def main():
+    t_all = time.perf_counter()
+    args = parse_args()
+    data_root = Path(args.data_dir).expanduser().resolve()
+    if not data_root.is_dir():
+        raise FileNotFoundError(f"数据集根目录不存在: {data_root}")
+
+    tokenizer = AuditTokenizer(args.tokenizer_dir)
+    total_cfg_w = sum(DEFAULT_DATASET_WEIGHTS.values()) or 1.0
+
+    # 1. 对齐配置表与磁盘目录
+    target_names = list(DEFAULT_DATASET_WEIGHTS.keys())
+    disk_subdirs = sorted(p.name for p in data_root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    unlisted_dirs = [d for d in disk_subdirs if d not in DEFAULT_DATASET_WEIGHTS]
+    if args.include_unlisted:
+        target_names.extend(unlisted_dirs)
+
+    issues = []  # (severity: "FAIL"|"WARN"|"INFO", ds_name, title, detail, fix)
+    if unlisted_dirs and not args.include_unlisted:
+        issues.append((
+            "INFO",
+            ",".join(unlisted_dirs[:4]) + ("..." if len(unlisted_dirs) > 4 else ""),
+            "磁盘存在未列入权重表的残留目录",
+            f"共发现 {len(unlisted_dirs)} 个未配置子目录: {unlisted_dirs}（当前代码已自动跳过，不参与训练）",
+            "若确认废弃可执行 rm -rf 清理以释放云盘空间；若需一并体检请加 --include-unlisted",
+        ))
+
+    print(
+        f"[INIT] 数据根目录: {data_root} | 待检数据集: {len(target_names)} 个 | "
+        f"单集抽样上限: train={args.docs_per_dataset} 篇, val={args.val_docs_per_dataset} 篇",
+        flush=True,
+    )
+
+    ds_summaries = {}
+    per_ds_train_docs = {}
+    global_doc_records = []
+
+    for idx, ds_name in enumerate(target_names, 1):
+        ds_dir = data_root / ds_name
+        raw_w = DEFAULT_DATASET_WEIGHTS.get(ds_name, 0.0)
+        norm_w_pct = 100.0 * raw_w / total_cfg_w if raw_w > 0 else 0.0
+        is_code_sym = ds_name in CODE_OR_SYMBOLIC_DATASETS
+
+        if not ds_dir.is_dir():
+            print(f"[MISS {idx:02d}/{len(target_names):02d}] {ds_name:<38} -> 目录不存在!", flush=True)
+            issues.append((
+                "FAIL",
+                ds_name,
+                "配置表中的数据集目录缺失",
+                f"DEFAULT_DATASET_WEIGHTS 配置了权重 {raw_w} ({norm_w_pct:.1f}%)，但磁盘未找到 {ds_dir}",
+                "运行 scripts/download_dataset.py 补齐下载，或从 DEFAULT_DATASET_WEIGHTS 中移除该项",
+            ))
+            continue
+
+        t0 = time.perf_counter()
+        try:
+            train_docs, tr_io = sample_dataset_split(
+                ds_dir=ds_dir,
+                split="train",
+                target_docs=args.docs_per_dataset,
+                max_shards=args.max_shards_per_dataset,
+                max_raw_rows_per_shard=args.max_raw_rows_per_shard,
+            )
+            val_max_shards = args.max_shards_per_dataset if tr_io["use_row_split"] else min(2, args.max_shards_per_dataset)
+            val_docs, va_io = sample_dataset_split(
+                ds_dir=ds_dir,
+                split="val",
+                target_docs=args.val_docs_per_dataset,
+                max_shards=val_max_shards,
+                max_raw_rows_per_shard=args.max_raw_rows_per_shard,
+            )
+        except Exception as exc:
+            print(f"[ERR  {idx:02d}/{len(target_names):02d}] {ds_name:<38} -> 读取异常: {exc}", flush=True)
+            issues.append((
+                "FAIL",
+                ds_name,
+                "数据集文件损坏或无可用数据文件",
+                f"读取分片抛出异常: {exc}",
+                "删除该目录残损文件并重新运行 scripts/download_dataset.py",
+            ))
+            continue
+
+        # 批量分词并分析每篇训练样本
+        tr_texts = [d["text"][:32768] for d in train_docs]
+        tr_tokens_list = tokenizer.encode_batch(tr_texts, num_threads=4) if tr_texts else []
+
+        analyzed_train = []
+        for d, toks in zip(train_docs, tr_tokens_list):
+            metrics = analyze_single_document(d["text"], toks, is_code_sym)
+            snip = clean_snippet(d["text"])
+            rec = {
+                "ds_name": ds_name,
+                "shard": d["shard"],
+                "tokens": toks,
+                "snippet": snip,
+                **metrics,
+            }
+            analyzed_train.append(rec)
+            global_doc_records.append(rec)
+
+        per_ds_train_docs[ds_name] = analyzed_train
+
+        # Val 13-gram 集合用于检测 Train -> Val 污染泄漏
+        val_13grams = set()
+        for vd in val_docs:
+            v_words = [w for w in WORD_RE.findall(vd["text"][:32768].lower()) if w[0].isalnum()]
+            if len(v_words) >= 13:
+                step = max(1, (len(v_words) - 12) // 64)
+                for i in range(0, min(len(v_words) - 12, 2048), step):
+                    g13 = " ".join(v_words[i:i + 13]).encode("utf-8")
+                    val_13grams.add(hashlib.blake2b(g13, digest_size=8).digest())
+
+        val_leaked_docs = 0
+        if val_13grams and analyzed_train:
+            for rec in analyzed_train:
+                if rec["grams13"] and (rec["grams13"] & val_13grams):
+                    val_leaked_docs += 1
+        val_leak_rate = (val_leaked_docs / len(analyzed_train)) if analyzed_train else 0.0
+
+        n_tr = len(analyzed_train)
+        if n_tr > 0:
+            bpts = np.asarray([r["bpt"] for r in analyzed_train], dtype=np.float64)
+            bpt_p10, bpt_p50 = float(np.percentile(bpts, 10)), float(np.percentile(bpts, 50))
+            non_en_rate = sum(1 for r in analyzed_train if r["is_non_english"]) / n_tr
+            mojibake_rate = sum(1 for r in analyzed_train if r["repl_or_ctrl"] > 0) / n_tr
+            garble_rate = sum(1 for r in analyzed_train if r["is_garbled"]) / n_tr
+            dup5_mean = float(np.mean([r["dup_5gram_frac"] for r in analyzed_train]))
+            high_rep_rate = sum(1 for r in analyzed_train if r["is_high_rep"]) / n_tr
+        else:
+            bpt_p10 = bpt_p50 = non_en_rate = mojibake_rate = garble_rate = dup5_mean = high_rep_rate = 0.0
+
+        ds_summaries[ds_name] = {
+            "weight_pct": norm_w_pct,
+            "is_code_sym": is_code_sym,
+            "train_io": tr_io,
+            "val_io": va_io,
+            "n_train": n_tr,
+            "n_val": len(val_docs),
+            "bpt_p10": bpt_p10,
+            "bpt_p50": bpt_p50,
+            "non_en_rate": non_en_rate,
+            "mojibake_rate": mojibake_rate,
+            "garble_rate": garble_rate,
+            "dup5_mean": dup5_mean,
+            "high_rep_rate": high_rep_rate,
+            "val_leak_rate": val_leak_rate,
+            "intra_dup_rate": 0.0,
+            "top_cross_ds": "-",
+            "top_cross_rate": 0.0,
+            "status": "PASS",
+        }
+
+        print(
+            f"[SCAN {idx:02d}/{len(target_names):02d}] {ds_name:<38} -> "
+            f"train={n_tr:3d} (留存 {tr_io['keep_rate'] * 100:5.1f}%), val={len(val_docs):2d}, "
+            f"B/tok={bpt_p50:4.2f}, 乱码={garble_rate * 100:4.1f}%, 内重={dup5_mean * 100:4.1f}% "
+            f"({time.perf_counter() - t0:.1f}s)",
+            flush=True,
+        )
+
+    # 2. 全局库内与跨库 MinHash LSH 重叠审计
+    t_mh = time.perf_counter()
+    intra_dups, cross_overlaps, sample_cross_hits = compute_minhash_lsh_overlaps(
+        global_doc_records, args.jaccard_threshold
+    )
+    cross_pair_rows = []
+    seen_undirected = set()
+
+    for ds_name, summary in ds_summaries.items():
+        n_tr = max(1, summary["n_train"])
+        summary["intra_dup_rate"] = len(intra_dups.get(ds_name, set())) / n_tr
+        best_other = "-"
+        best_rate = 0.0
+        for (src_a, src_b), matched_ids in cross_overlaps.items():
+            if src_a != ds_name:
+                continue
+            rate_a = len(matched_ids) / n_tr
+            if rate_a > best_rate:
+                best_rate = rate_a
+                best_other = src_b
+            pair_key = tuple(sorted((src_a, src_b)))
+            if pair_key not in seen_undirected:
+                seen_undirected.add(pair_key)
+                n_b = max(1, ds_summaries[src_b]["n_train"])
+                rate_b = len(cross_overlaps.get((src_b, src_a), set())) / n_b
+                cross_pair_rows.append((max(rate_a, rate_b), src_a, rate_a, src_b, rate_b))
+        summary["top_cross_ds"] = best_other
+        summary["top_cross_rate"] = best_rate
+
+    cross_pair_rows.sort(key=lambda x: -x[0])
+    print(f"[DEDUP] 全局 5-gram MinHash LSH 跨库查重完成 ({len(global_doc_records):,} 篇, {time.perf_counter() - t_mh:.2f}s)", flush=True)
+
+    # 3. 参考模型单文档 bpb 分位数探针
+    bpb_stats = {}
+    ref_ckpt = None if args.no_model else auto_discover_ref_ckpt(args.ref_ckpt, ROOT_DIR.parent)
+    if ref_ckpt is not None:
+        t_bpb = time.perf_counter()
+        bpb_stats = evaluate_reference_model_bpb_quantiles(
+            ckpt_path=ref_ckpt,
+            per_ds_docs=per_ds_train_docs,
+            tokenizer=tokenizer,
+            device=args.device_type,
+            use_gemm=args.use_gemm,
+            use_bf16=args.use_bf16,
+            bpb_docs_per_dataset=args.bpb_docs_per_dataset,
+        )
+        print(f"[MODEL] 参考模型 bpb 分位数测算完成 ({time.perf_counter() - t_bpb:.1f}s)\n", flush=True)
+    else:
+        print("[MODEL] 未启用或未找到参考 GGUF 模型，本次跳过 bpb 分位数探针（可用 --ref-ckpt 指定）。\n", flush=True)
+
+    # 4. 逐数据集判定门禁并生成结构化问题清单
+    for ds_name, s in ds_summaries.items():
+        tr_io = s["train_io"]
+        docs = per_ds_train_docs.get(ds_name, [])
+        ds_level = "PASS"
+
+        def escalate(lv):
+            nonlocal ds_level
+            order = {"PASS": 0, "INFO": 1, "WARN": 2, "FAIL": 3}
+            if order[lv] > order[ds_level]:
+                ds_level = lv
+
+        if s["n_train"] == 0:
+            escalate("FAIL")
+            issues.append((
+                "FAIL", ds_name, "训练集抽样有效样本为 0",
+                f"扫描 {tr_io['raw_scanned']} 条原始记录后无任何有效样本通过 _extract_record_text 过滤",
+                "检查列名/过滤条件是否与数据格式匹配，或在 download_dataset.py 中离线重筛",
+            ))
+            s["status"] = ds_level
+            continue
+
+        if tr_io["zero_byte_files"] > 0 or tr_io["empty_sampled_shards"]:
+            lv = "FAIL" if len(tr_io["empty_sampled_shards"]) >= 2 else "WARN"
+            escalate(lv)
+            issues.append((
+                lv, ds_name, "存在 0 字节文件或过滤后无有效样本的空分片（云盘卡顿隐患）",
+                f"0字节文件={tr_io['zero_byte_files']} 个，抽样命中的空有效分片={tr_io['empty_sampled_shards']}",
+                "将该仓库加入 download_dataset.py 的 OFFLINE_FILTER_REPOS，删除原目录后重下以物理剔除空分片",
+            ))
+
+        if tr_io["keep_rate"] < 0.10:
+            escalate("WARN")
+            issues.append((
+                "WARN", ds_name, "在线过滤留存率过低，浪费磁盘空间与训练期 I/O 带宽",
+                f"原始记录扫描 {tr_io['raw_scanned']:,} 条仅保留 {tr_io['raw_kept']:,} 条 (留存率 {tr_io['keep_rate'] * 100:.2f}%)",
+                "建议移入 download_dataset.py 的 OFFLINE_FILTER_REPOS 在下载阶段离线过滤落盘",
+            ))
+
+        if s["n_val"] == 0:
+            escalate("WARN")
+            issues.append((
+                "WARN", ds_name, "验证集 (val) 分片有效样本为 0，训练期验证指标未覆盖该域",
+                f"val 分片扫描 {s['val_io']['raw_scanned']:,} 条后有效样本为 0（常见于末尾分片恰好不含目标子集或样本过少被 &63 跳过）",
+                "离线过滤剔除空分片，或对小体量单文件数据集检查 ROW_SPLIT_DATASETS 采样步长",
+            ))
+
+        min_bpt = 2.20 if s["is_code_sym"] else 3.00
+        if s["bpt_p10"] < min_bpt or s["bpt_p50"] > 6.00:
+            lv = "FAIL" if s["bpt_p10"] < 1.90 else "WARN"
+            escalate(lv)
+            bad_bpt = sorted(docs, key=lambda r: r["bpt"])[0]
+            issues.append((
+                lv, ds_name, "分词压缩率 (Bytes/Token) 异常（疑似非英语字节回退或异常符号串）",
+                f"Bytes/Tok P10={s['bpt_p10']:.2f}, P50={s['bpt_p50']:.2f} (正常阈值 P10 >= {min_bpt:.2f}) | 最差样本({bad_bpt['shard']}): {bad_bpt['snippet']}",
+                "增加语种/ASCII占比过滤与异常字符清洗，或剔除该脏数据源",
+            ))
+
+        if s["non_en_rate"] >= 0.05:
+            lv = "FAIL" if s["non_en_rate"] >= 0.15 else "WARN"
+            escalate(lv)
+            non_en_ex = next((r for r in docs if r["is_non_english"]), docs[0])
+            issues.append((
+                lv, ds_name, "混入显著比例的非英语文档",
+                f"非英语文档占比约 {s['non_en_rate'] * 100:.1f}% ({sum(1 for r in docs if r['is_non_english'])}/{s['n_train']}) | 示例({non_en_ex['shard']}): {non_en_ex['snippet']}",
+                "在离线下载过滤中强制校验 metadata.language == 'en' 并叠加英文常用虚词密度门禁",
+            ))
+
+        if s["garble_rate"] >= 0.08 or s["mojibake_rate"] >= 0.03:
+            lv = "FAIL" if (s["garble_rate"] >= 0.20 or s["mojibake_rate"] >= 0.10) else "WARN"
+            escalate(lv)
+            garb_ex = next((r for r in docs if r["is_garbled"]), docs[0])
+            issues.append((
+                lv, ds_name, "版式乱码、PDF 断行碎屑或网页交互残骸比例偏高",
+                f"版式异常率={s['garble_rate'] * 100:.1f}%, 编码乱码率={s['mojibake_rate'] * 100:.1f}% (原因={garb_ex['garble_reasons']}) | 示例({garb_ex['shard']}): {garb_ex['snippet']}",
+                "增加 Gopher 字母词占比 (>=0.65)、跨行连字符修复与无标点碎行/网页控件黑名单过滤，或换用 Grobid/LaTeX 结构化源",
+            ))
+
+        if s["high_rep_rate"] >= 0.10 or s["dup5_mean"] >= 0.18:
+            lv = "FAIL" if s["high_rep_rate"] >= 0.25 else "WARN"
+            escalate(lv)
+            rep_ex = max(docs, key=lambda r: r["dup_5gram_frac"])
+            issues.append((
+                lv, ds_name, "文档内部复读率偏高（易在长程训练中诱发注意力坍缩与梯度尖峰）",
+                f"平均 5-gram 内重率={s['dup5_mean'] * 100:.1f}%, 高复读文档占比={s['high_rep_rate'] * 100:.1f}% | 最高内重样本({rep_ex['dup_5gram_frac'] * 100:.1f}%, {rep_ex['shard']}): {rep_ex['snippet']}",
+                "离线过滤剔除 5-gram 内重率 > 25% 或重复行字符占比 > 30% 的模板/死循环文档",
+            ))
+
+        if s["intra_dup_rate"] >= 0.05:
+            lv = "FAIL" if s["intra_dup_rate"] >= 0.15 else "WARN"
+            escalate(lv)
+            issues.append((
+                lv, ds_name, "数据集内部存在重复/近似重复文档",
+                f"库内 MinHash 近似重复率={s['intra_dup_rate'] * 100:.1f}% (Jaccard >= {args.jaccard_threshold:.2f})",
+                "在离线下载脚本中按精确哈希或 MinHash 对文档做库内去重",
+            ))
+
+        if s["top_cross_rate"] >= 0.03:
+            lv = "WARN" if s["top_cross_rate"] < 0.12 else "FAIL"
+            escalate(lv)
+            issues.append((
+                lv, ds_name, f"与数据集 {s['top_cross_ds']} 存在跨库内容重叠",
+                f"本集约 {s['top_cross_rate'] * 100:.1f}% 的抽样文档与 {s['top_cross_ds']} 近似重复 (Jaccard >= {args.jaccard_threshold:.2f})",
+                "按解析质量保留单一权威源，或在次要源中通过 id/domain/MinHash 剔除重叠子集",
+            ))
+
+        if s["val_leak_rate"] >= 0.04:
+            lv = "FAIL" if s["val_leak_rate"] >= 0.12 else "WARN"
+            escalate(lv)
+            issues.append((
+                lv, ds_name, "训练集与验证集存在 13-gram 文本泄漏（导致 Validation bpb 虚低失真）",
+                f"抽样训练文档中有 {s['val_leak_rate'] * 100:.1f}% 与 val 分片命中相同 13-gram 段落",
+                "先按文档去重后再切分 train/val，或在离线处理时对 val 做 13-gram 去污染",
+            ))
+
+        if ds_name in bpb_stats:
+            bs = bpb_stats[ds_name]
+            if bs["p50"] > 1.75 or bs["p90"] > 2.25:
+                lv = "FAIL" if (bs["p50"] > 2.00 or bs["p90"] > 2.60) else "WARN"
+                escalate(lv)
+                w_bpb, w_shard, w_snip = bs["worst"][0]
+                issues.append((
+                    lv, ds_name, "参考模型 bpb 分位数异常偏高（高熵噪声/外语/OCR 损坏实锤）",
+                    f"bpb P50={bs['p50']:.4f}, P90={bs['p90']:.4f}, P99={bs['p99']:.4f} | 最高 bpb 样本({w_bpb:.3f}, {w_shard}): {w_snip}",
+                    "整库剔除或针对上述极端高 bpb 样本特征做离线清洗",
+                ))
+            elif (not s["is_code_sym"]) and bs["p10"] < 0.18:
+                escalate("INFO")
+                issues.append((
+                    "INFO", ds_name, "参考模型 P10 bpb 极低（可能含固定许可证头或高频样板前缀）",
+                    f"bpb P10={bs['p10']:.4f}, P50={bs['p50']:.4f}",
+                    "抽检低 bpb 样本确认是否为公版书声明头（如 Gutenberg 页头页尾）并按需裁剪",
+                ))
+
+        s["status"] = ds_level
+
+    # 5. 打印总表 1：分词压缩率、版式乱码与重复率总表
+    h1 = (
+        f"{'数据集名称':<38} | {'权重':>5} | {'留存率':>6} | {'Val数':>5} | "
+        f"{'B/Tok':>5} | {'非英%':>5} | {'乱码%':>5} | {'5g内重':>6} | {'库内重':>6} | {'状态'}"
+    )
+    sep1 = "=" * len(h1)
+    print(sep1)
+    print("[表 1/3] 分片健康度、分词压缩率、版式乱码率与内部重复率体检表")
+    print("-" * len(h1))
+    print(h1)
+    print("-" * len(h1))
+    for ds_name in target_names:
+        if ds_name not in ds_summaries:
+            continue
+        s = ds_summaries[ds_name]
+        print(
+            f"{ds_name:<38} | {s['weight_pct']:4.1f}% | {s['train_io']['keep_rate'] * 100:5.1f}% | "
+            f"{s['n_val']:5d} | {s['bpt_p50']:5.2f} | {s['non_en_rate'] * 100:4.1f}% | "
+            f"{s['garble_rate'] * 100:4.1f}% | {s['dup5_mean'] * 100:5.1f}% | "
+            f"{s['intra_dup_rate'] * 100:5.1f}% | {s['status']}"
+        )
+    print(sep1 + "\n")
+
+    # 6. 打印总表 2：参考模型 bpb 分位数与跨库/验证集泄漏表
+    h2 = (
+        f"{'数据集名称':<38} | {'bpb P10':>8} | {'bpb P50':>8} | {'bpb P90':>8} | {'bpb P99':>8} | "
+        f"{'Val泄漏':>7} | {'最大跨库重叠源 (比例)'}"
+    )
+    sep2 = "=" * max(len(h2) + 18, 108)
+    print(sep2)
+    print("[表 2/3] 参考模型单文档 bpb 分位数与跨库/验证集重叠表")
+    print("-" * len(sep2))
+    print(h2)
+    print("-" * len(sep2))
+    for ds_name in target_names:
+        if ds_name not in ds_summaries:
+            continue
+        s = ds_summaries[ds_name]
+        bs = bpb_stats.get(ds_name)
+        cross_str = (
+            f"{s['top_cross_ds']} ({s['top_cross_rate'] * 100:.1f}%)"
+            if s["top_cross_rate"] > 0
+            else "-"
+        )
+        if bs:
+            print(
+                f"{ds_name:<38} | {bs['p10']:8.4f} | {bs['p50']:8.4f} | {bs['p90']:8.4f} | {bs['p99']:8.4f} | "
+                f"{s['val_leak_rate'] * 100:6.1f}% | {cross_str}"
+            )
+        else:
+            print(
+                f"{ds_name:<38} | {'N/A':>8} | {'N/A':>8} | {'N/A':>8} | {'N/A':>8} | "
+                f"{s['val_leak_rate'] * 100:6.1f}% | {cross_str}"
+            )
+    print(sep2 + "\n")
+
+    # 7. 打印跨库重叠矩阵 Top 清单
+    print("[表 3/3] 跨库 5-gram MinHash 近似重复检测结果")
+    if not cross_pair_rows:
+        print(f"  未检出任何跨库近似重复样本对 (Jaccard >= {args.jaccard_threshold:.2f})。\n")
+    else:
+        for _, ds_a, rate_a, ds_b, rate_b in cross_pair_rows[:15]:
+            print(
+                f"  - {ds_a} <-> {ds_b} : "
+                f"{ds_a} 中有 {rate_a * 100:.1f}% 重叠 | {ds_b} 中有 {rate_b * 100:.1f}% 重叠"
+            )
+        if sample_cross_hits:
+            print("  [跨库撞车样本对照示例]:")
+            for jac, ds_a, snip_a, ds_b, snip_b in sample_cross_hits[:3]:
+                print(f"    * Jaccard={jac:.2f} | [{ds_a}] {snip_a}")
+                print(f"                   | [{ds_b}] {snip_b}")
+        print()
+
+    # 8. 打印按严重级别排序的问题清单
+    sev_rank = {"FAIL": 0, "WARN": 1, "INFO": 2}
+    issues.sort(key=lambda x: (sev_rank.get(x[0], 9), x[1]))
+
+    n_fail = sum(1 for x in issues if x[0] == "FAIL")
+    n_warn = sum(1 for x in issues if x[0] == "WARN")
+    n_info = sum(1 for x in issues if x[0] == "INFO")
+
+    print("=" * 108)
+    print(f"[自动诊断问题清单] 共检出 {len(issues)} 项 (阻断级 FAIL={n_fail}, 警告级 WARN={n_warn}, 提示级 INFO={n_info})")
+    print("=" * 108)
+    if not issues:
+        print("  全部数据集均通过所有质检门禁，可直接启动正式预训练！")
+    else:
+        for i, (sev, ds_name, title, detail, fix) in enumerate(issues, 1):
+            print(f"{i:02d}. [{sev}] {ds_name} — {title}")
+            print(f"    实测详情: {detail}")
+            print(f"    修复建议: {fix}")
+    print("=" * 108)
+    print(f"[DONE] 全量只读质检完成，总耗时 {time.perf_counter() - t_all:.1f}s", flush=True)
+
+    if args.json_out:
+        out_p = Path(args.json_out).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "datasets": ds_summaries,
+            "bpb_quantiles": bpb_stats,
+            "cross_dataset_overlaps": [
+                {"dataset_a": a, "rate_a": ra, "dataset_b": b, "rate_b": rb}
+                for _, a, ra, b, rb in cross_pair_rows
+            ],
+            "issues": [
+                {"severity": sev, "dataset": ds, "title": ti, "detail": de, "fix": fx}
+                for sev, ds, ti, de, fx in issues
+            ],
+        }
+        out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[JSON] 已导出完整质检报告至: {out_p}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

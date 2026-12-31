@@ -3,7 +3,7 @@ import numpy as np
 from math import prod
 from .base import Backend
 from op import (
-	GatherOp, FusedLinearAddOp, FusedRMSNormMLPOp, FusedRMSNormFlashAttentionOp, FusedLinearCrossEntropyOp
+	GatherOp, FusedLinearAddOp, FusedRMSNormMLPOp, FusedRMSNormFlashAttentionOp, FusedLinearCrossEntropyOp, FusedRMSNormLinearCrossEntropyOp
 )
 from utils import f32_bits, bf16_bits
 
@@ -29,6 +29,7 @@ class CudaBackend(Backend):
 			FusedRMSNormMLPOp: self.cuda_fused_rmsnorm_mlp_forward,
 			FusedRMSNormFlashAttentionOp: self.cuda_fused_rms_fa_forward,
 			FusedLinearCrossEntropyOp: self.cuda_fused_linear_ce_forward,
+			FusedRMSNormLinearCrossEntropyOp: self.cuda_fused_rmsnorm_linear_ce_forward,
 		}
 		self.backward_kernels = {
 			GatherOp: self.cuda_gather_backward,
@@ -36,6 +37,7 @@ class CudaBackend(Backend):
 			FusedRMSNormMLPOp: self.cuda_fused_rmsnorm_mlp_backward,
 			FusedRMSNormFlashAttentionOp: self.cuda_fused_rms_fa_backward,
 			FusedLinearCrossEntropyOp: self.cuda_fused_linear_ce_backward,
+			FusedRMSNormLinearCrossEntropyOp: self.cuda_fused_rmsnorm_linear_ce_backward,
 		}
 
 	def copy_from_host(self, tensor, host_np):
@@ -1692,7 +1694,7 @@ class CudaBackend(Backend):
 			self.ctx.dispatch("fused_linear_ce_logits_to_dlogits_kernel",
 				[logits.ptr.buffer_id, targets.storage.ptr.buffer_id, row_loss.ptr.buffer_id, lse.ptr.buffer_id, rs_id],
 				[logits.ptr.offset, targets.storage.ptr.offset, row_loss.ptr.offset, lse.ptr.offset, rs_off],
-				[rows, V, row_base, N, scale_bits, ng_flag, ignore_bits],
+				[rows, V, row_base, N, scale_bits, ng_flag, ignore_bits, 0],
 				rows, 1, 1, ce_block_x)
 
 			if not need_grad:
@@ -1789,7 +1791,7 @@ class CudaBackend(Backend):
 					self.ctx.dispatch("ce_tile_logits_to_dlogits_kernel",
 						[logits.ptr.buffer_id, lse.ptr.buffer_id, targets.storage.ptr.buffer_id, rs_id],
 						[logits.ptr.offset, lse.ptr.offset, targets.storage.ptr.offset, rs_off],
-						[rows | 0x80000000, cols, vocab_base, V, row_base, scale_bits, ignore_bits],
+						[rows | 0x80000000, cols, vocab_base, V, row_base, scale_bits, ignore_bits, 0],
 						(count + 255) // 256, 1, 1, 256)
 					self._dispatch_hgemm(dt_conf,
 						logits.ptr.buffer_id, logits.ptr.offset + count * 4,
@@ -1805,7 +1807,7 @@ class CudaBackend(Backend):
 					self.ctx.dispatch("ce_tile_logits_to_dlogits_kernel",
 						[logits.ptr.buffer_id, lse.ptr.buffer_id, targets.storage.ptr.buffer_id, rs_id],
 						[logits.ptr.offset, lse.ptr.offset, targets.storage.ptr.offset, rs_off],
-						[rows, cols, vocab_base, V, row_base, scale_bits, ignore_bits],
+						[rows, cols, vocab_base, V, row_base, scale_bits, ignore_bits, 0],
 						(count + 255) // 256, 1, 1, 256)
 					self._dispatch_gemm(dt_conf,
 						logits.ptr.buffer_id, logits.ptr.offset,
@@ -1821,6 +1823,254 @@ class CudaBackend(Backend):
 				[dw_count, int(accumulate)], (n_dw + 255) // 256, 1, 1, 256)
 
 	def cuda_fused_linear_ce_backward(self, inputs, outputs, scratch=None):
+		return
+
+
+	def cuda_fused_rmsnorm_linear_ce_forward(self, inputs, outputs, scratch=None):
+		x, w, norm_weight, targets = inputs[:4]
+		row_scale = inputs[4] if len(inputs) > 4 else None
+		out_loss = outputs[0]
+		op = out_loss.op.op
+
+		N = prod(x.shape[:-1])
+		C = x.shape[-1]
+		V = w.shape[0]
+		row_loss = scratch["row_loss"]
+		lse = scratch["lse"]
+		logits = scratch["logits"]
+		work_id = logits.ptr.buffer_id
+		work_base = logits.ptr.offset
+		macro_rows = scratch.gemm_configs["ce_macro_rows"]
+		sub_map = scratch.gemm_configs["ce_subchunks"]
+		use_xg_xnorm = bool(scratch.gemm_configs["ce_use_xg_xnorm"])
+		ce_block_x = scratch.gemm_configs["ce_block_x"]
+
+		accumulate = bool(getattr(self, "accumulate_parameter_grads", False))
+		grad_scale = float(getattr(self, "grad_scale", 1.0))
+		eval_no_grad = bool(getattr(self, "_eval_no_grad", False))
+		need_dxn = bool(x.requires_grad or norm_weight.requires_grad)
+		need_grad = (not eval_no_grad) and (out_loss.grad is not None) and (need_dxn or w.requires_grad)
+		dw_bf16 = need_grad and w.requires_grad and np.dtype(w.grad.storage.dtype) == np.dtype(np.uint16)
+		dw_fp32 = scratch["dw_fp32"] if (dw_bf16 and N > macro_rows and scratch.gemm_configs.get("has_dw_fp32")) else None
+		defer_dw_bf16 = dw_bf16 and (N > macro_rows) and (dw_fp32 is None)
+
+		if row_scale is None:
+			scale_bits = f32_bits(grad_scale / float(N))
+			rs_id, rs_off = 0, 0
+		else:
+			scale_bits = f32_bits(grad_scale)
+			rs_id, rs_off = row_scale.storage.ptr.buffer_id, row_scale.storage.ptr.offset
+		eps_bits = f32_bits(op.eps)
+		ignore_bits = int(op.ignore_index) & 0xFFFFFFFF
+		z_bits = f32_bits(op.z_loss)
+
+		use_bf16 = bool(getattr(self, "use_bf16", False))
+		use_fp16_gemm = (not use_bf16) and (getattr(self, "use_gemm", "fp32") in ("fp16", "fp8"))
+		use_tc16 = bool(use_bf16 or use_fp16_gemm)
+		xn_eb = 2 if use_bf16 else 4
+		dl_ld = (V + 7) & ~7
+		x_itemsize = np.dtype(x.storage.dtype).itemsize
+		w_itemsize = np.dtype(w.storage.dtype).itemsize
+		dx_bf16 = int(x.requires_grad and np.dtype(x.grad.storage.dtype) == np.dtype(np.uint16))
+		dx_itemsize = 2 if dx_bf16 else 4
+		gamma_id, gamma_off = norm_weight.storage.ptr.buffer_id, norm_weight.storage.ptr.offset
+
+		if use_fp16_gemm:
+			q_buf = scratch["gemm_quant"]
+			q_id = q_buf.ptr.buffer_id
+			pmax_off = q_buf.ptr.offset
+			xq_off = pmax_off + 1024
+			wq_off = xq_off + ((macro_rows * C * 2 + 15) & ~15)
+			sx_off = wq_off + ((V * C * 2 + 15) & ~15)
+			sw_off = sx_off + ((max(macro_rows, C) * 4 + 15) & ~15)
+			sdl_off = sw_off + ((max(V, C) * 4 + 15) & ~15)
+			self._quantize_fp16_tensor(w.storage.ptr.buffer_id, w.storage.ptr.offset, q_id, pmax_off, wq_off, sw_off, V * C, max(V, C))
+			if need_grad:
+				sdl_len = max(macro_rows, V)
+				sdl_bits = f32_bits(grad_scale / (float(N) * 16384.0))
+				self.ctx.dispatch("fill_scalar_kernel2", [q_id], [sdl_off], [sdl_len, sdl_bits, 4], (sdl_len + 255) // 256, 1, 1, 256)
+
+		lse_id = lse.ptr.buffer_id if defer_dw_bf16 else 0
+		lse_off = lse.ptr.offset if defer_dw_bf16 else 0
+		ng_flag = (1 | (8 if use_tc16 else 0) | (4 if use_bf16 else (2 if use_fp16_gemm else 0))) if need_grad else 0
+
+		for row_base in range(0, N, macro_rows):
+			rows = min(macro_rows, N - row_base)
+			x_off = x.storage.ptr.offset + row_base * C * x_itemsize
+			if use_xg_xnorm and need_grad:
+				xn_id = x.grad.storage.ptr.buffer_id
+				xn_off = x.grad.storage.ptr.offset + row_base * C * dx_itemsize
+				dl_base = work_base
+			else:
+				xn_id = work_id
+				xn_off = work_base
+				dl_base = work_base + ((rows * C * xn_eb + 63) & ~63)
+
+			# 1. 宏分块单趟计算 X_norm = RMSNorm(X_macro, gamma)
+			self.ctx.dispatch("rmsnorm_forward_kernel",
+				[x.storage.ptr.buffer_id, gamma_id, xn_id],
+				[x_off, gamma_off, xn_off],
+				[rows, C | (0x30000000 if use_bf16 else 0), eps_bits], (rows + 3) // 4, 1, 1, 128)
+			if use_fp16_gemm:
+				self._quantize_fp16_tensor(xn_id, xn_off, q_id, pmax_off, xq_off, sx_off, rows * C, max(rows, C))
+
+			# 2. L2 常驻子分块计算 FP32 logits_sub 并无竞争紧凑拼装为 16-bit dlogits [rows, V] (lda = V)
+			sub_r0 = 0
+			for sr in sub_map[rows]:
+				lg_off = (dl_base + (sub_r0 + sr) * dl_ld * 2) if (need_grad and use_tc16) else dl_base
+				logits_conf = scratch.gemm_configs[("logits", sr)]
+				if use_bf16:
+					self._dispatch_hgemm(logits_conf,
+						xn_id, xn_off + sub_r0 * C * 2, w.storage.ptr.buffer_id, w.storage.ptr.offset, 0, 0, 0, 0,
+						work_id, lg_off, sr, V, C, accum=0, out_bf16=0, is_bf16=True)
+				elif use_fp16_gemm:
+					self._dispatch_hgemm(logits_conf,
+						q_id, xq_off + sub_r0 * C * 2, q_id, wq_off, q_id, sx_off + sub_r0 * 4, q_id, sw_off,
+						work_id, lg_off, sr, V, C, accum=0)
+				else:
+					self._dispatch_gemm(logits_conf,
+						xn_id, xn_off + sub_r0 * C * 4, w.storage.ptr.buffer_id, w.storage.ptr.offset,
+						work_id, lg_off, sr, V, C, accum=0)
+
+				self.ctx.dispatch("fused_linear_ce_logits_to_dlogits_kernel",
+					[work_id, targets.storage.ptr.buffer_id, row_loss.ptr.buffer_id, lse_id, rs_id],
+					[lg_off, targets.storage.ptr.offset, row_loss.ptr.offset, lse_off, rs_off],
+					[sr, V, row_base + sub_r0, N, scale_bits, ng_flag, ignore_bits, z_bits],
+					sr, 1, 1, ce_block_x)
+				sub_r0 += sr
+
+			if not need_grad:
+				continue
+
+			# 3. 趁紧凑 dlogits [rows, V] 仍常驻 L4 48MiB L2，优先执行 dX_norm = dlogits @ W
+			if need_dxn:
+				dxn_off = dl_base + ((rows * (dl_ld * 2 if use_tc16 else V * 4) + 63) & ~63)
+				inv_off = dxn_off + ((rows * C * xn_eb + 63) & ~63)
+				ws_off = inv_off + ((rows * 4 + 63) & ~63)
+				dx_conf = scratch.gemm_configs[("dx", rows)]
+				if use_bf16:
+					dx_ws = dx_conf["use_ws"]
+					self._dispatch_hgemm(dx_conf,
+						work_id, dl_base, w.storage.ptr.buffer_id, w.storage.ptr.offset, 0, 0, 0, 0,
+						work_id, dxn_off, rows, C, V, accum=0, lda=dl_ld, out_bf16=1,
+						ws_id=(work_id if dx_ws else 0), ws_off=(ws_off if dx_ws else 0), is_bf16=True)
+				elif use_fp16_gemm:
+					self._dispatch_hgemm(dx_conf,
+						work_id, dl_base, q_id, wq_off, q_id, sdl_off, q_id, sw_off,
+						work_id, dxn_off, rows, C, V, accum=0, lda=dl_ld)
+				else:
+					self._dispatch_gemm(dx_conf,
+						work_id, dl_base, w.storage.ptr.buffer_id, w.storage.ptr.offset,
+						work_id, dxn_off, rows, C, V, accum=0)
+
+			# 4. dW += dlogits^T [V, rows] @ X_norm [rows, C]（宏分块聚合降低 31.25% dw_fp32 流式读写）
+			if w.requires_grad and not defer_dw_bf16:
+				dw_dst = dw_fp32 if dw_fp32 is not None else w.grad.storage
+				accum_w = int((row_base != 0) if dw_fp32 is not None else (accumulate or row_base != 0))
+				dw_conf = scratch.gemm_configs[("dw", rows)]
+				out_bf16 = int(dw_bf16 and dw_fp32 is None)
+				if use_bf16:
+					self._dispatch_hgemm(dw_conf,
+						work_id, dl_base, xn_id, xn_off, 0, 0, 0, 0,
+						dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
+						V, C, rows, accum=accum_w, lda=dl_ld, out_bf16=out_bf16, is_bf16=True)
+				elif use_fp16_gemm:
+					self._dispatch_hgemm(dw_conf,
+						work_id, dl_base, q_id, xq_off, q_id, sdl_off, q_id, sx_off,
+						dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
+						V, C, rows, accum=accum_w, lda=dl_ld, out_bf16=out_bf16)
+				else:
+					self._dispatch_gemm(dw_conf,
+						work_id, dl_base, xn_id, xn_off,
+						dw_dst.ptr.buffer_id, dw_dst.ptr.offset,
+						V, C, rows, accum=accum_w, out_bf16=out_bf16)
+
+			# 5. RMSNorm 反向写回 x.grad（覆写借用的 x_norm），并复用寄存器写出的 inv_rms 归约 dGamma
+			if need_dxn:
+				dx_id = x.grad.storage.ptr.buffer_id if x.requires_grad else 0
+				dx_off = (x.grad.storage.ptr.offset + row_base * C * dx_itemsize) if x.requires_grad else 0
+				accum_x = int(x.requires_grad and x.op is None and accumulate) | (dx_bf16 << 2) | (10 if use_bf16 else 0)
+				self.ctx.dispatch("rmsnorm_backward_kernel",
+					[x.storage.ptr.buffer_id, work_id, gamma_id, dx_id, work_id if norm_weight.requires_grad else 0],
+					[x_off, dxn_off, gamma_off, dx_off, inv_off if norm_weight.requires_grad else 0],
+					[rows, C, eps_bits, accum_x], (rows + 3) // 4, 1, 1, 128)
+				if norm_weight.requires_grad:
+					accum_g = int((row_base != 0) or (norm_weight.op is None and accumulate))
+					dg_bf16 = int(np.dtype(norm_weight.grad.storage.dtype) == np.dtype(np.uint16)) | (6 if use_bf16 else 0)
+					self.ctx.dispatch("rmsnorm_dgamma_kernel",
+						[x.storage.ptr.buffer_id, work_id, work_id, norm_weight.grad.storage.ptr.buffer_id],
+						[x_off, dxn_off, inv_off, norm_weight.grad.storage.ptr.offset],
+						[rows, C, accum_g, dg_bf16], (C + 7) // 8, 1, 1, 256)
+
+		# 6. 归约所有 token 的 row_loss 输出标量 loss，并在启用 dw_fp32 时单次转回 BF16
+		self.ctx.dispatch("fused_linear_ce_reduce_kernel",
+			[row_loss.ptr.buffer_id, out_loss.storage.ptr.buffer_id],
+			[row_loss.ptr.offset, out_loss.storage.ptr.offset],
+			[N], 1, 1, 1, 256)
+
+		if dw_fp32 is not None:
+			dw_count = V * C
+			n_dw = (dw_count >> 2) if (dw_count & 3) == 0 else dw_count
+			self.ctx.dispatch("fp32_to_bf16_accum_kernel",
+				[dw_fp32.ptr.buffer_id, w.grad.storage.ptr.buffer_id],
+				[dw_fp32.ptr.offset, w.grad.storage.ptr.offset],
+				[dw_count, int(accumulate)], (n_dw + 255) // 256, 1, 1, 256)
+
+		if not defer_dw_bf16:
+			return
+
+		# 7. 无 dw_fp32 槽位时的二阶段 BF16 dW 分块回退（重算分块 X_norm + 复用 lse 与 Z-loss）
+		tile_rows, tile_v = scratch.gemm_configs["ce_tile_shape"]
+		xn_tile_off = work_base
+		lt_off = work_base + ((tile_rows * C * xn_eb + 63) & ~63)
+		dw_off = lt_off + (2 if use_bf16 else 1) * tile_rows * tile_v * 4
+
+		for vocab_base in range(0, V, tile_v):
+			cols = min(tile_v, V - vocab_base)
+			w_off = w.storage.ptr.offset + vocab_base * C * w_itemsize
+			for row_base in range(0, N, tile_rows):
+				rows = min(tile_rows, N - row_base)
+				x_off = x.storage.ptr.offset + row_base * C * x_itemsize
+				self.ctx.dispatch("rmsnorm_forward_kernel",
+					[x.storage.ptr.buffer_id, gamma_id, work_id],
+					[x_off, gamma_off, xn_tile_off],
+					[rows, C | (0x30000000 if use_bf16 else 0), eps_bits], (rows + 3) // 4, 1, 1, 128)
+				lt_conf = scratch.gemm_configs[("logits_tile", rows, cols)]
+				dt_conf = scratch.gemm_configs[("dw_tile", cols, rows)]
+				count = rows * cols
+				if use_bf16:
+					self._dispatch_hgemm(lt_conf,
+						work_id, xn_tile_off, w.storage.ptr.buffer_id, w_off, 0, 0, 0, 0,
+						work_id, lt_off, rows, cols, C, accum=0, out_bf16=0, is_bf16=True)
+					self.ctx.dispatch("ce_tile_logits_to_dlogits_kernel",
+						[work_id, lse.ptr.buffer_id, targets.storage.ptr.buffer_id, rs_id],
+						[lt_off, lse.ptr.offset, targets.storage.ptr.offset, rs_off],
+						[rows | 0x80000000, cols, vocab_base, V, row_base, scale_bits, ignore_bits, z_bits],
+						(count + 255) // 256, 1, 1, 256)
+					self._dispatch_hgemm(dt_conf,
+						work_id, lt_off + count * 4, work_id, xn_tile_off, 0, 0, 0, 0,
+						work_id, dw_off, cols, C, rows, accum=int(row_base != 0), out_bf16=0, is_bf16=True)
+				else:
+					self._dispatch_gemm(lt_conf,
+						work_id, xn_tile_off, w.storage.ptr.buffer_id, w_off,
+						work_id, lt_off, rows, cols, C, accum=0)
+					self.ctx.dispatch("ce_tile_logits_to_dlogits_kernel",
+						[work_id, lse.ptr.buffer_id, targets.storage.ptr.buffer_id, rs_id],
+						[lt_off, lse.ptr.offset, targets.storage.ptr.offset, rs_off],
+						[rows, cols, vocab_base, V, row_base, scale_bits, ignore_bits, z_bits],
+						(count + 255) // 256, 1, 1, 256)
+					self._dispatch_gemm(dt_conf,
+						work_id, lt_off, work_id, xn_tile_off,
+						work_id, dw_off, cols, C, rows, accum=int(row_base != 0), out_bf16=0)
+
+			dw_count = cols * C
+			n_dw = (dw_count >> 2) if (dw_count & 3) == 0 else dw_count
+			self.ctx.dispatch("fp32_to_bf16_accum_kernel",
+				[work_id, w.grad.storage.ptr.buffer_id],
+				[dw_off, w.grad.storage.ptr.offset + vocab_base * C * 2],
+				[dw_count, int(accumulate)], (n_dw + 255) // 256, 1, 1, 256)
+
+	def cuda_fused_rmsnorm_linear_ce_backward(self, inputs, outputs, scratch=None):
 		return
 
 	def grad_norm_sq(self, g_storage, partial, numel):
