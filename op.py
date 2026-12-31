@@ -306,8 +306,10 @@ class FusedLinearCrossEntropyOp(Op):
 class FusedRMSNormLinearCrossEntropyOp(Op):
 	op_name = "FusedRMSNormLinearCrossEntropy"
 
-	def __init__(self, eps=1e-6):
+	def __init__(self, eps=1e-6, ignore_index=-1, z_loss=0.0):
 		self.eps = eps
+		self.ignore_index = ignore_index
+		self.z_loss = z_loss
 
 	def infer_shape(self, x, w, norm_weight, targets, row_scale=None):
 		return (1,)

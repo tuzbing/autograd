@@ -45,7 +45,8 @@ import runtime  # noqa: E402
 from gemm import get_cuda_gemm_config
 from module import GPT2  # noqa: E402
 from op import (
-    FusedLinearAddOp, FusedRMSNormMLPOp, FusedRMSNormFlashAttentionOp, FusedLinearCrossEntropyOp
+    AddOp, FusedLinearAddOp, FusedRMSNormMLPOp, FusedRMSNormFlashAttentionOp, 
+    FusedLinearCrossEntropyOp, FusedRMSNormLinearCrossEntropyOp
 )
 from optimizer import AdamW
 from tensor import Tensor  # noqa: E402
@@ -87,6 +88,7 @@ def iter_gpt2_named_tensors(model):
         yield f"{p}.attn.proj.bias", block.attn.proj.bias
         yield f"{p}.mlp.fc1.weight", block.mlp.fc1.weight
         yield f"{p}.mlp.fc2.weight", block.mlp.fc2.weight
+    yield "final_norm_weight", model.final_norm_weight
     yield "lm_head.weight", model.lm_head.weight
 
 
@@ -274,7 +276,7 @@ def verify_training_topology(topo, cfg):
         "FusedRMSNormFlashAttention": cfg.L,
         "FusedLinearAdd": cfg.L,
         "FusedRMSNormMLP": cfg.L,
-        "FusedLinearCrossEntropy": 1,
+        "FusedRMSNormLinearCrossEntropy": 1,
     })
     actual = Counter(op_name(node) for node in topo)
     if actual != expected:
@@ -289,7 +291,11 @@ def build_parameter_arrays(cfg, seed):
     rng = np.random.default_rng(seed)
     model = GPT2(cfg.V, cfg.C, cfg.T, cfg.H, cfg.B, cfg.L, cfg.dtype, "cpu")
     return {
-        name: (rng.standard_normal(tensor.shape).astype(np.float32) * 0.02).copy()
+        name: (
+            (1.0 + rng.standard_normal(tensor.shape) * 0.05)
+            if name == "final_norm_weight"
+            else (rng.standard_normal(tensor.shape) * 0.02)
+        ).astype(np.float32).copy()
         for name, tensor in iter_gpt2_named_tensors(model)
     }
 
@@ -511,7 +517,7 @@ def compare_staged_graph(cpu, cuda, args):
         fi = cpu["forward_inputs"][label]
         is_fp8_mlp = (args.use_gemm == "fp8") and label.startswith("FusedRMSNormMLP")
         is_fp8_fa = (args.use_gemm == "fp8") and label.startswith("FusedRMSNormFlashAttention")
-        fwd_kind = "loss" if label.startswith("FusedLinearCrossEntropy") else (
+        fwd_kind = "loss" if label.startswith(("FusedLinearCrossEntropy", "FusedRMSNormLinearCrossEntropy")) else (
             "fp8_activation" if (is_fp8_mlp or is_fp8_fa) else "activation"
         )
         fwd_atol, fwd_rtol = get_tolerances(args, fwd_kind)
@@ -1410,7 +1416,7 @@ def _mini_group_ids_map(rt):
     stochastic_ids, column_ids, head_counts = set(), set(), {}
     for node in rt.topo:
         name = op_name(node)
-        if name in ("Gather", "FusedLinearCrossEntropy"):
+        if name in ("Gather", "FusedLinearCrossEntropy", "FusedRMSNormLinearCrossEntropy"):
             stochastic_ids.add(id(node.inputs[1]))
         elif name == "FusedRMSNormMLP":
             wgu = node.inputs[1] if len(node.inputs) == 3 else node.inputs[2]
@@ -2087,7 +2093,7 @@ def probe_ce_internal(cfg, x_np, w_np, labels_np, args):
                 "fused_linear_ce_logits_to_dlogits_kernel",
                 [logits.ptr.buffer_id, labels.storage.ptr.buffer_id, row_loss.ptr.buffer_id, lse.ptr.buffer_id, 0],
                 [logits.ptr.offset, labels.storage.ptr.offset, row_loss.ptr.offset, lse.ptr.offset, 0],
-                [rows, V, row_base, N, scale_bits, 1, ignore_bits],
+                [rows, V, row_base, N, scale_bits, 1, ignore_bits, 0],
                 rows, 1, 1, 256,
             )
             rt.backend.ctx.dispatch(
@@ -2142,7 +2148,7 @@ def probe_ce_internal(cfg, x_np, w_np, labels_np, args):
                         "ce_tile_logits_to_dlogits_kernel",
                         [logits.ptr.buffer_id, lse.ptr.buffer_id, labels.storage.ptr.buffer_id, 0],
                         [logits.ptr.offset, lse.ptr.offset, labels.storage.ptr.offset, 0],
-                        [rows, cols, vocab_base, V, row_base, scale_bits, ignore_bits],
+                        [rows, cols, vocab_base, V, row_base, scale_bits, ignore_bits, 0],
                         (count + 255) // 256, 1, 1, 256,
                     ),
                     rt.backend.ctx.dispatch(
@@ -2169,6 +2175,215 @@ def probe_ce_internal(cfg, x_np, w_np, labels_np, args):
     # 若默认小尺寸 N <= 512 但开启了 bf16，额外覆盖一次 N=520 > 512 的多分块 BF16 二阶段路径
     if dw_bf16 and N <= 512:
         _run_multichunk_ce()
+
+def rmsnorm_ce_forward_f64(x, w, gamma, labels, row_scale=None, eps=1e-6, ignore_index=-1, z_loss=0.0):
+    X = np.asarray(x, dtype=np.float64).reshape(-1, x.shape[-1])
+    W = np.asarray(w, dtype=np.float64)
+    G = np.asarray(gamma, dtype=np.float64).reshape(1, -1)
+    Y = np.asarray(labels, dtype=np.int64).reshape(-1)
+    N, V = X.shape[0], W.shape[0]
+    valid = (Y != int(ignore_index)) & (Y >= 0) & (Y < V)
+    inv_rms = 1.0 / np.sqrt(np.mean(X * X, axis=1, keepdims=True) + float(eps))
+    Z = (X * inv_rms) * G
+    S = Z @ W.T
+    m = np.max(S, axis=1, keepdims=True)
+    lse = (m + np.log(np.sum(np.exp(S - m), axis=1, keepdims=True)))[:, 0]
+    safe_y = np.where(valid, Y, 0)
+    ce_part = np.where(valid, lse - S[np.arange(N), safe_y], 0.0)
+    z_part = np.where(valid, float(z_loss) * (lse * lse), 0.0)
+    w_row = (np.full(N, 1.0 / float(N), dtype=np.float64) if row_scale is None
+             else np.asarray(row_scale, dtype=np.float64).reshape(N))
+    return float(np.sum((ce_part + z_part) * w_row))
+
+
+def rmsnorm_ce_unfused_oracle(x, w, gamma, labels, row_scale=None, eps=1e-6, ignore_index=-1, z_loss=0.0, grad_out=1.0):
+    """严格依据原始未融合数学定义（FP64 双分支独立求导）计算参考真值，不耦合任何内核融合公式。"""
+    X = np.asarray(x, dtype=np.float64).reshape(-1, x.shape[-1])
+    W = np.asarray(w, dtype=np.float64)
+    G = np.asarray(gamma, dtype=np.float64).reshape(1, -1)
+    Y = np.asarray(labels, dtype=np.int64).reshape(-1)
+    N, C = X.shape
+    V = W.shape[0]
+    valid = (Y != int(ignore_index)) & (Y >= 0) & (Y < V)
+
+    inv_rms = 1.0 / np.sqrt(np.mean(X * X, axis=1, keepdims=True) + float(eps))
+    x_hat = X * inv_rms
+    Z = x_hat * G
+    S = Z @ W.T
+    m = np.max(S, axis=1, keepdims=True)
+    exp_s = np.exp(S - m)
+    sum_exp = np.sum(exp_s, axis=1, keepdims=True)
+    probs = exp_s / sum_exp
+    lse = m + np.log(sum_exp)
+
+    safe_y = np.where(valid, Y, 0)
+    ce_part = np.where(valid, lse[:, 0] - S[np.arange(N), safe_y], 0.0)
+    z_part = np.where(valid, float(z_loss) * (lse[:, 0] ** 2), 0.0)
+    w_row = (np.full(N, 1.0 / float(N), dtype=np.float64) if row_scale is None
+             else np.asarray(row_scale, dtype=np.float64).reshape(N))
+    loss = float(np.sum((ce_part + z_part) * w_row))
+
+    ds_ce = probs.copy()
+    ds_ce[np.arange(N), safe_y] -= 1.0
+    ds_z = (2.0 * float(z_loss) * lse) * probs
+    ds = np.where(valid[:, None], ds_ce + ds_z, 0.0) * (float(grad_out) * w_row[:, None])
+
+    dw = ds.T @ Z
+    dz = ds @ W
+    dgamma = np.sum(dz * x_hat, axis=0)
+    dx = inv_rms * (dz * G - x_hat * np.mean(dz * G * x_hat, axis=1, keepdims=True))
+    return {
+        "loss": np.asarray([loss], dtype=np.float32),
+        "dx": dx.reshape(x.shape).astype(np.float32),
+        "dw": dw.astype(np.float32),
+        "dgamma": dgamma.astype(np.float32),
+    }
+
+
+def probe_rmsnorm_ce_internal(cfg, x_np, w_np, gamma_np, labels_np, args):
+    print("\n=== Internal & Numerical Oracle: Optimized FusedRMSNormLinearCrossEntropy ===")
+    grad_dtype, use_bf16 = grad_dtype_value(args.grad_dtype), args.use_bf16
+    rng = np.random.default_rng(SEED + 1099)
+
+    # 1. z_loss=0.0 直接对比未修改的 CPUBackend（覆盖 N=520 多分块、奇数词表 V=129 的 dl_ld 对齐、
+    #    非叶节点 x.grad 借用、dw_fp32 单趟累加、defer_dw_bf16 二阶段回退、ignore_index 与 row_scale）
+    mc_x_np = (rng.standard_normal((2, 260, 64)).astype(np.float32) * 0.2).copy()
+    mc_w_np = (rng.standard_normal((129, 64)).astype(np.float32) * 0.05).copy()
+    mc_g_np = (1.0 + rng.standard_normal((64,)).astype(np.float32) * 0.1).copy()
+    mc_y_np = rng.integers(0, 129, (2, 260), dtype=np.int32)
+    mc_y_np.reshape(-1)[::11] = -1
+    mc_rs_np = rng.uniform(0.2 / 520.0, 1.8 / 520.0, size=(520,)).astype(np.float32)
+
+    for tag, with_zero_mlp, rs_arr in (
+        ("defer_dw_nonleaf_v129", False, None),
+        ("dw_fp32_mlp_rowscale_v129", True, mc_rs_np),
+    ):
+        outs = {}
+        for dev in ("cpu", "cuda"):
+            rt = reset_runtime(dev, use_gemm=args.use_gemm, use_bf16=(use_bf16 and dev == "cuda"))
+            gd = grad_dtype if dev == "cuda" else np.float32
+            tx = make_tensor(mc_x_np.shape, np.float32, dev, True, mc_x_np)
+            tz = make_tensor(mc_x_np.shape, np.float32, dev, False, np.zeros_like(mc_x_np))
+            tx_act = AddOp()(tx, tz)
+            if with_zero_mlp:
+                wgu = make_tensor((64, 512), np.float32, dev, True, np.zeros((64, 512), np.float32), grad_dtype=gd)
+                wdn = make_tensor((256, 64), np.float32, dev, True, np.zeros((256, 64), np.float32), grad_dtype=gd)
+                tx_in = AddOp()(tx_act, FusedRMSNormMLPOp(eps=1e-6)(tx_act, wgu, wdn))
+            else:
+                tx_in = tx_act
+            tw = make_tensor(mc_w_np.shape, np.float32, dev, True, mc_w_np, grad_dtype=gd)
+            tg = make_tensor(mc_g_np.shape, np.float32, dev, True, mc_g_np, grad_dtype=gd)
+            ty = make_tensor(mc_y_np.shape, np.int32, dev, False, mc_y_np)
+            trs = make_tensor(rs_arr.shape, np.float32, dev, False, rs_arr) if rs_arr is not None else None
+            tloss = FusedRMSNormLinearCrossEntropyOp(eps=1e-6, ignore_index=-1, z_loss=0.0)(tx_in, tw, tg, ty, trs)
+            rt.loss = tloss
+            rt.build_topo(tloss)
+            rt.bind_memory()
+            if dev == "cpu":
+                isolate_cpu_reference_memory(rt)
+            rt.is_compiled = True
+            rt.backward(tloss, grad_scale=1.0, accumulate_parameter_grads=False)
+            rt.backend.synchronize()
+            outs[dev] = (
+                rt,
+                copy_to_host(rt, tloss),
+                copy_to_host(rt, tx.grad),
+                copy_to_host(rt, tw.grad),
+                copy_to_host(rt, tg.grad),
+            )
+        cu_rt = outs["cuda"][0]
+        l_atol, l_rtol = get_tolerances(args, "loss", rt=cu_rt)
+        ag_atol, ag_rtol = get_tolerances(args, "activation_grad", rt=cu_rt)
+        check(f"rmsnorm_ce/{tag}/loss_vs_cpu", outs["cuda"][1], outs["cpu"][1], atol=l_atol, rtol=l_rtol)
+        check(f"rmsnorm_ce/{tag}/x.grad_vs_cpu", outs["cuda"][2], outs["cpu"][2], atol=ag_atol, rtol=ag_rtol)
+        check_parameter_gradient(f"rmsnorm_ce/{tag}/w.grad_vs_cpu", outs["cuda"][3], outs["cpu"][3], args, rt=cu_rt)
+        check_parameter_gradient(f"rmsnorm_ce/{tag}/gamma.grad_vs_cpu", outs["cuda"][4], outs["cpu"][4], args, rt=cu_rt)
+
+    # 2. z_loss > 0 + _eval_no_grad 纯前向校验（对比双分支未融合 FP64 原始数学定义）
+    y_masked = labels_np.copy()
+    y_masked.reshape(-1)[::9] = -1
+    for z_tag, zx_np, zw_np, zg_np, zy_np, zrs_np, z_val in (
+        ("zloss_graph_shape", x_np, w_np, gamma_np, y_masked, None, 1e-2),
+        ("zloss_multichunk_v129", mc_x_np, mc_w_np, mc_g_np, mc_y_np, mc_rs_np, 1e-2),
+    ):
+        ref_z = rmsnorm_ce_unfused_oracle(zx_np, zw_np, zg_np, zy_np, row_scale=zrs_np, eps=1e-6, ignore_index=-1, z_loss=z_val, grad_out=0.75)
+        rt = reset_runtime("cuda", use_gemm=args.use_gemm, use_bf16=use_bf16)
+        l_atol, l_rtol = get_tolerances(args, "loss", rt=rt)
+        ag_atol, ag_rtol = get_tolerances(args, "activation_grad", rt=rt)
+        tx = make_tensor(zx_np.shape, np.float32, "cuda", True, zx_np)
+        tw = make_tensor(zw_np.shape, np.float32, "cuda", True, zw_np, grad_dtype=grad_dtype)
+        tg = make_tensor(zg_np.shape, np.float32, "cuda", True, zg_np, grad_dtype=grad_dtype)
+        ty = make_tensor(zy_np.shape, np.int32, "cuda", False, zy_np)
+        trs = make_tensor(zrs_np.shape, np.float32, "cuda", False, zrs_np) if zrs_np is not None else None
+        tloss = FusedRMSNormLinearCrossEntropyOp(eps=1e-6, ignore_index=-1, z_loss=z_val)(tx, tw, tg, ty, trs)
+        rt.loss = tloss
+        rt.build_topo(tloss)
+        rt.bind_memory()
+        rt.is_compiled = True
+
+        rt.zero_grad()
+        tloss.op.op.z_loss = 0.0
+        rt.backend._eval_no_grad = True
+        rt.forward()
+        rt.backend.synchronize()
+        rt.backend._eval_no_grad = False
+        tloss.op.op.z_loss = float(z_val)
+        ref_eval = rmsnorm_ce_unfused_oracle(zx_np, zw_np, zg_np, zy_np, row_scale=zrs_np, eps=1e-6, ignore_index=-1, z_loss=0.0)
+        check(f"rmsnorm_ce/{z_tag}/eval_no_grad_loss", copy_to_host(rt, tloss), ref_eval["loss"], atol=l_atol, rtol=l_rtol)
+        check(f"rmsnorm_ce/{z_tag}/eval_no_grad_zero_wgrad", copy_to_host(rt, tw.grad), np.zeros_like(zw_np), atol=0.0, rtol=0.0)
+
+        rt.backward(tloss, grad_scale=0.75, accumulate_parameter_grads=False)
+        rt.backend.synchronize()
+        check(f"rmsnorm_ce/{z_tag}/loss", copy_to_host(rt, tloss), ref_z["loss"], atol=l_atol, rtol=l_rtol)
+        check(f"rmsnorm_ce/{z_tag}/x.grad", copy_to_host(rt, tx.grad), ref_z["dx"], atol=ag_atol, rtol=ag_rtol)
+        check_parameter_gradient(f"rmsnorm_ce/{z_tag}/w.grad", copy_to_host(rt, tw.grad), ref_z["dw"], args, rt=rt)
+        check_parameter_gradient(f"rmsnorm_ce/{z_tag}/gamma.grad", copy_to_host(rt, tg.grad), ref_z["dgamma"], args, rt=rt)
+
+    # 3. 黑盒 FP64 中心有限差分数值梯度检验（不依赖任何解析反向导数公式）
+    fd_x = (rng.standard_normal((2, 3, 8)).astype(np.float32) * 0.5).copy()
+    fd_w = (rng.standard_normal((13, 8)).astype(np.float32) * 0.3).copy()
+    fd_g = (1.0 + rng.standard_normal((8,)).astype(np.float32) * 0.2).copy()
+    fd_y = np.array([[0, -1, 5], [12, 3, 7]], dtype=np.int32)
+    fd_rs = np.array([0.22, 0.15, 0.18, 0.12, 0.20, 0.13], dtype=np.float32)
+    fd_z = 0.05
+    fd_rt = reset_runtime("cuda", use_gemm="fp32", use_bf16=False)
+    fx = make_tensor(fd_x.shape, np.float32, "cuda", True, fd_x)
+    fw = make_tensor(fd_w.shape, np.float32, "cuda", True, fd_w)
+    fg = make_tensor(fd_g.shape, np.float32, "cuda", True, fd_g)
+    fy = make_tensor(fd_y.shape, np.int32, "cuda", False, fd_y)
+    frs = make_tensor(fd_rs.shape, np.float32, "cuda", False, fd_rs)
+    floss = FusedRMSNormLinearCrossEntropyOp(eps=1e-6, ignore_index=-1, z_loss=fd_z)(fx, fw, fg, fy, frs)
+    fd_rt.backward(floss, grad_scale=1.0, accumulate_parameter_grads=False)
+    fd_rt.backend.synchronize()
+
+    eps_fd = 1e-5
+    num_dx = np.zeros_like(fd_x, dtype=np.float32)
+    for idx in np.ndindex(fd_x.shape):
+        xp, xm = fd_x.astype(np.float64), fd_x.astype(np.float64)
+        xp[idx] += eps_fd
+        xm[idx] -= eps_fd
+        num_dx[idx] = (rmsnorm_ce_forward_f64(xp, fd_w, fd_g, fd_y, fd_rs, 1e-6, -1, fd_z)
+                       - rmsnorm_ce_forward_f64(xm, fd_w, fd_g, fd_y, fd_rs, 1e-6, -1, fd_z)) / (2.0 * eps_fd)
+    num_dw = np.zeros_like(fd_w, dtype=np.float32)
+    for idx in np.ndindex(fd_w.shape):
+        wp, wm = fd_w.astype(np.float64), fd_w.astype(np.float64)
+        wp[idx] += eps_fd
+        wm[idx] -= eps_fd
+        num_dw[idx] = (rmsnorm_ce_forward_f64(fd_x, wp, fd_g, fd_y, fd_rs, 1e-6, -1, fd_z)
+                       - rmsnorm_ce_forward_f64(fd_x, wm, fd_g, fd_y, fd_rs, 1e-6, -1, fd_z)) / (2.0 * eps_fd)
+    num_dg = np.zeros_like(fd_g, dtype=np.float32)
+    for idx in np.ndindex(fd_g.shape):
+        gp, gm = fd_g.astype(np.float64), fd_g.astype(np.float64)
+        gp[idx] += eps_fd
+        gm[idx] -= eps_fd
+        num_dg[idx] = (rmsnorm_ce_forward_f64(fd_x, fd_w, gp, fd_y, fd_rs, 1e-6, -1, fd_z)
+                       - rmsnorm_ce_forward_f64(fd_x, fd_w, gm, fd_y, fd_rs, 1e-6, -1, fd_z)) / (2.0 * eps_fd)
+
+    fd_ref_loss = np.asarray([rmsnorm_ce_forward_f64(fd_x, fd_w, fd_g, fd_y, fd_rs, 1e-6, -1, fd_z)], dtype=np.float32)
+    check("rmsnorm_ce/finite_diff_f64/loss", copy_to_host(fd_rt, floss), fd_ref_loss, atol=1e-6, rtol=1e-6)
+    check("rmsnorm_ce/finite_diff_f64/x.grad", copy_to_host(fd_rt, fx.grad), num_dx, atol=2e-6, rtol=2e-5)
+    check("rmsnorm_ce/finite_diff_f64/w.grad", copy_to_host(fd_rt, fw.grad), num_dw, atol=2e-6, rtol=2e-5)
+    check("rmsnorm_ce/finite_diff_f64/gamma.grad", copy_to_host(fd_rt, fg.grad), num_dg, atol=2e-6, rtol=2e-5)
 
 def probe_staged_ops_and_accumulation(cpu_trace, args):
     block, seed = args.kernel_block, args.seed
@@ -2276,22 +2491,24 @@ def probe_staged_ops_and_accumulation(cpu_trace, args):
     check_parameter_gradient(f"{mlp_label}/backward/{p}.mlp.fc1.weight.grad", cuda_mlp["grads"][f"{p}.mlp.fc1.weight"], cpu_mlp_bwd[1], args)
     check_parameter_gradient(f"{mlp_label}/backward/{p}.mlp.fc2.weight.grad", cuda_mlp["grads"][f"{p}.mlp.fc2.weight"], cpu_mlp_bwd[2], args)
 
-    ce_label = "FusedLinearCrossEntropy[0]"
-    ce_x_np, lm_w_np, ce_labels_np = cpu_trace["forward_inputs"][ce_label]
+    ce_label = "FusedRMSNormLinearCrossEntropy[0]"
+    ce_x_np, lm_w_np, fn_w_np, ce_labels_np = cpu_trace["forward_inputs"][ce_label]
     ce_upstream = cpu_trace["backward"][ce_label]["output_grads"][0]
     cpu_ce_bwd = {item["index"]: item["grad"] for item in cpu_trace["backward"][ce_label]["inputs"]}
 
     def build_ce(dev, gdtype):
         cx = make_tensor(ce_x_np.shape, np.float32, dev, True, ce_x_np)
         cw = make_tensor(lm_w_np.shape, np.float32, dev, True, lm_w_np, grad_dtype=gdtype)
+        cg = make_tensor(fn_w_np.shape, np.float32, dev, True, fn_w_np, grad_dtype=gdtype)
         cy = make_tensor(ce_labels_np.shape, np.int32, dev, False, ce_labels_np)
-        out = FusedLinearCrossEntropyOp()(cx, cw, cy)
-        return out, {"ce_x": cx, "lm_head.weight": cw, "ce_labels": cy}
+        out = FusedRMSNormLinearCrossEntropyOp(eps=1e-6)(cx, cw, cg, cy)
+        return out, {"ce_x": cx, "lm_head.weight": cw, "final_norm_weight": cg, "ce_labels": cy}
 
     cuda_ce = _run_op_graph("cuda", build_ce, ce_upstream, grad_dtype=grad_dtype, use_gemm=use_gemm, use_bf16=use_bf16)
     check(f"{ce_label}/forward/output[0]", cuda_ce["out"], cpu_trace["forward"][ce_label][0], atol=loss_atol, rtol=loss_rtol)
     check(f"{ce_label}/backward/input[0].grad", cuda_ce["grads"]["ce_x"], cpu_ce_bwd[0], atol=act_grad_atol, rtol=act_grad_rtol)
     check_parameter_gradient(f"{ce_label}/backward/lm_head.weight.grad", cuda_ce["grads"]["lm_head.weight"], cpu_ce_bwd[1], args)
+    check_parameter_gradient(f"{ce_label}/backward/final_norm_weight.grad", cuda_ce["grads"]["final_norm_weight"], cpu_ce_bwd[2], args)
 
     if check_accum:
         print("\n=== No-extra-buffer parameter gradient accumulation ===")
@@ -2324,12 +2541,13 @@ def probe_staged_ops_and_accumulation(cpu_trace, args):
             cpu_ce_acc = _run_op_graph("cpu", build_ce, ce_upstream, accum_steps=k_steps, seed=seed + 900 + k_steps)
             cuda_ce_acc = _run_op_graph("cuda", build_ce, ce_upstream, grad_dtype=grad_dtype, accum_steps=k_steps, seed=seed + 900 + k_steps, 
                 use_gemm=use_gemm, use_bf16=use_bf16)
-            check(
-                f"grad_accum[{k_steps}]/lm_head.weight.grad",
-                cuda_ce_acc["grads"]["lm_head.weight"],
-                cpu_ce_acc["grads"]["lm_head.weight"],
-                atol=atol_g, rtol=rtol_g,
-            )
+            for pname in ("lm_head.weight", "final_norm_weight"):
+                check(
+                    f"grad_accum[{k_steps}]/{pname}.grad",
+                    cuda_ce_acc["grads"][pname],
+                    cpu_ce_acc["grads"][pname],
+                    atol=atol_g, rtol=rtol_g,
+                )
 
 def main():
     global ATOL, RTOL, PRINT_PASSES
@@ -2397,8 +2615,9 @@ def main():
         if not args.use_bf16:
             probe_fa_internal(cfg, fa_x_np, arrays, args.kernel_block, fa_upstream, grad_dtype=grad_dtype)
 
-        ce_x_np, lm_w_np, ce_labels_np = cpu_trace["forward_inputs"]["FusedLinearCrossEntropy[0]"]
+        ce_x_np, lm_w_np, fn_w_np, ce_labels_np = cpu_trace["forward_inputs"]["FusedRMSNormLinearCrossEntropy[0]"]
         probe_ce_internal(cfg, ce_x_np, lm_w_np, ce_labels_np, args)
+        probe_rmsnorm_ce_internal(cfg, ce_x_np, lm_w_np, fn_w_np, ce_labels_np, args)
 
         probe_add_and_mlp_recompute(
             cfg,

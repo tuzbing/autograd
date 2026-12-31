@@ -221,7 +221,7 @@ class Runtime:
 		dfs(loss)
 
 		if self.use_bf16 and not all(
-			n.op.op_name in ("Gather", "Add", "FusedLinearAdd", "FusedRMSNormMLP", "FusedLinearCrossEntropy", *VIEW_OPS)
+			n.op.op_name in ("Gather", "Add", "FusedLinearAdd", "FusedRMSNormMLP", "FusedLinearCrossEntropy", "FusedRMSNormLinearCrossEntropy", *VIEW_OPS)
 			or (n.op.op_name == "FusedRMSNormFlashAttention" and n.inputs[0].shape[-1] == 64 * n.op.n_head)
 			for n in self.topo
 		):

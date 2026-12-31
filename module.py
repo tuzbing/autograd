@@ -140,9 +140,10 @@ class LMHead(Module):
 		return LMHeadOp()(x, self.weight)
 
 class GPT2(Module):
-	def __init__(self, V, C, max_T, n_head, batch_size, n_layer, dtype, device, rollout_max_topk=64):
+	def __init__(self, V, C, max_T, n_head, batch_size, n_layer, dtype, device, rollout_max_topk=64, z_loss=0.0):
 		self.tok_emb = Embedding(V, C, dtype, device)
 		self.rollout_max_topk = rollout_max_topk
+		self.z_loss = float(z_loss)
 		# RoPE
 		self.rope_theta = 100000.0
 		positions = np.arange(max_T, dtype=np.float32)[:, None]
@@ -157,6 +158,8 @@ class GPT2(Module):
 
 		self.blocks = [GPT2Block(C, n_head, max_T, batch_size, dtype, device, 1e-6, layer_idx=i)
 			for i in range(n_layer)]
+		self.final_norm_weight = Tensor(shape=(C,), dtype=dtype, device=device, requires_grad=True,
+			init_val=1.0, name="norm.weight")
 		self.lm_head = LMHead(V, C, dtype, device)
 
 	def forward(self, input_ids, targets=None, mode="train", 
@@ -169,7 +172,11 @@ class GPT2(Module):
 			x = blk(x, self.rope_cos, self.rope_sin, kv_cache=kv_cache, position=position, mode=mode)
 		if mode == "train":
 			if targets is not None:
-				return x.fused_linear_cross_entropy(self.lm_head.weight, targets, row_scale=row_scale)
+				# return x.fused_linear_cross_entropy(self.lm_head.weight, targets, row_scale=row_scale)
+				return x.fused_rmsnorm_linear_cross_entropy(
+					self.lm_head.weight, self.final_norm_weight, targets,
+					row_scale=row_scale, eps=1e-6, z_loss=self.z_loss
+				)
 		if mode == "prefill":
 			logits = LastPositionLMHeadOp()(x, self.lm_head.weight, decode_position)
 		else:

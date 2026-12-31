@@ -192,6 +192,7 @@ def parse_args():
     p.add_argument("--grad-dtype", choices=["fp32", "bf16"], default="fp32")
     p.add_argument("--optimizer-state", choices=["fp32", "8bit", "mini"], default="mini")
     p.add_argument("--max-norm", type=float, default=1.0)
+    p.add_argument("--z-loss", type=float, default=1e-4)
 
     # Batch & optimization schedule
     p.add_argument("--num-iterations", type=int, default=-1, help="Max steps (-1 = train full dataset for --epochs)")
@@ -329,6 +330,7 @@ def main():
         args.depth,
         np.float32,
         device,
+        z_loss=args.z_loss,
     )
     param_grad_dtype = {"fp32": np.float32, "bf16": "bf16"}[args.grad_dtype]
     for param in model.parameters():
@@ -435,19 +437,27 @@ def main():
         total_nats = 0.0
         total_bytes = 0
 
-        for x_val, y_val in val_batches:
-            byte_counts = tokenizer.token_bytes[y_val]
-            masked_targets = y_val.copy()
-            masked_targets[byte_counts <= 0] = -1
+        ce_op = loss.op.op
+        saved_z_loss = getattr(ce_op, "z_loss", 0.0)
+        ce_op.z_loss = 0.0
+        backend._eval_no_grad = True
+        try:
+            for x_val, y_val in val_batches:
+                byte_counts = tokenizer.token_bytes[y_val]
+                masked_targets = y_val.copy()
+                masked_targets[byte_counts <= 0] = -1
 
-            backend.copy_from_host(input_ids, x_val)
-            backend.copy_from_host(labels, masked_targets)
-            runtime.forward()
-            backend.synchronize()
+                backend.copy_from_host(input_ids, x_val)
+                backend.copy_from_host(labels, masked_targets)
+                runtime.forward()
+                backend.synchronize()
 
-            mean_nll = float(np.asarray(backend.copy_to_host(loss)).reshape(-1)[0])
-            total_nats += mean_nll * B * T
-            total_bytes += int(byte_counts.sum())
+                mean_nll = float(np.asarray(backend.copy_to_host(loss)).reshape(-1)[0])
+                total_nats += mean_nll * B * T
+                total_bytes += int(byte_counts.sum())
+        finally:
+            ce_op.z_loss = saved_z_loss
+            backend._eval_no_grad = False
 
         return float("inf") if total_bytes == 0 else total_nats / (math.log(2.0) * total_bytes)
 

@@ -315,7 +315,7 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 		C = x.shape[-1]
 		N = prod(x.shape[:-1])
 
-		if x.device in ("mps", "cuda"):
+		if x.device == "mps":
 			mlp_node = x.op.inputs[1].op if (x.op is not None and x.op.op.op_name == "Add" and len(x.op.inputs) == 2) else None
 			if mlp_node is not None and mlp_node.op.op_name == "FusedRMSNormMLP":
 				H = mlp_node.inputs[-2].shape[1] // 2
@@ -333,6 +333,149 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 				[("x_norm", (logits_rows, C), x.dtype), ("dx_norm", (logits_rows, C), x.dtype)],
 				[("inv_rms", (logits_rows, 1), x.dtype)],
 			])
+			bwd = None
+		elif x.device == "cuda":
+			l2_bytes = device_info[1] if isinstance(device_info, tuple) else (4 * 1024 * 1024)
+			use_tc16 = bool(use_bf16 or use_fp16_gemm)
+			xn_eb = 2 if use_bf16 else 4
+			dl_ld = align_up(V, 8)
+			need_dxn = bool(x.requires_grad or norm_weight.requires_grad)
+			use_xg_xnorm = bool(use_bf16 and x.requires_grad and x.op is not None)
+			base_rows = max(1, min(512, max(V, 8 * N * C) // V, N))
+			dw_bf16 = w.requires_grad and str(getattr(w, "grad_dtype", "")).lower() in ("bf16", "bfloat16")
+			mlp_node = x.op.inputs[1].op if (x.op is not None and x.op.op.op_name == "Add" and len(x.op.inputs) == 2) else None
+			mlp_bwd_bytes = 0
+			has_dw_fp32 = False
+			if mlp_node is not None and mlp_node.op.op_name == "FusedRMSNormMLP":
+				H = mlp_node.inputs[-2].shape[1] // 2
+				mlp_bwd_bytes = align_up(N * 2 * H * 4, 64) + align_up(N * H * 4, 64)
+				if dw_bf16 and N > base_rows and (2 * align_up(N * 4, 64) + align_up(base_rows * V * 4, 64) + align_up(V * C * 4, 64) <= mlp_bwd_bytes):
+					has_dw_fp32 = True
+
+			work_bytes = align_up(base_rows * V * 4, 64)
+			min_r = min(N, 64)
+			min_need = ((0 if use_xg_xnorm else align_up(min_r * C * xn_eb, 64))
+				+ (align_up(min_r * dl_ld * 2, 64) + align_up(min_r * V * 4, 64) if use_tc16 else align_up(min_r * V * 4, 64))
+				+ ((align_up(min_r * C * xn_eb, 64) + align_up(min_r * 4, 64)) if need_dxn else 0))
+			if mlp_bwd_bytes > 0:
+				q_est = (1024 + align_up(min(N, 4 * base_rows) * C * 2, 16) + align_up(V * C * 2, 16)
+					+ align_up(max(min(N, 4 * base_rows), C) * 4, 16) + align_up(max(V, C) * 4, 16)
+					+ align_up(max(min(N, 4 * base_rows), V) * 4, 16)) if (use_fp16_gemm and not use_bf16) else 0
+				max_avail = mlp_bwd_bytes - 2 * align_up(N * 4, 64) - (align_up(V * C * 4, 64) if has_dw_fp32 else 0) - align_up(q_est, 64)
+				if not has_dw_fp32 and not dw_bf16:
+					work_bytes = max(work_bytes, min(max_avail, align_up(2 * base_rows * V * 4, 64)))
+				work_bytes = max(work_bytes, min(max_avail, align_up(min_need, 64)))
+			else:
+				work_bytes = max(work_bytes, align_up(min_need, 64))
+
+			l2_cap = max(4 * V, int(l2_bytes * 0.75))
+			raw_sr = max(1, min(N, l2_cap // (4 * V)))
+			sr_max = (raw_sr // 128) * 128 if raw_sr >= 128 else ((raw_sr // 16) * 16 if raw_sr >= 16 else raw_sr)
+			min_bm = 128 if sr_max >= 128 else 1
+
+			macro_rows, macro_subs = 1, (1,)
+			cand_ms = ([N] if N < 128 or N % 128 == 0 else []) + list(range((N // 128) * 128, 0, -128)) + [N] + list(range(min(N, 127), 0, -1))
+			seen_m = set()
+			for m_cand in cand_ms:
+				if m_cand <= 0 or m_cand > N or m_cand in seen_m:
+					continue
+				seen_m.add(m_cand)
+				meta_b = 0 if use_xg_xnorm else align_up(m_cand * C * xn_eb, 64)
+				dxn_b = (align_up(m_cand * C * xn_eb, 64) + align_up(m_cand * 4, 64)) if need_dxn else 0
+				if not use_tc16:
+					if meta_b + align_up(m_cand * V * 4, 64) + dxn_b <= work_bytes:
+						macro_rows, macro_subs = m_cand, (m_cand,)
+						break
+					continue
+				if meta_b + align_up(m_cand * dl_ld * 2, 64) + dxn_b > work_bytes:
+					continue
+				subs_tmp, r_cur, ok_m = [], 0, True
+				while r_cur < m_cand:
+					rem_r = m_cand - r_cur
+					cap_r = min(rem_r, sr_max, (work_bytes - meta_b - 2 * r_cur * dl_ld) // (2 * dl_ld + 4 * V))
+					if cap_r <= 0 or (rem_r >= min_bm and cap_r < min_bm):
+						ok_m = False
+						break
+					sr_cur = rem_r if rem_r <= cap_r else ((cap_r // 128) * 128 if cap_r >= 128 else ((cap_r // 16) * 16 if cap_r >= 16 else cap_r))
+					subs_tmp.append(sr_cur)
+					r_cur += sr_cur
+				if ok_m:
+					macro_rows, macro_subs = m_cand, tuple(subs_tmp)
+					break
+
+			sub_map = {macro_rows: macro_subs}
+			tail_m = N % macro_rows
+			if tail_m:
+				if not use_tc16:
+					sub_map[tail_m] = (tail_m,)
+				else:
+					meta_t = 0 if use_xg_xnorm else align_up(tail_m * C * xn_eb, 64)
+					subs_t, r_cur = [], 0
+					while r_cur < tail_m:
+						rem_r = tail_m - r_cur
+						cap_r = min(rem_r, sr_max, (work_bytes - meta_t - 2 * r_cur * dl_ld) // (2 * dl_ld + 4 * V))
+						sr_cur = rem_r if rem_r <= cap_r else ((cap_r // 128) * 128 if cap_r >= 128 else ((cap_r // 16) * 16 if cap_r >= 16 else cap_r))
+						subs_t.append(sr_cur)
+						r_cur += sr_cur
+					sub_map[tail_m] = tuple(subs_t)
+
+			slots = [
+				('row_loss', (N, 1), x.dtype),
+				('lse',      (N, 1), x.dtype),
+				('logits',   (work_bytes // 4,), np.float32),
+			]
+			if has_dw_fp32:
+				slots.append(('dw_fp32', (V, C), np.float32))
+			if use_fp16_gemm and not use_bf16:
+				quant_bytes = (1024
+					+ align_up(macro_rows * C * 2, 16)
+					+ align_up(V * C * 2, 16)
+					+ align_up(max(macro_rows, C) * 4, 16)
+					+ align_up(max(V, C) * 4, 16)
+					+ align_up(max(macro_rows, V) * 4, 16))
+				slots.append(('gemm_quant', (align_up(quant_bytes, 64),), np.uint8))
+
+			ce_block_x = 256 if V <= 8192 else (512 if V <= 16384 else 1024)
+			configs = {
+				"has_dw_fp32": has_dw_fp32,
+				"ce_block_x": ce_block_x,
+				"ce_macro_rows": macro_rows,
+				"ce_use_xg_xnorm": use_xg_xnorm,
+				"ce_subchunks": sub_map,
+			}
+			for sr in sorted({s for subs in sub_map.values() for s in subs}):
+				configs[("logits", sr)] = get_cuda_gemm_config(M=sr, N=V, K=C, b_transpose=True, device_info=device_info,
+					use_gemm=tc16_gemm, prequant_fp16=use_fp16_gemm, use_bf16=use_bf16)
+			for rows in sub_map:
+				if need_dxn:
+					meta_r = 0 if use_xg_xnorm else align_up(rows * C * xn_eb, 64)
+					used_r = meta_r + align_up(rows * (dl_ld * 2 if use_tc16 else V * 4), 64) + align_up(rows * C * xn_eb, 64) + align_up(rows * 4, 64)
+					ws_dx = max(1, (work_bytes - used_r) // max(1, rows * C * 4)) if use_bf16 else 1
+					configs[("dx", rows)] = get_cuda_gemm_config(M=rows, N=C, K=V, b_transpose=False, device_info=device_info,
+						max_ws_splits=ws_dx, use_gemm=tc16_gemm, prequant_fp16=use_fp16_gemm, use_bf16=use_bf16, out_bf16=use_bf16)
+				if w.requires_grad:
+					configs[("dw", rows)] = get_cuda_gemm_config(M=V, N=C, K=rows, a_transpose=True, device_info=device_info,
+						use_gemm=tc16_gemm, prequant_fp16=use_fp16_gemm, use_bf16=use_bf16)
+
+			if w.requires_grad and N > macro_rows and not has_dw_fp32 and dw_bf16:
+				capacity = work_bytes // 4
+				xnf_row = (C + 1) // 2 if use_bf16 else C
+				raw_tr = min(macro_rows, 512, max(1, (capacity - C - 16) // ((2 if use_bf16 else 1) + xnf_row)))
+				tile_rows = ((raw_tr // 8) * 8 or raw_tr) if use_bf16 else raw_tr
+				xn_tb = align_up(tile_rows * C * xn_eb, 64)
+				rem_f = (work_bytes - xn_tb) // 4
+				raw_tv = max(1, min(V, rem_f // ((2 if use_bf16 else 1) * tile_rows + C)))
+				tile_v = (raw_tv // 128) * 128 if raw_tv >= 128 else ((raw_tv // 4) * 4 or raw_tv)
+				configs["ce_tile_shape"] = (tile_rows, tile_v)
+				for rows in ([tile_rows] + ([N % tile_rows] if N % tile_rows else [])):
+					for cols in ([tile_v] + ([V % tile_v] if V % tile_v else [])):
+						configs[("logits_tile", rows, cols)] = get_cuda_gemm_config(M=rows, N=cols, K=C, b_transpose=True, device_info=device_info,
+							use_gemm=tc16_gemm, use_bf16=use_bf16)
+						configs[("dw_tile", cols, rows)] = get_cuda_gemm_config(M=cols, N=C, K=rows, a_transpose=True, device_info=device_info,
+							use_gemm=tc16_gemm, use_bf16=use_bf16)
+
+			fwd = pack_slots(slots)
+			fwd.gemm_configs = configs
 			bwd = None
 		else:
 			fwd = pack_slots_reuse([
