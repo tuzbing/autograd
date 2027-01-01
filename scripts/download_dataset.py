@@ -54,6 +54,10 @@ ULTRA_TEXTBOOK_SOURCES = (
     "textbook_quality_programming", "clean_notebooks_filtered", "libre_chem_textbooks",
 )
 OPENSTAX_SKIP_SECTIONS = ("preface", "index", "answer key", "appendix")
+OPENSTAX_BOILER_RE = re.compile(r"(?i)Access\s+for\s+free\s+at\s+openstax\.org\.?")
+OSR2_SHELL_RE = re.compile(
+    r"(?is)^\s*Solve\s+the\s+following\s+problem\.\s*Make\s+sure\s+to\s+put\s+the\s+answer\s*\(and\s+only\s+answer\)\s*inside\s*\\boxed\{\}\.\s*"
+)
 WIKI_CORE_TITLES: set[str] = set()
 OFFLINE_FILTER_REPOS = {
     "common-pile/doab_filtered",
@@ -633,7 +637,7 @@ def download_one(
                                             for q_v, a_v in qa_pairs:
                                                 if not q_v or not a_v:
                                                     continue
-                                                q_s = BAD_CHARS_RE.sub("", str(q_v).replace("\x0c", "\n")).strip()
+                                                q_s = OSR2_SHELL_RE.sub("", BAD_CHARS_RE.sub("", str(q_v).replace("\x0c", "\n"))).strip()
                                                 a_s = BAD_CHARS_RE.sub("", str(a_v).replace("\x0c", "\n")).strip()
                                                 a_s = a_s.replace("<|begin_of_thought|>", "<think>").replace("<|end_of_thought|>", "</think>")
                                                 if "</think>" in a_s and "<think>" not in a_s:
@@ -712,6 +716,35 @@ def download_one(
                                 ):
                                     continue
                                 obj = json.loads(raw_line)
+                                if repo_id == "HuggingFaceTB/openstax_paragraphs":
+                                    bt_s = BAD_CHARS_RE.sub("", str(obj.get("book_title") or "")).strip()
+                                    lg_s = str(obj.get("language") or "en").strip().lower()
+                                    if (lg_s and lg_s != "en") or any(b in bt_s.lower() for b in COSMO_BAD_TOPICS):
+                                        continue
+                                    for ch_obj in (obj.get("chapters") or ()):
+                                        if not isinstance(ch_obj, dict):
+                                            continue
+                                        ch_title = BAD_CHARS_RE.sub("", str(ch_obj.get("title") or "")).strip()
+                                        if any(sk in ch_title.lower() for sk in OPENSTAX_SKIP_SECTIONS):
+                                            continue
+                                        sec_blocks = []
+                                        if ch_obj.get("abstract"):
+                                            sec_blocks.append(OPENSTAX_BOILER_RE.sub("", BAD_CHARS_RE.sub("", str(ch_obj["abstract"]))).strip())
+                                        for sec_obj in (ch_obj.get("sections") or ()):
+                                            if not isinstance(sec_obj, dict):
+                                                continue
+                                            p_txt = OPENSTAX_BOILER_RE.sub("", BAD_CHARS_RE.sub("", str(sec_obj.get("paragraph") or ""))).strip()
+                                            if not p_txt:
+                                                continue
+                                            s_title = BAD_CHARS_RE.sub("", str(sec_obj.get("title") or "")).strip()
+                                            sec_blocks.append(f"## {s_title}\n{p_txt}" if s_title else p_txt)
+                                        body_s = "\n\n".join(b for b in sec_blocks if b)
+                                        if len(body_s) >= 1200:
+                                            hdr = f"# {bt_s} — {ch_title}" if (bt_s and ch_title) else (f"# {bt_s}" if bt_s else "")
+                                            ch_text = f"{hdr}\n\n{body_s}".strip()
+                                            out_f.write((json.dumps({"text": ch_text}, ensure_ascii=False) + "\n").encode("utf-8"))
+                                            kept_cnt += 1
+                                    continue
                                 text = obj.get("text")
                                 if not isinstance(text, str) or not text:
                                     continue

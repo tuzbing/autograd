@@ -41,6 +41,7 @@ from text_dataset import (
     ROW_SPLIT_DATASETS,
     _discover_files,
     _extract_record_text,
+    is_row_split_val,
     resolve_split_files,
 )
 
@@ -49,6 +50,7 @@ CODE_OR_SYMBOLIC_DATASETS = {
     "stackv2_edu_filtered",
     "OpenCodeReasoning",
     "OpenCodeInstruct",
+    "UltraTextbooks-2.0",
     "python_enhancement_proposals_filtered",
     "Telco-Common-Corpus",
     "arxiv_papers_filtered",
@@ -305,9 +307,8 @@ def sample_dataset_split(
                                 continue
                             shard_valid_before_split += 1
                             raw_kept += 1
-                            take = (not use_row_split) or (
-                                ((local_kept_idx & 63) == 0) if split in ("val", "test") else ((local_kept_idx & 63) != 0)
-                            )
+                            is_val_doc = is_row_split_val(str(txt)) if use_row_split else False
+                            take = (not use_row_split) or (is_val_doc if split in ("val", "test") else (not is_val_doc))
                             local_kept_idx += 1
                             if take:
                                 docs.append({"text": str(txt), "shard": filepath.name, "shard_idx": shard_pos})
@@ -341,9 +342,8 @@ def sample_dataset_split(
                         continue
                     shard_valid_before_split += 1
                     raw_kept += 1
-                    take = (not use_row_split) or (
-                        ((local_kept_idx & 63) == 0) if split in ("val", "test") else ((local_kept_idx & 63) != 0)
-                    )
+                    is_val_doc = is_row_split_val(str(txt)) if use_row_split else False
+                    take = (not use_row_split) or (is_val_doc if split in ("val", "test") else (not is_val_doc))
                     local_kept_idx += 1
                     if take:
                         docs.append({"text": str(txt), "shard": filepath.name, "shard_idx": shard_pos})
@@ -363,9 +363,8 @@ def sample_dataset_split(
                 raw_scanned += 1
                 shard_valid_before_split += 1
                 raw_kept += 1
-                take = (not use_row_split) or (
-                    ((local_kept_idx & 63) == 0) if split in ("val", "test") else ((local_kept_idx & 63) != 0)
-                )
+                is_val_doc = is_row_split_val(str(chunk)) if use_row_split else False
+                take = (not use_row_split) or (is_val_doc if split in ("val", "test") else (not is_val_doc))
                 local_kept_idx += 1
                 if take:
                     docs.append({"text": chunk, "shard": filepath.name, "shard_idx": shard_pos})
@@ -1040,8 +1039,13 @@ def main():
 
         val_leaked_docs = 0
         if val_13grams and analyzed_train:
+            train_g13_freq = Counter()
             for rec in analyzed_train:
-                if rec["grams13"] and (rec["grams13"] & val_13grams):
+                train_g13_freq.update(rec["grams13"])
+            ubiq_cutoff = max(3, math.ceil(0.02 * len(analyzed_train)))
+            effective_val_13grams = {g for g in val_13grams if train_g13_freq[g] < ubiq_cutoff}
+            for rec in analyzed_train:
+                if rec["grams13"] and (rec["grams13"] & effective_val_13grams):
                     val_leaked_docs += 1
         val_leak_rate = (val_leaked_docs / len(analyzed_train)) if analyzed_train else 0.0
 

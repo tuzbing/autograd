@@ -6,7 +6,7 @@ Supports:
   3. Local .jsonl / .ndjson and .txt files
   4. Weighted multi-dataset mixing via "path1:0.3,path2:0.7"
 """
-
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +19,15 @@ BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
 PAGEINDEX_RE = re.compile(r"\\\(\s*\\PageIndex\{[^}]*\}\s*\\\)|\\PageIndex\{[^}]*\}")
 CRS_BOILERPLATE_RE = re.compile(
     r"(?im)^[ \t]*(?:Congressional Research Service|https?://crsreports\.congress\.gov\S*|CRS Report [A-Z0-9-]+)[ \t]*$"
+)
+CRS_DISCLAIMER_RE = re.compile(
+    r"(?is)(?:\n[ \t]*Disclaimer[ \t]*\n|\bThis document was prepared by the Congressional Research Service \(CRS\)\.).*?if you wish to copy or otherwise use copyrighted material\."
+)
+OSR2_PROMPT_RE = re.compile(
+    r"(?is)^(\s*Problem:\s*)Solve\s+the\s+following\s+problem\.\s*Make\s+sure\s+to\s+put\s+the\s+answer\s*\(and\s+only\s+answer\)\s*inside\s*\\boxed\{\}\.\s*"
+)
+PEP_COPYRIGHT_RE = re.compile(
+    r"(?is)\n[ \t]*Copyright[ \t]*\n[=\-~`]{3,}\s*This document (?:is|has been) placed in the public domain.*?(?:whichever is more permissive\.|CC0-1\.0-Universal[^\n]*)"
 )
 LIBRETEXTS_ALLOWED_DOMAINS = (
     "://math.libretexts.org",
@@ -99,6 +108,17 @@ ROW_SPLIT_DATASETS = {
     "natural_reasoning",
     "Nemotron-Pretraining-Specialized-v1",
 }
+
+def is_row_split_val(text):
+    """按归一化题干/定理头部做确定性 1/64 验证集哈希切分，防止一题多解跨 train/val 泄漏。"""
+    head = text[:2048]
+    cut = len(head)
+    for sep in ("\n\nSolution:\n", "\n\nProof:\n", "\n\nReasoning:\n", "\n\nAnswer:", "<think>"):
+        pos = head.find(sep)
+        if 12 <= pos < cut:
+            cut = pos
+    stem = " ".join(head[:cut].lower().split())[:512]
+    return (hashlib.blake2b(stem.encode("utf-8"), digest_size=1).digest()[0] & 63) == 0
 
 def _discover_files(root_path):
     root = Path(root_path).expanduser().resolve()
@@ -236,7 +256,7 @@ def _extract_record_text(obj, ds_name, preferred_col=None):
         txt = PAGEINDEX_RE.sub("", str(raw_t)) if raw_t else None
     elif ds_name == "us-crs-research-papers":
         raw_t = obj.get("text")
-        txt = CRS_BOILERPLATE_RE.sub("", str(raw_t)) if raw_t else None
+        txt = CRS_DISCLAIMER_RE.sub("", CRS_BOILERPLATE_RE.sub("", str(raw_t))) if raw_t else None
     elif ds_name == "cosmopedia":
         raw_t = str(obj.get("text") or "")
         if not raw_t or any(b in raw_t[:280].lower() for b in COSMO_BAD_TOPICS):
@@ -286,6 +306,12 @@ def _extract_record_text(obj, ds_name, preferred_col=None):
         resps = obj.get("responses")
         ans = resps[0].get("response") if (isinstance(resps, list) and resps and isinstance(resps[0], dict)) else None
         txt = f"Question:\n{q}\n\nReasoning:\n{ans or ref}"
+    elif ds_name == "OpenScienceReasoning-2":
+        raw_t = obj.get("text")
+        txt = OSR2_PROMPT_RE.sub("Problem:\n", str(raw_t)) if raw_t else None
+    elif ds_name == "python_enhancement_proposals_filtered":
+        raw_t = obj.get("text")
+        txt = PEP_COPYRIGHT_RE.sub("", str(raw_t)) if raw_t else None
     else:
         if preferred_col and obj.get(preferred_col):
             txt = str(obj[preferred_col])
@@ -420,9 +446,8 @@ def iter_document_pieces(
                             text = _extract_record_text(row_obj, ds_name, text_column)
                             if not text:
                                 continue
-                            take = (not use_row_split) or (
-                                ((kept_idx & 63) == 0) if split in ("val", "test") else ((kept_idx & 63) != 0)
-                            )
+                            is_val_doc = is_row_split_val(str(text)) if use_row_split else False
+                            take = (not use_row_split) or (is_val_doc if split in ("val", "test") else (not is_val_doc))
                             kept_idx += 1
                             if not take or skip_resume:
                                 continue
@@ -459,9 +484,8 @@ def iter_document_pieces(
                         text = _extract_record_text(obj, ds_name, text_column)
                         if not text:
                             continue
-                        take = (not use_row_split) or (
-                            ((kept_idx & 63) == 0) if split in ("val", "test") else ((kept_idx & 63) != 0)
-                        )
+                        is_val_doc = is_row_split_val(str(text)) if use_row_split else False
+                        take = (not use_row_split) or (is_val_doc if split in ("val", "test") else (not is_val_doc))
                         kept_idx += 1
                         if not take:
                             continue
