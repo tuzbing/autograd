@@ -50,8 +50,8 @@ VALID_MODE = {"fp32", "8bit", "mini"}
 class AdamW:
 	BLOCK_SIZE = 256
 	__slots__ = ('params', 'lr', 'betas', 'eps', 'weight_decay', 't', 'm', 'v', 
-		'dispatches', 'backend', "qmap_m", "qmap_v", "state_mode")
-	def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, state_mode="fp32"):
+		'dispatches', 'backend', "qmap_m", "qmap_v", "state_mode", "param_scales", "dispatch_scales")
+	def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, state_mode="fp32", param_config=None):
 		self.params = [p for p in params if p.requires_grad]
 		self.lr = lr 
 		self.betas = betas
@@ -64,6 +64,12 @@ class AdamW:
 		self.backend = None
 		self.qmap_m = None
 		self.qmap_v = None
+		self.param_scales = tuple(
+			(float(param_config[id(p)][0]), float(param_config[id(p)][1]))
+			if (param_config is not None and id(p) in param_config) else (1.0, 1.0)
+			for p in self.params
+		)
+		self.dispatch_scales = self.param_scales
 		if state_mode not in VALID_MODE:
 			raise ValueError(f"invalid state_mode={state_mode!r}, expected one of {VALID_MODE}")
 		self.state_mode = state_mode
@@ -101,6 +107,7 @@ class AdamW:
 		self.m = [None] * len(self.params)
 		self.v = [None] * len(self.params)
 		dispatches = []
+		dispatch_scales = []
 		for indices in groups.values():
 			indices.sort(key=lambda i: self.params[i].storage.ptr.offset)
 			first = self.params[indices[0]]
@@ -120,7 +127,7 @@ class AdamW:
 				offset = ((p.storage.ptr.offset - start) // p_itemsize) * 4
 				self.m[i] = rt.allocator.view(m_storage, offset, p.shape, np.float32)
 				self.v[i] = rt.allocator.view(v_storage, offset, p.shape, np.float32)
-				if np.dtype(p.grad.storage.dtype) != np.dtype(np.float32) or p.grad.storage.ptr.buffer_id != first.grad.storage.ptr.buffer_id or (p.grad.storage.ptr.offset - first.grad.storage.ptr.offset) != offset:
+				if self.param_scales[i] != (1.0, 1.0) or np.dtype(p.grad.storage.dtype) != np.dtype(np.float32) or p.grad.storage.ptr.buffer_id != first.grad.storage.ptr.buffer_id or (p.grad.storage.ptr.offset - first.grad.storage.ptr.offset) != offset:
 					merge = False
 				if p.ndim <= 1:
 					if not saw_vector:
@@ -133,13 +140,17 @@ class AdamW:
 				p_storage = rt.allocator.view(first.storage, 0, (numel,), first.storage.dtype)
 				g_storage = rt.allocator.view(first.grad.storage, 0, (numel,), np.float32)
 				dispatches.append((p_storage, g_storage, m_storage, v_storage, numel, decay_numel))
+				dispatch_scales.append((1.0, 1.0))
 			else:
 				for i in indices:
 					p = self.params[i]
 					n = int(p.numel)
-					dispatches.append((p.storage, p.grad.storage, self.m[i], self.v[i], n, n if p.ndim > 1 else 0))
+					lr_s, wd_s = self.param_scales[i]
+					dispatches.append((p.storage, p.grad.storage, self.m[i], self.v[i], n, n if (p.ndim > 1 and wd_s > 0.0) else 0))
+					dispatch_scales.append((lr_s, wd_s))
 
 		self.dispatches = tuple(dispatches)
+		self.dispatch_scales = tuple(dispatch_scales)
 
 	def _prepare_8bit_meta(self, rt, min_8bit_size=4096):
 	    def build_dynamic_map(signed, max_exponent_bits=7, total_bits=8):
@@ -208,7 +219,7 @@ class AdamW:
 
 	    for index, p in enumerate(self.params):
 	        numel = p.numel
-	        apply_wd = p.ndim > 1
+	        apply_wd = p.ndim > 1 and self.param_scales[index][1] > 0.0
 
 	        # 主流实现：小 state 不量化。
 	        if numel < min_8bit_size:
@@ -420,7 +431,7 @@ class AdamW:
 			self.m[index] = m
 			self.v[index] = v
 
-			apply_decay = p.ndim > 1
+			apply_decay = p.ndim > 1 and self.param_scales[index][1] > 0.0
 			dispatches.append(("mini8bit", p.storage, p.grad.storage, m, meta, v, n, apply_decay, block_elems, 
 				cols, head_cols, stochastic, transpose_m, quantized))
 
@@ -444,9 +455,11 @@ class AdamW:
 		    f"{total_state_bytes / param_bytes if param_bytes else 0.0:.6f}", flush=True
 		)
 
-	def step(self, grad_scale=1.0):
+	def step(self, grad_scale=1.0, freeze_m=False):
 		self.t += 1
 		b1, b2 = self.betas
+		protect_m = bool(freeze_m and self.t > 1)
+		b1_step = 1.0 if protect_m else b1
 		lr_t = self.lr * math.sqrt(1.0 - b2**self.t) / (1.0 - b1**self.t)
 
 		self.backend.begin_pass()
@@ -456,50 +469,57 @@ class AdamW:
 				first_step = (self.t == 1)
 				lr_bc1 = self.lr / (1.0 - b1 ** self.t)
 				inv_sqrt_bc2 = 1.0 / math.sqrt(1.0 - b2 ** self.t)
-				for item in self.dispatches:
+				for item, (lr_s, wd_s) in zip(self.dispatches, self.dispatch_scales):
 					_, p, g, m, meta, v, n, apply_decay, block_elems, cols, head_cols, stochastic, transpose_m, quantized = item
-					wd = self.weight_decay if apply_decay else 0.0
+					wd = self.weight_decay * wd_s if apply_decay else 0.0
 					self.backend.mini_update_v(g, v, b2, n, block_elems, cols=cols, head_cols=head_cols, first_step=first_step, grad_scale=grad_scale)
-					seed = random.getrandbits(32) if stochastic and quantized else 0
-					self.backend.adamw_mini8bit_step(p, g, m, meta, v, self.lr, lr_bc1, inv_sqrt_bc2, b1, self.eps, wd, n,
+					sr = stochastic and not protect_m
+					seed = random.getrandbits(32) if sr and quantized else 0
+					self.backend.adamw_mini8bit_step(p, g, m, meta, v, self.lr * lr_s, lr_bc1 * lr_s, inv_sqrt_bc2, b1_step, self.eps, wd, n,
 							n if apply_decay else 0, block_elems, cols=cols, head_cols=head_cols, 
-							first_step=first_step, seed=seed, stochastic_round=stochastic,
+							first_step=first_step, seed=seed, stochastic_round=sr,
 							transpose_m=transpose_m, quantized=quantized, grad_scale=grad_scale)
 			elif self.state_mode == "8bit":
 				lr_bc1 = self.lr / (1.0 - b1**self.t)
 				inv_sqrt_bc2 = 1.0 / math.sqrt(1.0 - b2**self.t)
-				for item in self.dispatches:
+				for item, (lr_s, wd_s) in zip(self.dispatches, self.dispatch_scales):
 					if item[0] == "fp32":
 						_, p, g, m, v, numel, apply_decay = item
-						wd = self.weight_decay if apply_decay else 0.0
-						self.backend.adamw_step(p, g, m, v, None, self.lr, lr_t, b1, b2, self.eps, wd, 
+						wd = self.weight_decay * wd_s if apply_decay else 0.0
+						self.backend.adamw_step(p, g, m, v, None, self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, wd, 
 							numel=numel, decay_numel=numel if apply_decay else 0, grad_scale=grad_scale,
-							lr_bc1=lr_bc1, inv_sqrt_bc2=inv_sqrt_bc2)
+							lr_bc1=lr_bc1 * lr_s, inv_sqrt_bc2=inv_sqrt_bc2)
 					else:
 						_, p, g, qm, qv, absmax_m, absmax_v, numel, apply_decay = item
-						wd = self.weight_decay if apply_decay else 0.0
+						wd = self.weight_decay * wd_s if apply_decay else 0.0
 						self.backend.adamw8bit_step(p, g, qm, qv, absmax_m, absmax_v, self.qmap_m, self.qmap_v,
-							self.lr, lr_bc1, inv_sqrt_bc2, b1, b2, self.eps, wd,
+							self.lr * lr_s, lr_bc1 * lr_s, inv_sqrt_bc2, b1_step, b2, self.eps, wd,
 							numel, numel if apply_decay else 0, first_step=(self.t == 1), grad_scale=grad_scale)
 			else:
 				lr_bc1 = self.lr / (1.0 - b1**self.t)
 				inv_sqrt_bc2 = 1.0 / math.sqrt(1.0 - b2**self.t)
-				for p_storage, g_storage, m_storage, v_storage, numel, decay_numel in self.dispatches:
+				for (p_storage, g_storage, m_storage, v_storage, numel, decay_numel), (lr_s, wd_s) in zip(self.dispatches, self.dispatch_scales):
 					self.backend.adamw_step(p_storage, g_storage, m_storage, v_storage, None,
-						self.lr, lr_t, b1, b2, self.eps, self.weight_decay, 
-						numel=numel, decay_numel=decay_numel, grad_scale=grad_scale, lr_bc1=lr_bc1, inv_sqrt_bc2=inv_sqrt_bc2)
+						self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, self.weight_decay * wd_s, 
+						numel=numel, decay_numel=decay_numel, grad_scale=grad_scale, lr_bc1=lr_bc1 * lr_s, inv_sqrt_bc2=inv_sqrt_bc2)
 		else:
 			for i,p in enumerate(self.params):
 				if p.grad is None:
 					continue
-				apply_wd = self.weight_decay if p.ndim > 1 else 0.0
+				lr_s, wd_s = self.param_scales[i]
+				apply_wd = self.weight_decay * wd_s if p.ndim > 1 else 0.0
 				if hasattr(self.dispatches.data, 'size'):
 					tmp_view = self.dispatches.data[:p.storage.data.nbytes // p.storage.data.dtype.itemsize].reshape(p.shape)
 				else:
 					tmp_view = None
-				self.backend.adamw_step(p.storage, p.grad.storage,
-					self.m[i], self.v[i], tmp_view,
-					self.lr, lr_t, b1, b2, self.eps, apply_wd, grad_scale=grad_scale)
+				if hasattr(self.backend, "ctx"):
+					self.backend.adamw_step(p.storage, p.grad.storage,
+						self.m[i], self.v[i], tmp_view,
+						self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, apply_wd, grad_scale=grad_scale)
+				else:
+					self.backend.adamw_step(p.storage, p.grad.storage,
+						self.m[i], self.v[i], tmp_view,
+						self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, apply_wd)
 
 		self.backend.end_pass()
 

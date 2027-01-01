@@ -40,17 +40,20 @@ WIKI_META_PREFIXES = (
     "image:", "special:", "module:", "draft:", "talk:", "user:", "mediawiki:",
 )
 EN_STOPWORDS = (" the ", " of ", " and ", " to ", " in ", " is ", " that ", " for ", " with ", " as ")
-LOGIC_DEDUCTION_TASKS = {
-    "logic_qa", "multistep_nli", "multistep_abduction", "defeasible_nli",
-    "logic_derivation", "unification_entailment", "rewrite_system", "lambda_reduction",
-    "metamath_core_select", "metamath_entailment", "analogical_case_matching",
-}
 FINEMATH_SKIP_DOMAINS = (
     "libretexts.org", "stackexchange.com", "mathoverflow.net",
     "arxiv.org", "proofwiki.org", "books.google.",
 )
 COSMO_BAD_FORMATS = ("story", "poem", "blog", "wikihow", "forum", "reddit", "social")
 COSMO_BAD_AUDIENCES = ("child", "kid", "grade_school", "middle_school", "layperson")
+COSMO_BAD_TOPICS = (
+    "workplace software", "google docs", "google sheets",
+    "microsoft word", "microsoft excel", "powerpoint",
+)
+ULTRA_TEXTBOOK_SOURCES = (
+    "textbook_quality_programming", "clean_notebooks_filtered", "libre_chem_textbooks",
+)
+OPENSTAX_SKIP_SECTIONS = ("preface", "index", "answer key", "appendix")
 WIKI_CORE_TITLES: set[str] = set()
 OFFLINE_FILTER_REPOS = {
     "common-pile/doab_filtered",
@@ -64,10 +67,18 @@ OFFLINE_FILTER_REPOS = {
     "common-pile/stackv2_edu_filtered",
     "yoonholee/olympiad-books-open-source",
     "JackHsieh/peS2o-humanities",
-    "reasoning-core/procedural-pile",
     "HuggingFaceTB/finemath",
     "HuggingFaceTB/cosmopedia",
     "HuggingFaceFW/finewiki",
+    "HuggingFaceTB/dclm-edu",
+    "HuggingFaceTB/openstax_paragraphs",
+    "Locutusque/UltraTextbooks-2.0",
+    "nvidia/Nemotron-Pretraining-Specialized-v1.1",
+    "nvidia/OpenCodeInstruct",
+    "open-r1/Mixture-of-Thoughts",
+    "open-thoughts/OpenThoughts3-1.2M",
+    "nvidia/OpenScienceReasoning-2",
+    "nvidia/Nemotron-Pretraining-Specialized-v1",
 }
 STEM_SE_DOMAINS = (
     "://mathoverflow.net",
@@ -295,13 +306,21 @@ def download_one(
                         import pyarrow.parquet as pq
                         pf = pq.ParquetFile(part_path)
                         total_cnt = pf.metadata.num_rows
-                        schema_names = set(pf.schema.names)
+                        schema_names = set(pf.schema_arrow.names)
                         text_only_repo = repo_id in (
                             "JackHsieh/peS2o-humanities",
-                            "reasoning-core/procedural-pile",
                             "HuggingFaceTB/finemath",
                             "HuggingFaceTB/cosmopedia",
                             "HuggingFaceFW/finewiki",
+                            "HuggingFaceTB/dclm-edu",
+                            "HuggingFaceTB/openstax_paragraphs",
+                            "Locutusque/UltraTextbooks-2.0",
+                            "nvidia/Nemotron-Pretraining-Specialized-v1.1",
+                            "nvidia/OpenCodeInstruct",
+                            "open-r1/Mixture-of-Thoughts",
+                            "open-thoughts/OpenThoughts3-1.2M",
+                            "nvidia/OpenScienceReasoning-2",
+                            "nvidia/Nemotron-Pretraining-Specialized-v1",
                         )
                         if repo_id == "PleIAs/Telco-Common-Corpus":
                             cols = [c for c in ("text", "collection") if c in schema_names]
@@ -311,12 +330,26 @@ def download_one(
                             cols = [c for c in ("text", "book_key") if c in schema_names]
                         elif repo_id == "JackHsieh/peS2o-humanities":
                             cols = [c for c in ("text", "s2_fields") if c in schema_names]
-                        elif repo_id == "reasoning-core/procedural-pile":
-                            cols = [c for c in ("task", "prompt", "answer") if c in schema_names]
                         elif repo_id == "HuggingFaceTB/finemath":
                             cols = [c for c in ("text", "url", "int_score", "token_count", "language", "language_score") if c in schema_names]
                         elif repo_id == "HuggingFaceTB/cosmopedia":
-                            cols = [c for c in ("text", "format", "audience") if c in schema_names]
+                            cols = [c for c in ("text", "prompt", "format", "audience") if c in schema_names]
+                        elif repo_id == "HuggingFaceTB/dclm-edu":
+                            cols = [c for c in ("text", "edu_score", "int_score", "score") if c in schema_names]
+                        elif repo_id == "HuggingFaceTB/openstax_paragraphs":
+                            cols = [c for c in ("book_title", "language", "chapters") if c in schema_names]
+                        elif repo_id == "Locutusque/UltraTextbooks-2.0":
+                            cols = [c for c in ("text", "source") if c in schema_names]
+                        elif repo_id in ("nvidia/Nemotron-Pretraining-Specialized-v1.1", "nvidia/Nemotron-Pretraining-Specialized-v1"):
+                            cols = [c for c in ("text", "license") if c in schema_names]
+                        elif repo_id == "nvidia/OpenCodeInstruct":
+                            cols = [c for c in ("input", "output", "average_test_score") if c in schema_names]
+                        elif repo_id == "open-r1/Mixture-of-Thoughts":
+                            cols = [c for c in ("messages",) if c in schema_names]
+                        elif repo_id == "open-thoughts/OpenThoughts3-1.2M":
+                            cols = [c for c in ("conversations", "domain") if c in schema_names]
+                        elif repo_id == "nvidia/OpenScienceReasoning-2":
+                            cols = [c for c in ("input", "question", "problem", "output", "generated_solution", "r1_generation", "solution") if c in schema_names]
                         else:
                             cols = [c for c in ("title", "text", "in_language") if c in schema_names]
                         if text_only_repo:
@@ -341,10 +374,14 @@ def download_one(
                                 elif repo_id == "JackHsieh/peS2o-humanities" and "s2_fields" in schema_names:
                                     if not any("Philosophy" in (v or ()) for v in pf.read_row_group(rg_i, columns=["s2_fields"]).column(0).to_pylist()):
                                         continue
-                                elif repo_id == "reasoning-core/procedural-pile" and "task" in schema_names:
-                                    if not (set(pf.read_row_group(rg_i, columns=["task"]).column(0).to_pylist()) & LOGIC_DEDUCTION_TASKS):
+                                elif repo_id == "Locutusque/UltraTextbooks-2.0" and "source" in schema_names:
+                                    if not any(any(k in str(v or "").lower() for k in ULTRA_TEXTBOOK_SOURCES) for v in pf.read_row_group(rg_i, columns=["source"]).column(0).to_pylist()):
                                         continue
-                                for rb in pf.iter_batches(batch_size=2048, row_groups=[rg_i], columns=cols):
+                                elif repo_id == "open-thoughts/OpenThoughts3-1.2M" and "domain" in schema_names:
+                                    if not any(str(v or "").strip().lower() == "science" for v in pf.read_row_group(rg_i, columns=["domain"]).column(0).to_pylist()):
+                                        continue
+                                pq_bs = 16 if repo_id == "HuggingFaceTB/openstax_paragraphs" else (512 if repo_id == "nvidia/OpenScienceReasoning-2" else 2048)
+                                for rb in pf.iter_batches(batch_size=pq_bs, row_groups=[rg_i], columns=cols):
                                     if repo_id in ("PleIAs/Telco-Common-Corpus", "open-thoughts/OpenThoughts-114k"):
                                         if repo_id == "PleIAs/Telco-Common-Corpus":
                                             keep_idx = [
@@ -419,17 +456,6 @@ def download_one(
                                                     ):
                                                         continue
                                                     out_texts.append(t_s)
-                                        elif repo_id == "reasoning-core/procedural-pile":
-                                            keep_i = [i for i, k_v in enumerate(rb.column("task").to_pylist()) if k_v in LOGIC_DEDUCTION_TASKS]
-                                            if keep_i:
-                                                sub_rb = rb.take(keep_i)
-                                                for p_v, a_v in zip(sub_rb.column("prompt").to_pylist(), sub_rb.column("answer").to_pylist()):
-                                                    if not p_v or not a_v:
-                                                        continue
-                                                    p_s = BAD_CHARS_RE.sub("", str(p_v)).strip()
-                                                    a_s = BAD_CHARS_RE.sub("", str(a_v)).strip()
-                                                    if p_s and a_s:
-                                                        out_texts.append(f"{p_s}\n\nAnswer:\n{a_s}")
                                         elif repo_id == "HuggingFaceTB/finemath":
                                             txts = rb.column("text").to_pylist()
                                             urls = rb.column("url").to_pylist() if "url" in cols else [""] * rb.num_rows
@@ -456,18 +482,168 @@ def download_one(
                                                 out_texts.append(t_s)
                                         elif repo_id == "HuggingFaceTB/cosmopedia":
                                             txts = rb.column("text").to_pylist()
+                                            prms = rb.column("prompt").to_pylist() if "prompt" in cols else [""] * rb.num_rows
                                             fmts = rb.column("format").to_pylist() if "format" in cols else [""] * rb.num_rows
                                             auds = rb.column("audience").to_pylist() if "audience" in cols else [""] * rb.num_rows
-                                            for t_v, fm_v, au_v in zip(txts, fmts, auds):
+                                            for t_v, pr_v, fm_v, au_v in zip(txts, prms, fmts, auds):
                                                 if not t_v:
                                                     continue
                                                 fm_low = str(fm_v or "").strip().lower()
                                                 au_low = str(au_v or "").strip().lower()
-                                                if any(b in fm_low for b in COSMO_BAD_FORMATS) or any(b in au_low for b in COSMO_BAD_AUDIENCES):
+                                                pr_low = (str(pr_v or "") + " " + str(t_v)[:240]).lower()
+                                                if (
+                                                    any(b in fm_low for b in COSMO_BAD_FORMATS)
+                                                    or any(b in au_low for b in COSMO_BAD_AUDIENCES)
+                                                    or any(b in pr_low for b in COSMO_BAD_TOPICS)
+                                                ):
                                                     continue
                                                 t_s = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
                                                 if len(t_s) >= 1500:
                                                     out_texts.append(t_s)
+                                        elif repo_id == "HuggingFaceTB/dclm-edu":
+                                            txts = rb.column("text").to_pylist()
+                                            sc_col = "edu_score" if "edu_score" in cols else ("score" if "score" in cols else ("int_score" if "int_score" in cols else None))
+                                            scrs = rb.column(sc_col).to_pylist() if sc_col else [4.0] * rb.num_rows
+                                            for t_v, sc_v in zip(txts, scrs):
+                                                if not t_v or (sc_v is not None and float(sc_v) < 4.0):
+                                                    continue
+                                                t_s = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
+                                                if not (1500 <= len(t_s) <= 24000) or "```" in t_s:
+                                                    continue
+                                                smp = t_s[:8192]
+                                                toks = smp.split()
+                                                if (
+                                                    sum(ord(ch) < 128 for ch in smp) / len(smp) < 0.96
+                                                    or sum(sw in smp.lower() for sw in EN_STOPWORDS) < 4
+                                                    or len(toks) < 200
+                                                    or sum(any(ch.isalpha() for ch in w) for w in toks) / len(toks) < 0.72
+                                                ):
+                                                    continue
+                                                out_texts.append(t_s)
+                                        elif repo_id == "HuggingFaceTB/openstax_paragraphs":
+                                            btls = rb.column("book_title").to_pylist() if "book_title" in cols else [""] * rb.num_rows
+                                            lngs = rb.column("language").to_pylist() if "language" in cols else ["en"] * rb.num_rows
+                                            chps = rb.column("chapters").to_pylist() if "chapters" in cols else [[] for _ in range(rb.num_rows)]
+                                            for bt_v, lg_v, ch_list in zip(btls, lngs, chps):
+                                                bt_s = BAD_CHARS_RE.sub("", str(bt_v or "")).strip()
+                                                if (lg_v and str(lg_v).strip().lower() != "en") or any(b in bt_s.lower() for b in COSMO_BAD_TOPICS):
+                                                    continue
+                                                for ch_obj in (ch_list or ()):
+                                                    if not isinstance(ch_obj, dict):
+                                                        continue
+                                                    ch_title = BAD_CHARS_RE.sub("", str(ch_obj.get("title") or "")).strip()
+                                                    if any(sk in ch_title.lower() for sk in OPENSTAX_SKIP_SECTIONS):
+                                                        continue
+                                                    sec_blocks = []
+                                                    if ch_obj.get("abstract"):
+                                                        sec_blocks.append(BAD_CHARS_RE.sub("", str(ch_obj["abstract"])).strip())
+                                                    for sec_obj in (ch_obj.get("sections") or ()):
+                                                        if not isinstance(sec_obj, dict):
+                                                            continue
+                                                        p_txt = BAD_CHARS_RE.sub("", str(sec_obj.get("paragraph") or "")).strip()
+                                                        if not p_txt:
+                                                            continue
+                                                        s_title = BAD_CHARS_RE.sub("", str(sec_obj.get("title") or "")).strip()
+                                                        sec_blocks.append(f"## {s_title}\n{p_txt}" if s_title else p_txt)
+                                                    body_s = "\n\n".join(b for b in sec_blocks if b)
+                                                    if len(body_s) >= 1200:
+                                                        hdr = f"# {bt_s} — {ch_title}" if (bt_s and ch_title) else (f"# {bt_s}" if bt_s else "")
+                                                        out_texts.append(f"{hdr}\n\n{body_s}".strip())
+                                        elif repo_id == "Locutusque/UltraTextbooks-2.0":
+                                            txts = rb.column("text").to_pylist()
+                                            srcs = rb.column("source").to_pylist() if "source" in cols else [""] * rb.num_rows
+                                            for t_v, src_v in zip(txts, srcs):
+                                                if not t_v or not any(k in str(src_v or "").lower() for k in ULTRA_TEXTBOOK_SOURCES):
+                                                    continue
+                                                t_s = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
+                                                smp = t_s[:8192]
+                                                if len(t_s) >= 1500 and sum(ord(ch) < 128 for ch in smp) / len(smp) >= 0.95:
+                                                    out_texts.append(t_s)
+                                        elif repo_id in ("nvidia/Nemotron-Pretraining-Specialized-v1.1", "nvidia/Nemotron-Pretraining-Specialized-v1"):
+                                            for t_v in rb.column("text").to_pylist():
+                                                if not t_v:
+                                                    continue
+                                                t_s = BAD_CHARS_RE.sub("", str(t_v).replace("\x0c", "\n")).strip()
+                                                t_s = t_s.replace("<|begin_of_thought|>", "<think>").replace("<|end_of_thought|>", "</think>")
+                                                if ("<think>" in t_s) != ("</think>" in t_s):
+                                                    continue
+                                                if "<think>" in t_s and (t_s.find("<think>") > t_s.find("</think>") or not t_s.split("</think>", 1)[1].strip()):
+                                                    continue
+                                                smp = t_s[:8192]
+                                                low_smp = " " + smp.lower().replace("\n", " ") + " "
+                                                if (
+                                                    320 <= len(t_s) <= 16000
+                                                    and sum(ord(ch) < 128 for ch in smp) / len(smp) >= 0.85
+                                                    and sum(sw in low_smp for sw in EN_STOPWORDS) >= 2
+                                                ):
+                                                    out_texts.append(t_s)
+                                        elif repo_id == "nvidia/OpenCodeInstruct":
+                                            inps = rb.column("input").to_pylist() if "input" in cols else [""] * rb.num_rows
+                                            outs = rb.column("output").to_pylist() if "output" in cols else [""] * rb.num_rows
+                                            ts_list = rb.column("average_test_score").to_pylist() if "average_test_score" in cols else ["1.0"] * rb.num_rows
+                                            for q_v, a_v, ts_v in zip(inps, outs, ts_list):
+                                                if not q_v or not a_v:
+                                                    continue
+                                                try:
+                                                    if ts_v is not None and float(str(ts_v).strip()) < 0.999:
+                                                        continue
+                                                except ValueError:
+                                                    continue
+                                                q_s = BAD_CHARS_RE.sub("", str(q_v)).strip()
+                                                a_s = BAD_CHARS_RE.sub("", str(a_v)).strip()
+                                                full_s = f"Problem:\n{q_s}\n\nSolution:\n{a_s}"
+                                                if 400 <= len(full_s) <= 16000 and sum(ord(ch) < 128 for ch in full_s[:8192]) / len(full_s[:8192]) >= 0.95:
+                                                    out_texts.append(full_s)
+                                        elif repo_id in ("open-r1/Mixture-of-Thoughts", "open-thoughts/OpenThoughts3-1.2M", "nvidia/OpenScienceReasoning-2"):
+                                            qa_pairs = []
+                                            if repo_id == "open-r1/Mixture-of-Thoughts":
+                                                for m_list in (rb.column("messages").to_pylist() if "messages" in cols else []):
+                                                    if not isinstance(m_list, list):
+                                                        continue
+                                                    u_msg, a_msg = "", ""
+                                                    for m in m_list:
+                                                        if isinstance(m, dict):
+                                                            rl = str(m.get("role") or "").lower()
+                                                            if rl == "user" and not u_msg:
+                                                                u_msg = str(m.get("content") or "")
+                                                            elif rl == "assistant" and not a_msg:
+                                                                a_msg = str(m.get("content") or "")
+                                                    qa_pairs.append((u_msg, a_msg))
+                                            elif repo_id == "open-thoughts/OpenThoughts3-1.2M":
+                                                doms = rb.column("domain").to_pylist() if "domain" in cols else ["science"] * rb.num_rows
+                                                convs = rb.column("conversations").to_pylist() if "conversations" in cols else [[] for _ in range(rb.num_rows)]
+                                                for d_v, c_list in zip(doms, convs):
+                                                    if str(d_v or "").strip().lower() != "science" or not isinstance(c_list, list):
+                                                        continue
+                                                    u_msg, a_msg = "", ""
+                                                    for m in c_list:
+                                                        if isinstance(m, dict):
+                                                            fr = str(m.get("from") or m.get("role") or "").lower()
+                                                            val = str(m.get("value") or m.get("content") or "")
+                                                            if fr in ("human", "user") and not u_msg:
+                                                                u_msg = val
+                                                            elif fr in ("gpt", "assistant") and not a_msg:
+                                                                a_msg = val
+                                                    qa_pairs.append((u_msg, a_msg))
+                                            else:
+                                                q_col = next((c for c in ("input", "question", "problem") if c in cols), None)
+                                                a_col = next((c for c in ("output", "generated_solution", "r1_generation", "solution") if c in cols), None)
+                                                if q_col and a_col:
+                                                    qa_pairs = list(zip(rb.column(q_col).to_pylist(), rb.column(a_col).to_pylist()))
+                                            for q_v, a_v in qa_pairs:
+                                                if not q_v or not a_v:
+                                                    continue
+                                                q_s = BAD_CHARS_RE.sub("", str(q_v).replace("\x0c", "\n")).strip()
+                                                a_s = BAD_CHARS_RE.sub("", str(a_v).replace("\x0c", "\n")).strip()
+                                                a_s = a_s.replace("<|begin_of_thought|>", "<think>").replace("<|end_of_thought|>", "</think>")
+                                                if "</think>" in a_s and "<think>" not in a_s:
+                                                    a_s = "<think>\n" + a_s
+                                                if "<think>" in a_s and ("</think>" not in a_s or a_s.find("<think>") > a_s.find("</think>") or not a_s.split("</think>", 1)[1].strip()):
+                                                    continue
+                                                full_s = f"Problem:\n{q_s}\n\n{a_s}"
+                                                smp = full_s[:8192]
+                                                if 600 <= len(full_s) <= 16000 and sum(ord(ch) < 128 for ch in smp) / len(smp) >= 0.94:
+                                                    out_texts.append(full_s)
                                         else:
                                             ttls = rb.column("title").to_pylist() if "title" in cols else [""] * rb.num_rows
                                             lngs = rb.column("in_language").to_pylist() if "in_language" in cols else ["en"] * rb.num_rows
@@ -528,7 +704,7 @@ def download_one(
                                 if repo_id == "common-pile/caselaw_access_project_filtered" and len(raw_line) < 32768:
                                     continue
                                 if repo_id == "common-pile/stackv2_edu_filtered" and b'"int_score"' in raw_line and not any(
-                                    tag in raw_line for tag in (b'"int_score":4', b'"int_score":5', b'"int_score": 4', b'"int_score": 5')
+                                    tag in raw_line for tag in (b'"int_score":3', b'"int_score":4', b'"int_score":5', b'"int_score": 3', b'"int_score": 4', b'"int_score": 5')
                                 ):
                                     continue
                                 if repo_id == "common-pile/stackexchange_filtered" and (
@@ -598,7 +774,7 @@ def download_one(
                                         continue
                                 elif repo_id == "common-pile/stackv2_edu_filtered":
                                     score = obj.get("int_score")
-                                    if score is not None and int(score) < 4:
+                                    if score is not None and int(score) < 3:
                                         continue
                                     ext = str(meta.get("extension", "")).lstrip(".").lower()
                                     if ext and ext not in ("py", "c", "cpp", "cc", "cxx", "h", "hpp", "rs"):
@@ -670,35 +846,42 @@ def main() -> None:
     base_output = Path(args.output).expanduser().resolve()
     default_specs = [
         ("common-pile/project_gutenberg_filtered", "main", ""),
+        ("common-pile/public_domain_review_filtered", "main", ""),
         ("abisee/cnn_dailymail", "main", "3.0.0"),
+        ("HuggingFaceTB/dclm-edu", "main", "data"),
+        ("common-pile/caselaw_access_project_filtered", "main", ""),
+        ("common-pile/uk_hansard_filtered", "main", ""),
+        ("incrediblecrab/us-crs-research-papers", "main", "data"),
+        ("common-pile/regulations_filtered", "main", ""),
+        ("common-pile/libretexts_filtered", "main", ""),
+        ("HuggingFaceTB/openstax_paragraphs", "main", ""),
+        ("Locutusque/UltraTextbooks-2.0", "main", ""),
+        ("HuggingFaceTB/cosmopedia", "main", "data"),
+        ("HuggingFaceTB/finemath", "main", "finemath-4plus"),
         ("yoonholee/olympiad-books-open-source", "main", "data"),
         ("avewright/proofwiki-math", "refs%2Fconvert%2Fparquet", "default/train"),
-        ("JackHsieh/peS2o-humanities", "main", ""),
-        ("reasoning-core/procedural-pile", "refs%2Fconvert%2Fparquet", "default/train"),
-        ("AiresPucrs/stanford-encyclopedia-philosophy", "main", ""),
         ("common-pile/stackv2_edu_filtered", "main", ""),
-        ("common-pile/python_enhancement_proposals_filtered", "main", ""),
-        ("common-pile/libretexts_filtered", "main", ""),
-        ("HuggingFaceTB/finemath", "main", "finemath-4plus"),
-        ("HuggingFaceTB/cosmopedia", "main", "data"),
-        ("HuggingFaceFW/finewiki", "main", "data/enwiki"),
-        ("common-pile/public_domain_review_filtered", "main", ""),
-        ("incrediblecrab/us-crs-research-papers", "main", "data"),
-        ("common-pile/caselaw_access_project_filtered", "main", ""),
-        ("common-pile/arxiv_papers_filtered", "main", ""),
         ("PleIAs/Telco-Common-Corpus", "refs%2Fconvert%2Fparquet", "default/train"),
+        ("common-pile/python_enhancement_proposals_filtered", "main", ""),
+        ("common-pile/arxiv_papers_filtered", "main", ""),
+        ("common-pile/pubmed_filtered", "main", ""),
+        ("AiresPucrs/stanford-encyclopedia-philosophy", "main", ""),
+        ("JackHsieh/peS2o-humanities", "main", ""),
+        ("nvidia/Nemotron-Pretraining-Specialized-v1.1", "main", ""),
+        ("common-pile/stackexchange_filtered", "main", ""),
+        ("HuggingFaceFW/finewiki", "main", "data/enwiki"),
+        ("common-pile/doab_filtered", "main", ""),
+        ("nvidia/OpenMathReasoning", "main", "data"),
+        ("open-r1/Mixture-of-Thoughts", "main", ""),
         ("openai/gsm8k", "main", "socratic"),
         ("EleutherAI/hendrycks_math", "main", ""),
-        ("nvidia/OpenMathReasoning", "main", "data"),
         ("nvidia/OpenCodeReasoning", "main", "split_0"),
+        ("nvidia/OpenCodeInstruct", "main", ""),
+        ("open-thoughts/OpenThoughts3-1.2M", "main", ""),
         ("open-thoughts/OpenThoughts-114k", "main", "metadata"),
+        ("nvidia/OpenScienceReasoning-2", "main", ""),
         ("facebook/natural_reasoning", "main", ""),
-        ("allenai/dolmino-mix-1124", "main", "data/flan"),
-        ("common-pile/doab_filtered", "main", ""),
-        ("common-pile/pubmed_filtered", "main", ""),
-        ("common-pile/uk_hansard_filtered", "main", ""),
-        ("common-pile/regulations_filtered", "main", ""),
-        ("common-pile/stackexchange_filtered", "main", ""),
+        ("nvidia/Nemotron-Pretraining-Specialized-v1", "main", ""),
     ]
     if args.repo:
         repo_name = args.repo.split("/")[-1]
@@ -743,6 +926,23 @@ def main() -> None:
                 files = [f for f in files if Path(f["path"]).name.lower().startswith(("cot-", "tir-"))]
             elif repo_id == "HuggingFaceTB/cosmopedia":
                 files = [f for f in files if any(seg in f["path"] for seg in ("/stanford/", "/openstax/", "/auto_math_text/"))]
+            elif repo_id == "HuggingFaceTB/dclm-edu":
+                files = sorted(files, key=lambda x: x["path"])[:2]
+            elif repo_id == "nvidia/Nemotron-Pretraining-Specialized-v1.1":
+                fl_files = sorted([f for f in files if "Nemotron-Pretraining-Formal-Logic/" in f["path"]], key=lambda x: x["path"])
+                cc_files = sorted([f for f in files if "Nemotron-Pretraining-Code-Concepts/" in f["path"]], key=lambda x: x["path"])[:2]
+                ec_files = sorted([f for f in files if "Nemotron-Pretraining-Economics/" in f["path"]], key=lambda x: x["path"])[:1]
+                files = fl_files + cc_files + ec_files
+            elif repo_id == "nvidia/OpenCodeInstruct":
+                files = sorted(files, key=lambda x: x["path"])[:4]
+            elif repo_id == "open-r1/Mixture-of-Thoughts":
+                files = [f for f in files if f["path"].startswith(("math/", "science/"))]
+            elif repo_id == "nvidia/OpenScienceReasoning-2":
+                files = sorted(files, key=lambda x: x["path"])[:4]
+            elif repo_id == "nvidia/Nemotron-Pretraining-Specialized-v1":
+                rqa_files = sorted([f for f in files if "Nemotron-Pretraining-RQA/" in f["path"]], key=lambda x: x["path"])[:2]
+                inf_files = sorted([f for f in files if "Nemotron-Pretraining-InfiniByte-Reasoning/" in f["path"]], key=lambda x: x["path"])[:2]
+                files = rqa_files + inf_files
         except Exception as e:
             log(f"获取文件列表失败 ({repo_id}): {e}")
             sys.exit(1)

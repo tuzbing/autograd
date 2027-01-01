@@ -16,53 +16,88 @@ import gzip
 import re
 
 BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
+PAGEINDEX_RE = re.compile(r"\\\(\s*\\PageIndex\{[^}]*\}\s*\\\)|\\PageIndex\{[^}]*\}")
+CRS_BOILERPLATE_RE = re.compile(
+    r"(?im)^[ \t]*(?:Congressional Research Service|https?://crsreports\.congress\.gov\S*|CRS Report [A-Z0-9-]+)[ \t]*$"
+)
+LIBRETEXTS_ALLOWED_DOMAINS = (
+    "://math.libretexts.org",
+    "://stats.libretexts.org",
+    "://eng.libretexts.org",
+    "://phys.libretexts.org",
+    "://chem.libretexts.org",
+    "://bio.libretexts.org",
+    "://geo.libretexts.org",
+    "://human.libretexts.org",
+    "://socialsci.libretexts.org",
+)
+COSMO_BAD_TOPICS = (
+    "workplace software", "google docs provides users with various menus",
+    "microsoft word", "microsoft excel", "powerpoint",
+)
 TEXT_COLUMN_CANDIDATES = ("text", "article", "content", "markdown", "body", "code")
 SUPPORTED_EXTS = (".parquet", ".json.gz", ".jsonl.gz", ".jsonl", ".ndjson", ".txt")
 DEFAULT_DATASET_WEIGHTS = {
     "project_gutenberg_filtered": 0.16,
+    "public_domain_review_filtered": 0.005,
     "cnn_dailymail": 0.06,
+    "dclm-edu": 0.04,
+    "caselaw_access_project_filtered": 0.04,
+    "uk_hansard_filtered": 0.015,
+    "us-crs-research-papers": 0.025,
+    "regulations_filtered": 0.015,
     "libretexts_filtered": 0.14,
+    "openstax_paragraphs": 0.04,
+    "UltraTextbooks-2.0": 0.04,
+    "cosmopedia": 0.06,
+    "finemath": 0.10,
     "olympiad-books-open-source": 0.01,
     "proofwiki-math": 0.02,
-    "peS2o-humanities": 0.025,
-    "procedural-pile": 0.035,
-    "stanford-encyclopedia-philosophy": 0.02,
     "stackv2_edu_filtered": 0.15,
-    "python_enhancement_proposals_filtered": 0.01,
-    "finemath": 0.10,
-    "cosmopedia": 0.06,
-    "finewiki": 0.06,
-    "public_domain_review_filtered": 0.005,
-    "us-crs-research-papers": 0.025,
-    "caselaw_access_project_filtered": 0.04,
-    "arxiv_papers_filtered": 0.06,
     "Telco-Common-Corpus": 0.02,
-    "gsm8k": 0.01,
-    "hendrycks_math": 0.01,
-    "OpenMathReasoning": 0.08,
-    "OpenCodeReasoning": 0.05,
-    "OpenThoughts-114k": 0.02,
-    "natural_reasoning": 0.04,
-    "dolmino-mix-1124": 0.02,
-    "doab_filtered": 0.03,
+    "python_enhancement_proposals_filtered": 0.005,
+    "arxiv_papers_filtered": 0.06,
     "pubmed_filtered": 0.03,
-    "uk_hansard_filtered": 0.015,
-    "regulations_filtered": 0.015,
+    "stanford-encyclopedia-philosophy": 0.015,
+    "peS2o-humanities": 0.025,
+    "Nemotron-Pretraining-Specialized-v1.1": 0.045,
     "stackexchange_filtered": 0.03,
+    "finewiki": 0.06,
+    "doab_filtered": 0.03,
+    "OpenMathReasoning": 0.08,
+    "Mixture-of-Thoughts": 0.05,
+    "gsm8k": 0.005,
+    "hendrycks_math": 0.005,
+    "OpenCodeReasoning": 0.05,
+    "OpenCodeInstruct": 0.03,
+    "OpenThoughts3-1.2M": 0.03,
+    "OpenThoughts-114k": 0.02,
+    "OpenScienceReasoning-2": 0.04,
+    "natural_reasoning": 0.035,
+    "Nemotron-Pretraining-Specialized-v1": 0.075,
 }
 
 ROW_SPLIT_DATASETS = {
+    "dclm-edu",
     "libretexts_filtered",
+    "openstax_paragraphs",
+    "UltraTextbooks-2.0",
+    "cosmopedia",
     "olympiad-books-open-source",
     "proofwiki-math",
-    "peS2o-humanities",
     "stackv2_edu_filtered",
-    "cosmopedia",
+    "peS2o-humanities",
+    "Nemotron-Pretraining-Specialized-v1.1",
     "finewiki",
+    "OpenMathReasoning",
+    "Mixture-of-Thoughts",
     "gsm8k",
     "hendrycks_math",
-    "OpenMathReasoning",
+    "OpenCodeInstruct",
+    "OpenThoughts3-1.2M",
+    "OpenScienceReasoning-2",
     "natural_reasoning",
+    "Nemotron-Pretraining-Specialized-v1",
 }
 
 def _discover_files(root_path):
@@ -195,12 +230,21 @@ def _extract_record_text(obj, ds_name, preferred_col=None):
         txt = obj.get("text") if obj.get("collection") == "IETF-RFCs" else None
     elif ds_name == "libretexts_filtered":
         meta_s = str(obj.get("metadata") or "").lower()
-        if "workforce.libretexts.org" in meta_s or "med.libretexts.org" in meta_s:
+        if ".libretexts.org" in meta_s and not any(d in meta_s for d in LIBRETEXTS_ALLOWED_DOMAINS):
             return None
-        txt = obj.get("text")
+        raw_t = obj.get("text")
+        txt = PAGEINDEX_RE.sub("", str(raw_t)) if raw_t else None
+    elif ds_name == "us-crs-research-papers":
+        raw_t = obj.get("text")
+        txt = CRS_BOILERPLATE_RE.sub("", str(raw_t)) if raw_t else None
+    elif ds_name == "cosmopedia":
+        raw_t = str(obj.get("text") or "")
+        if not raw_t or any(b in raw_t[:280].lower() for b in COSMO_BAD_TOPICS):
+            return None
+        txt = raw_t
     elif ds_name == "stackv2_edu_filtered":
         score = obj.get("int_score")
-        if score is not None and int(score) < 4:
+        if score is not None and int(score) < 3:
             return None
         meta = obj.get("metadata")
         ext = str(meta.get("extension", "") if isinstance(meta, dict) else "").lstrip(".").lower()
@@ -242,16 +286,6 @@ def _extract_record_text(obj, ds_name, preferred_col=None):
         resps = obj.get("responses")
         ans = resps[0].get("response") if (isinstance(resps, list) and resps and isinstance(resps[0], dict)) else None
         txt = f"Question:\n{q}\n\nReasoning:\n{ans or ref}"
-    elif ds_name == "dolmino-mix-1124":
-        if "gsm8k" in str(obj.get("id") or "").lower():
-            return None
-        raw_t = str(obj.get("text") or "")
-        if len(raw_t) < 256:
-            return None
-        head_low = raw_t[:400].lower()
-        if "translate " in head_low or "translation " in head_low or sum(ord(ch) < 128 for ch in raw_t) / len(raw_t) < 0.97:
-            return None
-        txt = raw_t
     else:
         if preferred_col and obj.get(preferred_col):
             txt = str(obj[preferred_col])
@@ -266,6 +300,10 @@ def _extract_record_text(obj, ds_name, preferred_col=None):
     if "\x0c" in txt:
         txt = txt.replace("\x0c", "\n")
     txt = BAD_CHARS_RE.sub("", txt)
+    if ("<think>" in txt) != ("</think>" in txt):
+        return None
+    if "<think>" in txt and (txt.find("<think>") > txt.find("</think>") or not txt.split("</think>", 1)[1].strip()):
+        return None
     if ds_name in ("doab_filtered", "regulations_filtered"):
         min_len = 4096 if ds_name == "doab_filtered" else 16384
         if len(txt) < min_len:
@@ -322,13 +360,14 @@ def iter_document_pieces(
                 pf = pq.ParquetFile(filepath)
                 total_rows = max(1, pf.metadata.num_rows)
                 rows_done = 0
-                schema_names = set(pf.schema.names)
+                schema_names = set(pf.schema_arrow.names)
                 wanted_cols = [
                     c for c in (
                         "text", "article", "content", "markdown", "body", "code",
                         "book_key", "title", "problem", "solution", "collection",
                         "question", "answer", "generated_solution", "pass_rate_72b_tir",
                         "input", "output", "deepseek_reasoning", "deepseek_solution", "domain",
+                        "metadata", "responses", "reference_answer",
                     )
                     if c in schema_names
                 ]
@@ -412,10 +451,8 @@ def iter_document_pieces(
                             continue
                         if ds_name == "caselaw_access_project_filtered" and len(line) < 32768:
                             continue
-                        if ds_name == "dolmino-mix-1124" and len(line) < 256:
-                            continue
                         if ds_name == "stackv2_edu_filtered" and b'"int_score"' in line and not any(
-                            tag in line for tag in (b'"int_score":4', b'"int_score":5', b'"int_score": 4', b'"int_score": 5')
+                            tag in line for tag in (b'"int_score":3', b'"int_score":4', b'"int_score":5', b'"int_score": 3', b'"int_score": 4', b'"int_score": 5')
                         ):
                             continue
                         obj = json.loads(line)

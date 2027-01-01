@@ -203,8 +203,8 @@ def parse_args():
     p.add_argument("--matrix-lr", type=float, default=0.015)
     p.add_argument("--weight-decay", type=float, default=0.2)
     p.add_argument("--warmup-steps", type=int, default=100)
-    p.add_argument("--warmdown-ratio", type=float, default=0.65)
-    p.add_argument("--final-lr-frac", type=float, default=0.05)
+    p.add_argument("--warmdown-ratio", type=float, default=0.20)
+    p.add_argument("--final-lr-frac", type=float, default=0.0)
 
     # Dataloader tuning
     p.add_argument("--parquet-batch-size", type=int, default=128)
@@ -335,6 +335,8 @@ def main():
     param_grad_dtype = {"fp32": np.float32, "bf16": "bf16"}[args.grad_dtype]
     for param in model.parameters():
         param.grad_dtype = param_grad_dtype
+        if param.ndim > 1:
+            param.init_val = None
 
     num_params = sum(param.numel for param in model.parameters())
     matrix_params = (
@@ -378,21 +380,38 @@ def main():
             f"(step: {ckpt_meta.get('autograd.training_step', 'unknown')})"
         )
     else:
-        resid_scale = np.float32(1.0 / math.sqrt(2.0 * args.depth))
+        emb_std = 1.0 / math.sqrt(model_dim)
+        resid_scale = 1.0 / math.sqrt(2.0 * args.depth)
+        backend.copy_from_host(
+            model.tok_emb.weight,
+            np.random.normal(0.0, emb_std, model.tok_emb.weight.shape).astype(np.float32),
+        )
         for blk in model.blocks:
+            for w in (blk.attn.q_proj.weight, blk.attn.k_proj.weight, blk.attn.v_proj.weight, blk.mlp.fc1.weight):
+                backend.copy_from_host(
+                    w, np.random.normal(0.0, 1.0 / math.sqrt(w.shape[0]), w.shape).astype(np.float32)
+                )
             for w in (blk.attn.proj.weight, blk.mlp.fc2.weight):
-                if device == "mps":
-                    backend.numpy_view(w)[:] *= resid_scale
-                elif device == "cuda":
-                    backend.copy_from_host(w, backend.copy_to_host(w) * resid_scale)
-                else:
-                    w.storage.data[:] *= resid_scale
+                backend.copy_from_host(
+                    w, np.random.normal(0.0, resid_scale / math.sqrt(w.shape[0]), w.shape).astype(np.float32)
+                )
+        if model.lm_head.weight is not model.tok_emb.weight:
+            backend.copy_from_host(
+                model.lm_head.weight,
+                np.random.normal(0.0, 1.0 / model_dim, model.lm_head.weight.shape).astype(np.float32),
+            )
+
+    param_config = {id(model.tok_emb.weight): (1.0, 0.0)}
+    if model.lm_head.weight is not model.tok_emb.weight:
+        param_config[id(model.lm_head.weight)] = (1.0 / math.sqrt(model_dim), 0.0)
 
     optimizer = AdamW(
         model.parameters(),
         lr=effective_lr,
+        betas=(0.9, 0.95),
         weight_decay=args.weight_decay,
         state_mode=args.optimizer_state,
+        param_config=param_config,
     )
     clip_grad_norm = optimizer.build_grad_clip() if args.max_norm > 0 else None
 
@@ -406,11 +425,12 @@ def main():
             return (step + 1) / max(1, args.warmup_steps)
         if args.warmdown_ratio <= 0 or progress <= 1.0 - args.warmdown_ratio:
             return 1.0
-        decay = (progress - (1.0 - args.warmdown_ratio)) / args.warmdown_ratio
-        return (1.0 - decay) + decay * args.final_lr_frac
+        decay = min(1.0, max(0.0, (progress - (1.0 - args.warmdown_ratio)) / args.warmdown_ratio))
+        keep = 1.0 - math.sqrt(decay)
+        return keep + (1.0 - keep) * args.final_lr_frac
 
     def get_weight_decay(progress):
-        return args.weight_decay * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+        return args.weight_decay
 
     val_batches = []
 
@@ -493,6 +513,8 @@ def main():
     step = start_step
     base_prog = None
     smooth_train_loss = 0.0
+    smooth_gnorm = 0.0
+    gnorm_steps = 0
     total_training_time = 0.0
     val_bpb = None
     min_val_bpb = float("inf")
@@ -539,12 +561,24 @@ def main():
 
             clip_coef = 1.0
             grad_norm = 0.0
+            freeze_m = False
             if clip_grad_norm is not None:
                 grad_norm, clip_coef = clip_grad_norm(args.max_norm)
                 if not math.isfinite(grad_norm):
                     print(f"[GRAD-SKIP] step={step + 1} non-finite grad_norm={grad_norm}", flush=True)
                     step += 1
                     continue
+                if gnorm_steps >= 20:
+                    ref_gnorm = smooth_gnorm / (1.0 - 0.95 ** gnorm_steps)
+                    spike_thresh = max(args.max_norm * 1.5, 3.0 * ref_gnorm)
+                    if grad_norm > spike_thresh:
+                        freeze_m = True
+                        print(f"[MOMENTUM-PROTECT] step={step + 1} gnorm={grad_norm:.2f} > {spike_thresh:.2f}, freeze m", flush=True)
+                    obs_gnorm = min(grad_norm, spike_thresh)
+                else:
+                    obs_gnorm = grad_norm
+                gnorm_steps += 1
+                smooth_gnorm = 0.95 * smooth_gnorm + 0.05 * obs_gnorm
 
             progress = (
                 min(1.0, (step + 1) / num_iterations)
@@ -554,7 +588,7 @@ def main():
             lrm = get_lr_multiplier(step, progress)
             optimizer.lr = effective_lr * lrm
             optimizer.weight_decay = get_weight_decay(progress)
-            optimizer.step(grad_scale=clip_coef)
+            optimizer.step(grad_scale=clip_coef, freeze_m=freeze_m)
             backend.synchronize()
             dt = time.perf_counter() - t0
 
