@@ -27,23 +27,92 @@ python3 -m pip install rustbpe
 **训练 BPE Tokenizer：**
 
 ```bash
-PYTHONPATH=./nanochat python -c '
-import glob, pyarrow.parquet as pq
+PYTHONPATH=.:../nanochat:./nanochat:$HOME/Documents/code/nanochat \
+DATA_DIR=../datasets \
+TOK_DIR=../tokenizer \
+VOCAB_SIZE=65536 \
+MAX_CHARS=2000000000 \
+python3 -u - << 'EOF'
+import os, time, shutil
+import nanochat.tokenizer as ntok
 from nanochat.tokenizer import RustBPETokenizer
+from text_dataset import parse_data_specs, iter_document_pieces
 
-def text_iter(n=0):
-    for f in sorted(glob.glob("./dataset/p19/**/train*.parquet", recursive=True)):
-        for b in pq.ParquetFile(f).iter_batches(batch_size=16, columns=["text"]):
-            for doc in b.column(0).to_pylist():
-                if doc:
-                    s = doc[:10000]
-                    n += len(s)
-                    yield s
-                    if n >= 2_000_000_000:
-                        return
+DATA_DIR = os.path.expanduser(os.environ.get("DATA_DIR", "../datasets"))
+TOK_DIR = os.path.expanduser(os.environ.get("TOK_DIR", "../tokenizer"))
+VOCAB_SIZE = int(os.environ.get("VOCAB_SIZE", "65536"))
+MAX_CHARS = int(os.environ.get("MAX_CHARS", "2000000000"))
+DOC_CAP = 10_000
 
-RustBPETokenizer.train_from_iterator(text_iter(), 32768).save("./tokenizer")
-'
+assert VOCAB_SIZE % 128 == 0, f"VOCAB_SIZE ({VOCAB_SIZE}) must be divisible by 128 for Tensor Core / FP8 GEMM"
+
+# 在调用 train_from_iterator 前覆盖预切分正则（该正则会随 tiktoken.Encoding 一并序列化进 tokenizer.pkl）：
+# 1) </?think> 将 <think> 与 </think> 锁定为不可拆分的预分词块，使预训练 encode_ordinary_batch 直接产出单 token ID
+# 2) \p{N} 将默认的双数字切分改为单数字切分（0-9），对齐多位数算术进位先验并释放双位数词表槽位
+# 3) [^\r\n\p{L}\p{N}]?+\p{L}+ 保持前导反斜杠与字母相连，将 \frac、\mathbf、\partial 等高频 LaTeX 宏合并为单 token
+# 4) ntok.SPECIAL_TOKENS 保持原有 9 个对话/工具特殊 token 不变，零修改兼容 sft_autograd.py 与 rl_autograd.py
+ntok.SPLIT_PATTERN = (
+    r"</?think>|'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
+)
+
+specs = parse_data_specs(DATA_DIR)
+assert len(specs) >= 2, f"Expected multi-dataset directory under {DATA_DIR}, found: {specs}"
+print(f"[Tokenizer] Found {len(specs)} datasets under {DATA_DIR} | target={MAX_CHARS:,} chars | vocab_size={VOCAB_SIZE}")
+
+def text_iter():
+    rem_chars = MAX_CHARS
+    rem_w = sum(w for _, w in specs)
+    total = 0
+    for idx, (path, w) in enumerate(specs, 1):
+        if rem_chars <= 0 or rem_w <= 0:
+            break
+        quota = int(round(rem_chars * (w / rem_w))) if idx < len(specs) else rem_chars
+        got = 0
+        for pieces, _ in iter_document_pieces(path, split="train", max_epochs=8):
+            for piece, _ in pieces:
+                if not piece:
+                    continue
+                s = piece[:DOC_CAP]
+                got += len(s)
+                total += len(s)
+                yield s
+                if got >= quota or total >= MAX_CHARS:
+                    break
+            if got >= quota or total >= MAX_CHARS:
+                break
+        rem_chars = max(0, MAX_CHARS - total)
+        rem_w = max(0.0, rem_w - w)
+        print(
+            f"  [{idx:02d}/{len(specs):02d}] {os.path.basename(path):38s} "
+            f"weight={w * 100:5.2f}% | sampled={got:>11,d} chars | cum={total:>13,d}"
+        )
+
+t0 = time.time()
+tok = RustBPETokenizer.train_from_iterator(text_iter(), VOCAB_SIZE)
+print(f"[Tokenizer] BPE trained in {time.time() - t0:.2f}s | n_vocab={tok.get_vocab_size()}")
+
+# 自动备份旧词表并原地替换 ../tokenizer/tokenizer.pkl
+os.makedirs(TOK_DIR, exist_ok=True)
+pkl_path = os.path.join(TOK_DIR, "tokenizer.pkl")
+if os.path.exists(pkl_path):
+    bak_path = pkl_path + ".bak"
+    shutil.copy2(pkl_path, bak_path)
+    print(f"[Tokenizer] Backed up old vocabulary to {bak_path}")
+tok.save(TOK_DIR)
+
+# 立即校验新词表的关键编码行为
+probe = "<think>\nLet \\frac{\\partial f}{\\partial x} = \\mathbf{A}x + 1234.\n</think>"
+ids = tok.enc.encode_ordinary(probe)
+tokens = [tok.enc.decode_single_token_bytes(i).decode("utf-8", errors="replace") for i in ids]
+print("[Verify] Sampled token split:", tokens)
+assert tok.enc.decode(ids) == probe, "Roundtrip decode mismatch!"
+assert len(tok.enc.encode_ordinary("<think>")) == 1, "<think> did not merge into 1 token!"
+assert len(tok.enc.encode_ordinary("</think>")) == 1, "</think> did not merge into 1 token!"
+assert len(tok.enc.encode_ordinary("1234")) == 4, "Digits were not split into single digits!"
+assert tok.get_bos_token_id() is not None and len(tok.get_special_tokens()) == 9
+print("[Verify] ALL CHECKS PASSED!")
+EOF
 ```
 
 **参数说明：**

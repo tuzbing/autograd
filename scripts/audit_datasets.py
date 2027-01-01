@@ -130,8 +130,8 @@ def parse_args():
     p.add_argument(
         "--data-dir",
         type=str,
-        default=str(default_ws / "datasets"),
-        help="数据集根目录（默认 ../datasets）",
+        default=str(default_ws / "datasets2"),
+        help="数据集根目录（默认 ../datasets2）",
     )
     p.add_argument(
         "--tokenizer-dir",
