@@ -24,7 +24,7 @@ import pickle
 import re
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -48,10 +48,17 @@ from text_dataset import (
 CODE_OR_SYMBOLIC_DATASETS = {
     "stackv2_edu_filtered",
     "OpenCodeReasoning",
+    "OpenCodeInstruct",
     "python_enhancement_proposals_filtered",
     "Telco-Common-Corpus",
     "arxiv_papers_filtered",
     "OpenMathReasoning",
+    "Mixture-of-Thoughts",
+    "OpenThoughts3-1.2M",
+    "OpenScienceReasoning-2",
+    "Nemotron-Pretraining-Specialized-v1.1",
+    "Nemotron-Pretraining-Specialized-v1",
+    "gsm8k",
     "hendrycks_math",
     "proofwiki-math",
     "olympiad-books-open-source",
@@ -71,6 +78,9 @@ WIDGET_GARBAGE_PATTERNS = (
 )
 HYPHEN_BREAK_RE = re.compile(r"[a-z]{2,}-\n\s*[a-z]{2,}")
 WORD_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
+ELLIPSIS_RE = re.compile(r"\.{3,}|…")
+PARA_SPLIT_RE = re.compile(r"\n\s*\n")
+_RK_HIGH_POW = np.uint64(pow(0x9E3779B97F4A7C15, 11, 1 << 64))
 
 # 固定种子的 128 路确定性无溢出 MinHash 线性变换常数（质数域 Mersenne 2^61 - 1，不受 PYTHONHASHSEED 影响）
 MERSENNE_PRIME = (1 << 61) - 1
@@ -172,8 +182,8 @@ def parse_args():
     p.add_argument(
         "--jaccard-threshold",
         type=float,
-        default=0.70,
-        help="MinHash 近似重复判定的 Jaccard 阈值（默认 0.70）",
+        default=0.75,
+        help="MinHash 近似重复判定的 Jaccard 阈值（默认 0.75）",
     )
     p.add_argument(
         "--include-unlisted",
@@ -394,14 +404,20 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
     n_tokens = max(1, len(tokens))
     bpt = n_bytes / n_tokens
 
-    # 1. 编码损坏与非英语特征
+    # 1. 字符熵与编码异常率（不可见控制字符、替换符比例、非目标语种占比、字符集香农熵）
     repl_cnt = sample_text.count("\ufffd")
     ctrl_cnt = sum(
         1 for ch in sample_text
-        if (ord(ch) < 32 and ch not in ("\n", "\r", "\t")) or (0xE000 <= ord(ch) <= 0xF8FF)
+        if (ord(ch) < 32 and ch not in ("\n", "\r", "\t"))
+        or (0x7F <= ord(ch) <= 0x9F)
+        or (0xE000 <= ord(ch) <= 0xF8FF)
     )
+    bad_char_ratio = (repl_cnt + ctrl_cnt) / n_chars
     non_ascii_chars = sum(1 for ch in sample_text if ord(ch) > 127)
     non_ascii_ratio = non_ascii_chars / n_chars
+    char_cnts = np.fromiter(Counter(sample_text).values(), dtype=np.float64)
+    char_probs = char_cnts / n_chars
+    char_entropy = float(-(char_probs * np.log2(char_probs)).sum())
 
     low_pad = " " + sample_text[:12000].lower().replace("\n", " ") + " "
     stop_hits = sum(low_pad.count(sw) for sw in EN_STOPWORDS)
@@ -414,11 +430,19 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
         and ((non_ascii_ratio > 0.12 and stop_density < 0.025) or (len(sample_text) >= 600 and stop_density < 0.012))
     )
 
-    # 2. 版式乱码与抽取残骸特征 (Gopher / C4 / PDFBox / Web Widget)
+    # 2. 词法与句法结构比例 + 版式乱码特征（平均词长、标点/字母数字比、大写占比、省略号密度、停用词命中率）
     ws_tokens = sample_text.split()
     n_ws = max(1, len(ws_tokens))
     alpha_words = sum(1 for w in ws_tokens if any(c.isalpha() for c in w))
     alpha_word_ratio = alpha_words / n_ws
+    alpha_num_words = [w for w in word_list if w[0].isalnum()]
+    mean_word_len = sum(len(w) for w in alpha_num_words) / max(1, len(alpha_num_words))
+    alnum_chars = sum(ch.isalnum() for ch in sample_text)
+    punct_chars = sum((not ch.isalnum() and not ch.isspace()) for ch in sample_text)
+    punct_alnum_ratio = punct_chars / max(1, alnum_chars)
+    alpha_chars = sum(ch.isalpha() for ch in sample_text)
+    upper_ratio = (sum(ch.isupper() for ch in sample_text) / alpha_chars) if alpha_chars > 0 else 0.0
+    ellipsis_per_1k = (len(ELLIPSIS_RE.findall(sample_text)) * 1000.0) / n_words
 
     non_empty_lines = [ln.strip() for ln in sample_text.splitlines() if ln.strip()]
     n_lines = max(1, len(non_empty_lines))
@@ -432,10 +456,22 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
     has_widget_garbage = any(pat in low_pad for pat in WIDGET_GARBAGE_PATTERNS)
 
     garble_reasons = []
-    if repl_cnt > 0 or ctrl_cnt > 2:
+    if repl_cnt > 0 or ctrl_cnt > 2 or bad_char_ratio > 0.001:
         garble_reasons.append("unicode_mojibake")
+    if len(sample_text) >= 120:
+        if char_entropy < 2.50:
+            garble_reasons.append("low_char_entropy")
+        elif char_entropy > (6.20 if is_code_or_symbolic else 5.75):
+            garble_reasons.append("high_char_entropy")
     if has_widget_garbage:
         garble_reasons.append("web_widget_remnant")
+    if len(ws_tokens) >= 40:
+        if mean_word_len < 2.2 or mean_word_len > (18.0 if is_code_or_symbolic else 13.0):
+            garble_reasons.append("abnormal_word_len")
+        if punct_alnum_ratio > (0.95 if is_code_or_symbolic else 0.35):
+            garble_reasons.append("high_punct_ratio")
+        if alpha_chars >= 100 and upper_ratio > (0.55 if is_code_or_symbolic else 0.35):
+            garble_reasons.append("high_upper_ratio")
     if is_code_or_symbolic:
         if alpha_word_ratio < 0.30 and len(ws_tokens) >= 40:
             garble_reasons.append("low_alpha_ratio")
@@ -446,8 +482,10 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
             garble_reasons.append("fragmented_short_lines")
         if hyphen_per_1k_words > 12.0:
             garble_reasons.append("pdf_hyphen_breaks")
+        if ellipsis_per_1k > 30.0 and len(ws_tokens) >= 40:
+            garble_reasons.append("high_ellipsis_density")
 
-    # 3. 内部重复率（行级重复字符占比 + 5-gram 词级重复占比）
+    # 3. 内部局部重复率（重复行占比 + 重复段落占比 + Top 2~4-gram 字符占比 + 5-gram 重复占比）
     seen_lines = set()
     dup_line_chars = 0
     total_line_chars = 0
@@ -461,7 +499,21 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
                 seen_lines.add(ln)
     dup_line_frac = (dup_line_chars / total_line_chars) if total_line_chars > 0 else 0.0
 
-    alpha_num_words = [w for w in word_list if w[0].isalnum()]
+    paragraphs = [p.strip() for p in PARA_SPLIT_RE.split(sample_text) if p.strip()]
+    seen_paras = set()
+    dup_para_chars = 0
+    total_para_chars = 0
+    for para in paragraphs:
+        p_len = len(para)
+        total_para_chars += p_len
+        if p_len >= 40:
+            if para in seen_paras:
+                dup_para_chars += p_len
+            else:
+                seen_paras.add(para)
+    dup_para_frac = (dup_para_chars / total_para_chars) if total_para_chars > 0 else 0.0
+
+    top2_frac = top3_frac = top4_frac = 0.0
     if len(alpha_num_words) >= 10:
         w_slice = alpha_num_words[:4100]
         if len(_WORD_HASH_CACHE) > 250000:
@@ -470,14 +522,34 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
             if w not in _WORD_HASH_CACHE:
                 _WORD_HASH_CACHE[w] = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), digest_size=8).digest(), "little")
         wh = np.fromiter((_WORD_HASH_CACHE[w] for w in w_slice), dtype=np.uint64, count=len(w_slice))
+        wl = np.fromiter((len(w) for w in w_slice), dtype=np.int32, count=len(w_slice))
+        w_chars_total = max(1, int(wl.sum()))
+        cov = np.zeros(len(w_slice), dtype=bool)
         with np.errstate(over="ignore"):
-            h5 = (
-                (wh[:-4] * _SM_C0)
-                ^ (wh[1:-3] * _SM_C1)
-                ^ (wh[2:-2] * _SM_C2)
-                ^ (wh[3:-1] * _SM_C3)
-                ^ (wh[4:] * _SM_C4)
-            )
+            h2 = (wh[:-1] * _SM_C0) ^ (wh[1:] * _SM_C1)
+            u2, c2 = np.unique(h2, return_counts=True)
+            m2 = int(c2.argmax())
+            if int(c2[m2]) > 1:
+                for p in np.flatnonzero(h2 == u2[m2]):
+                    cov[p:p + 2] = True
+                top2_frac = int(wl[cov].sum()) / w_chars_total
+                cov.fill(False)
+            h3 = h2[:-1] ^ (wh[2:] * _SM_C2)
+            u3, c3 = np.unique(h3, return_counts=True)
+            m3 = int(c3.argmax())
+            if int(c3[m3]) > 1:
+                for p in np.flatnonzero(h3 == u3[m3]):
+                    cov[p:p + 3] = True
+                top3_frac = int(wl[cov].sum()) / w_chars_total
+                cov.fill(False)
+            h4 = h3[:-1] ^ (wh[3:] * _SM_C3)
+            u4, c4 = np.unique(h4, return_counts=True)
+            m4 = int(c4.argmax())
+            if int(c4[m4]) > 1:
+                for p in np.flatnonzero(h4 == u4[m4]):
+                    cov[p:p + 4] = True
+                top4_frac = int(wl[cov].sum()) / w_chars_total
+            h5 = h4[:-1] ^ (wh[4:] * _SM_C4)
             h5 = (h5 ^ (h5 >> np.uint64(30))) * _SM_C1
             h5 = (h5 ^ (h5 >> np.uint64(27))) * _SM_C2
             h5 = (h5 ^ (h5 >> np.uint64(31))) & _MH_P
@@ -486,6 +558,7 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
     else:
         dup_5gram_frac = 0.0
         shingle_hashes = np.array([], dtype=np.uint64)
+    top_ngram_frac = max(top2_frac, top3_frac, top4_frac)
 
     # 128-perm 确定性无溢出 GF(2^61 - 1) MinHash 签名（高低 30/31 位拆分避免 uint64 乘法截断溢出）
     if shingle_hashes.size >= 4:
@@ -517,21 +590,72 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
     norm_flat = " ".join(alpha_num_words[:2048]).encode("utf-8")
     exact_hash = hashlib.blake2b(norm_flat, digest_size=16).hexdigest() if alpha_num_words else ""
 
+    # 4. 跨文档段落与页脚免责/版权套话 64-bit Rabin-Karp 滚动哈希指纹
+    boilerplate_spans = {}
+    edge_paras = [paragraphs[0], paragraphs[-1]] if len(paragraphs) >= 3 else (paragraphs[-1:] if len(paragraphs) == 2 else [])
+    for para in edge_paras:
+        norm_p = " ".join(para.lower().split())
+        if len(norm_p) >= 48:
+            ph = int.from_bytes(hashlib.blake2b(norm_p.encode("utf-8"), digest_size=8).digest(), "little")
+            boilerplate_spans[ph] = norm_p[:96]
+    tail_cand = [w for w in WORD_RE.findall(text[-2048:].lower()) if w[0].isalnum()]
+    total_doc_words = len(alpha_num_words) if len(text) <= 32768 else max(len(alpha_num_words), len(tail_cand))
+    tail_quota = min(48, total_doc_words // 3)
+    tail_words = tail_cand[-tail_quota:] if tail_quota >= 12 else []
+    if len(tail_words) >= 12:
+        for w in set(tail_words):
+            if w not in _WORD_HASH_CACHE:
+                _WORD_HASH_CACHE[w] = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), digest_size=8).digest(), "little")
+        tw = [np.uint64(_WORD_HASH_CACHE[w]) for w in tail_words]
+        with np.errstate(over="ignore"):
+            rh = np.uint64(0)
+            for k in range(12):
+                rh = rh * _SM_C0 + tw[k]
+            boilerplate_spans.setdefault(int(rh), " ".join(tail_words[:12]))
+            for i in range(len(tw) - 12):
+                rh = (rh - tw[i] * _RK_HIGH_POW) * _SM_C0 + tw[i + 12]
+                boilerplate_spans.setdefault(int(rh), " ".join(tail_words[i + 1:i + 13]))
+
+    t2_lim, t3_lim, t4_lim = (0.35, 0.32, 0.30) if is_code_or_symbolic else (0.20, 0.18, 0.16)
+    is_high_rep = (
+        dup_5gram_frac > 0.25
+        or dup_line_frac > 0.30
+        or dup_para_frac > 0.30
+        or (len(alpha_num_words) >= 40 and (top2_frac > t2_lim or top3_frac > t3_lim or top4_frac > t4_lim))
+    )
+    quality_score = (
+        min(bpt, 5.5) * 0.25
+        + (1.0 - min(1.0, max(dup_5gram_frac, dup_line_frac, dup_para_frac, top_ngram_frac))) * 0.35
+        + (0.0 if garble_reasons else 0.25)
+        + min(math.log2(max(2, len(text))) / 15.0, 1.0) * 0.15
+    )
+
     return {
         "bpt": bpt,
         "n_tokens": len(tokens),
         "n_chars": len(text),
+        "char_entropy": char_entropy,
+        "bad_char_ratio": bad_char_ratio,
         "non_ascii_ratio": non_ascii_ratio,
+        "stop_density": stop_density,
         "is_non_english": is_non_english,
         "repl_or_ctrl": repl_cnt + ctrl_cnt,
         "alpha_word_ratio": alpha_word_ratio,
+        "mean_word_len": mean_word_len,
+        "punct_alnum_ratio": punct_alnum_ratio,
+        "upper_ratio": upper_ratio,
+        "ellipsis_per_1k": ellipsis_per_1k,
         "short_line_ratio": short_line_ratio,
         "hyphen_per_1k": hyphen_per_1k_words,
         "is_garbled": bool(garble_reasons),
         "garble_reasons": garble_reasons,
         "dup_line_frac": dup_line_frac,
+        "dup_para_frac": dup_para_frac,
+        "top_ngram_frac": top_ngram_frac,
         "dup_5gram_frac": dup_5gram_frac,
-        "is_high_rep": (dup_5gram_frac > 0.25 or dup_line_frac > 0.30),
+        "is_high_rep": is_high_rep,
+        "quality_score": quality_score,
+        "boilerplate_spans": boilerplate_spans,
         "exact_hash": exact_hash,
         "minhash_sig": minhash_sig,
         "shingle_hashes": shingle_hashes,
@@ -579,6 +703,9 @@ def compute_minhash_lsh_overlaps(doc_records, jaccard_threshold):
     intra_dup_doc_ids = defaultdict(set)
     cross_overlap_doc_ids = defaultdict(set)
     sample_cross_hits = []
+    n_docs = len(doc_records)
+    intra_parent = list(range(n_docs))
+    global_parent = list(range(n_docs))
 
     for a, b in sorted(candidate_pairs):
         ra, rb = doc_records[a], doc_records[b]
@@ -598,14 +725,60 @@ def compute_minhash_lsh_overlaps(doc_records, jaccard_threshold):
         if jac < jaccard_threshold:
             continue
 
+        ga, gb = a, b
+        while global_parent[ga] != ga:
+            global_parent[ga] = global_parent[global_parent[ga]]
+            ga = global_parent[ga]
+        while global_parent[gb] != gb:
+            global_parent[gb] = global_parent[global_parent[gb]]
+            gb = global_parent[gb]
+        if ga != gb:
+            global_parent[gb] = ga
+
         ds_a, ds_b = ra["ds_name"], rb["ds_name"]
         if ds_a == ds_b:
-            intra_dup_doc_ids[ds_a].add(b)
+            ia, ib = a, b
+            while intra_parent[ia] != ia:
+                intra_parent[ia] = intra_parent[intra_parent[ia]]
+                ia = intra_parent[ia]
+            while intra_parent[ib] != ib:
+                intra_parent[ib] = intra_parent[intra_parent[ib]]
+                ib = intra_parent[ib]
+            if ia != ib:
+                intra_parent[ib] = ia
         else:
             cross_overlap_doc_ids[(ds_a, ds_b)].add(a)
             cross_overlap_doc_ids[(ds_b, ds_a)].add(b)
             if len(sample_cross_hits) < 20:
                 sample_cross_hits.append((jac, ds_a, ra["snippet"], ds_b, rb["snippet"]))
+
+    # 按连通分量聚成近似重复簇，每个簇仅保留 quality_score 最高的一篇，其余计为待淘汰重复样本
+    intra_clusters = defaultdict(list)
+    global_clusters = defaultdict(list)
+    for i in range(n_docs):
+        ri = i
+        while intra_parent[ri] != ri:
+            intra_parent[ri] = intra_parent[intra_parent[ri]]
+            ri = intra_parent[ri]
+        intra_clusters[ri].append(i)
+        gi = i
+        while global_parent[gi] != gi:
+            global_parent[gi] = global_parent[global_parent[gi]]
+            gi = global_parent[gi]
+        global_clusters[gi].append(i)
+
+    for comp in intra_clusters.values():
+        if len(comp) > 1:
+            keep_i = max(comp, key=lambda idx: (doc_records[idx]["quality_score"], doc_records[idx]["n_chars"], -idx))
+            ds_key = doc_records[keep_i]["ds_name"]
+            for idx in comp:
+                if idx != keep_i:
+                    intra_dup_doc_ids[ds_key].add(idx)
+
+    for comp in global_clusters.values():
+        keep_i = max(comp, key=lambda idx: (doc_records[idx]["quality_score"], doc_records[idx]["n_chars"], -idx))
+        for idx in comp:
+            doc_records[idx]["is_cluster_drop"] = (idx != keep_i)
 
     sample_cross_hits.sort(key=lambda x: -x[0])
     return intra_dup_doc_ids, cross_overlap_doc_ids, sample_cross_hits
@@ -876,13 +1049,39 @@ def main():
         if n_tr > 0:
             bpts = np.asarray([r["bpt"] for r in analyzed_train], dtype=np.float64)
             bpt_p10, bpt_p50 = float(np.percentile(bpts, 10)), float(np.percentile(bpts, 50))
+            entropy_p50 = float(np.median([r["char_entropy"] for r in analyzed_train]))
+            mean_wlen = float(np.mean([r["mean_word_len"] for r in analyzed_train]))
+            stop_mean = float(np.mean([r["stop_density"] for r in analyzed_train]))
             non_en_rate = sum(1 for r in analyzed_train if r["is_non_english"]) / n_tr
-            mojibake_rate = sum(1 for r in analyzed_train if r["repl_or_ctrl"] > 0) / n_tr
+            mojibake_rate = sum(1 for r in analyzed_train if "unicode_mojibake" in r["garble_reasons"]) / n_tr
             garble_rate = sum(1 for r in analyzed_train if r["is_garbled"]) / n_tr
             dup5_mean = float(np.mean([r["dup_5gram_frac"] for r in analyzed_train]))
+            dup_para_mean = float(np.mean([r["dup_para_frac"] for r in analyzed_train]))
+            top_ngram_mean = float(np.mean([r["top_ngram_frac"] for r in analyzed_train]))
             high_rep_rate = sum(1 for r in analyzed_train if r["is_high_rep"]) / n_tr
+
+            span_doc_freq = Counter()
+            span_preview = {}
+            for r in analyzed_train:
+                for h_key, prev_txt in r["boilerplate_spans"].items():
+                    span_doc_freq[h_key] += 1
+                    span_preview.setdefault(h_key, prev_txt)
+            bp_min_docs = max(5, math.ceil(0.05 * n_tr))
+            hot_spans = {h_key for h_key, cnt in span_doc_freq.items() if cnt >= bp_min_docs}
+            if hot_spans:
+                boilerplate_rate = sum(
+                    1 for r in analyzed_train if any(h_key in hot_spans for h_key in r["boilerplate_spans"])
+                ) / n_tr
+                top_h = max(hot_spans, key=lambda h_key: span_doc_freq[h_key])
+                top_boilerplate = f"{span_preview[top_h]} (命中 {span_doc_freq[top_h]}/{n_tr} 篇)"
+            else:
+                boilerplate_rate = 0.0
+                top_boilerplate = ""
         else:
-            bpt_p10 = bpt_p50 = non_en_rate = mojibake_rate = garble_rate = dup5_mean = high_rep_rate = 0.0
+            bpt_p10 = bpt_p50 = entropy_p50 = mean_wlen = stop_mean = 0.0
+            non_en_rate = mojibake_rate = garble_rate = dup5_mean = dup_para_mean = top_ngram_mean = 0.0
+            high_rep_rate = boilerplate_rate = 0.0
+            top_boilerplate = ""
 
         ds_summaries[ds_name] = {
             "weight_pct": norm_w_pct,
@@ -893,13 +1092,21 @@ def main():
             "n_val": len(val_docs),
             "bpt_p10": bpt_p10,
             "bpt_p50": bpt_p50,
+            "entropy_p50": entropy_p50,
+            "mean_word_len": mean_wlen,
+            "stop_density_mean": stop_mean,
             "non_en_rate": non_en_rate,
             "mojibake_rate": mojibake_rate,
             "garble_rate": garble_rate,
             "dup5_mean": dup5_mean,
+            "dup_para_mean": dup_para_mean,
+            "top_ngram_mean": top_ngram_mean,
             "high_rep_rate": high_rep_rate,
+            "boilerplate_rate": boilerplate_rate,
+            "top_boilerplate": top_boilerplate,
             "val_leak_rate": val_leak_rate,
             "intra_dup_rate": 0.0,
+            "global_cluster_drop_rate": 0.0,
             "top_cross_ds": "-",
             "top_cross_rate": 0.0,
             "status": "PASS",
@@ -908,8 +1115,8 @@ def main():
         print(
             f"[SCAN {idx:02d}/{len(target_names):02d}] {ds_name:<38} -> "
             f"train={n_tr:3d} (留存 {tr_io['keep_rate'] * 100:5.1f}%), val={len(val_docs):2d}, "
-            f"B/tok={bpt_p50:4.2f}, 乱码={garble_rate * 100:4.1f}%, 内重={dup5_mean * 100:4.1f}% "
-            f"({time.perf_counter() - t0:.1f}s)",
+            f"B/tok={bpt_p50:4.2f}, H={entropy_p50:4.2f}, 乱码={garble_rate * 100:4.1f}%, "
+            f"内重={dup5_mean * 100:4.1f}%, 套话={boilerplate_rate * 100:4.1f}% ({time.perf_counter() - t0:.1f}s)",
             flush=True,
         )
 
@@ -924,6 +1131,9 @@ def main():
     for ds_name, summary in ds_summaries.items():
         n_tr = max(1, summary["n_train"])
         summary["intra_dup_rate"] = len(intra_dups.get(ds_name, set())) / n_tr
+        summary["global_cluster_drop_rate"] = (
+            sum(1 for r in per_ds_train_docs.get(ds_name, []) if r.get("is_cluster_drop")) / n_tr
+        )
         best_other = "-"
         best_rate = 0.0
         for (src_a, src_b), matched_ids in cross_overlaps.items():
@@ -1040,28 +1250,40 @@ def main():
             escalate(lv)
             garb_ex = next((r for r in docs if r["is_garbled"]), docs[0])
             issues.append((
-                lv, ds_name, "版式乱码、PDF 断行碎屑或网页交互残骸比例偏高",
-                f"版式异常率={s['garble_rate'] * 100:.1f}%, 编码乱码率={s['mojibake_rate'] * 100:.1f}% (原因={garb_ex['garble_reasons']}) | 示例({garb_ex['shard']}): {garb_ex['snippet']}",
-                "增加 Gopher 字母词占比 (>=0.65)、跨行连字符修复与无标点碎行/网页控件黑名单过滤，或换用 Grobid/LaTeX 结构化源",
+                lv, ds_name, "字符熵、词法句法比例或版式乱码异常偏高",
+                f"异常率={s['garble_rate'] * 100:.1f}%, 编码异常率={s['mojibake_rate'] * 100:.1f}%, 字符熵P50={s['entropy_p50']:.2f} "
+                f"(原因={garb_ex['garble_reasons']}) | 示例({garb_ex['shard']}): {garb_ex['snippet']}",
+                "按字符熵 [2.5, 5.75]、词长 [2.2, 13]、标点比 <=0.35、大写比 <=0.35、省略号密度 <=30/千词 做离线清洗",
             ))
 
         if s["high_rep_rate"] >= 0.10 or s["dup5_mean"] >= 0.18:
             lv = "FAIL" if s["high_rep_rate"] >= 0.25 else "WARN"
             escalate(lv)
-            rep_ex = max(docs, key=lambda r: r["dup_5gram_frac"])
+            rep_ex = max(docs, key=lambda r: max(r["dup_5gram_frac"], r["dup_para_frac"], r["top_ngram_frac"]))
             issues.append((
-                lv, ds_name, "文档内部复读率偏高（易在长程训练中诱发注意力坍缩与梯度尖峰）",
-                f"平均 5-gram 内重率={s['dup5_mean'] * 100:.1f}%, 高复读文档占比={s['high_rep_rate'] * 100:.1f}% | 最高内重样本({rep_ex['dup_5gram_frac'] * 100:.1f}%, {rep_ex['shard']}): {rep_ex['snippet']}",
-                "离线过滤剔除 5-gram 内重率 > 25% 或重复行字符占比 > 30% 的模板/死循环文档",
+                lv, ds_name, "文档内部局部复读率偏高（段落复读或 Top 2~5-gram 死循环）",
+                f"5-gram内重={s['dup5_mean'] * 100:.1f}%, 段落内重={s['dup_para_mean'] * 100:.1f}%, Top2~4g={s['top_ngram_mean'] * 100:.1f}%, "
+                f"高复读占比={s['high_rep_rate'] * 100:.1f}% | 样本({rep_ex['shard']}): {rep_ex['snippet']}",
+                "离线过滤剔除 Top 2/3/4-gram 字符占比超 20%/18%/16%、段落/行内重超 30% 或 5-gram 内重超 25% 的文档",
             ))
 
         if s["intra_dup_rate"] >= 0.05:
             lv = "FAIL" if s["intra_dup_rate"] >= 0.15 else "WARN"
             escalate(lv)
             issues.append((
-                lv, ds_name, "数据集内部存在重复/近似重复文档",
-                f"库内 MinHash 近似重复率={s['intra_dup_rate'] * 100:.1f}% (Jaccard >= {args.jaccard_threshold:.2f})",
-                "在离线下载脚本中按精确哈希或 MinHash 对文档做库内去重",
+                lv, ds_name, "数据集内部存在近似重复簇冗余文档（MinHash+LSH 簇内按最高质量分择优后待剔除）",
+                f"库内近似重复簇冗余淘汰率={s['intra_dup_rate'] * 100:.1f}% (Jaccard >= {args.jaccard_threshold:.2f})",
+                "在离线下载脚本中执行 MinHash+LSH 连通分量建簇，每簇仅保留 quality_score 最高的一篇",
+            ))
+
+        bp_warn = 0.30 if s["is_code_sym"] else 0.12
+        if s["boilerplate_rate"] >= bp_warn:
+            lv = "FAIL" if s["boilerplate_rate"] >= (0.60 if s["is_code_sym"] else 0.35) else "WARN"
+            escalate(lv)
+            issues.append((
+                lv, ds_name, "检出跨文档高频重复段落或页脚免责声明/版权模板套话",
+                f"约 {s['boilerplate_rate'] * 100:.1f}% 的文档命中跨篇重复首尾套话 | 最高频模板: {s['top_boilerplate']}",
+                "在 text_dataset.py (_extract_record_text) 或 download_dataset.py 中用滚动哈希或正则剥离上述首尾固定套话",
             ))
 
         if s["top_cross_rate"] >= 0.03:
@@ -1069,7 +1291,8 @@ def main():
             escalate(lv)
             issues.append((
                 lv, ds_name, f"与数据集 {s['top_cross_ds']} 存在跨库内容重叠",
-                f"本集约 {s['top_cross_rate'] * 100:.1f}% 的抽样文档与 {s['top_cross_ds']} 近似重复 (Jaccard >= {args.jaccard_threshold:.2f})",
+                f"本集约 {s['top_cross_rate'] * 100:.1f}% 的抽样文档与 {s['top_cross_ds']} 近似重复 "
+                f"(Jaccard >= {args.jaccard_threshold:.2f}，全局簇按最高质量分择优后本集总待淘汰率={s['global_cluster_drop_rate'] * 100:.1f}%)",
                 "按解析质量保留单一权威源，或在次要源中通过 id/domain/MinHash 剔除重叠子集",
             ))
 
