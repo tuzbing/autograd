@@ -11,16 +11,16 @@ os.chdir("/content/drive/MyDrive/colab_workspace/autograd")
 
 # ==================== 两版对比实验只需改这两行 ====================
 # EXP_NAME = "v1_base21"            # 跑第二版时改为 "v2_expanded"
-EXP_NAME = "v3_base37"            # 第三版新基座：37集datasets2 + 65k词表 + Stage1优化
+EXP_NAME = "v4_qknorm_probe"      # 第四版2000步稳定性验证：移除freeze_m + QK-Norm + attn_bias=False + gnorm探针
 TRAIN_DATA_DIR = "/content/drive/MyDrive/colab_workspace/datasets2"
 # ================================================================
 FIXED_VAL_DATA_DIR = "/content/drive/MyDrive/colab_workspace/datasets2"
 
-TOTAL_STEPS = 20000               # 20,000 步 × 65,536 = 1.31B tokens（单张 L4 约 25 小时）
+TOTAL_STEPS = 2000                # 2,000 步短程稳定性验证（0..1000 warmup + 1000..2000 峰值恒定LR压力测试）
 TOTAL_BATCH_SIZE = 65536
 WARMUP_STEPS = 1000
-WARMDOWN_RATIO = 0.20             # 前 16,000 步恒定学习率拟合 Scaling Law，后 4,000 步退火对比落点
-STABLE_END_STEP = int(TOTAL_STEPS * (1.0 - WARMDOWN_RATIO))  # step 16,000（未退火主干保存点）
+WARMDOWN_RATIO = 0.0              # 短程验证保持 step 1000..2000 满峰值 lrm=1.0，与 v3_base37 前2000步严格同频对比
+STABLE_END_STEP = int(TOTAL_STEPS * (1.0 - WARMDOWN_RATIO))
 
 ckpt_dir = f"../checkpoint/gpt2_d18_{EXP_NAME}"
 os.makedirs(ckpt_dir, exist_ok=True)
@@ -98,6 +98,8 @@ cmd = [
     "--final-lr-frac", "0.0",
     "--max-norm", "1.0",
     "--z-loss", "1e-4",
+    "--attn-bias", "0",
+    "--qk-norm", "1",
     "--eval-every", "500",
     "--eval-tokens", "524288",
     "--num-iterations", str(TOTAL_STEPS),
@@ -110,7 +112,7 @@ if ckpts:
     print(f"[RESUME] 从最新断点恢复 {EXP_NAME}: {latest_ckpt}", flush=True)
     cmd += ["--model-in", latest_ckpt, "--load-optimizer", "1"]
 else:
-    print(f"[START] 启动消融验证实验 {EXP_NAME}（共 {TOTAL_STEPS} 步 = 1.31B tokens）...", flush=True)
+    print(f"[START] 启动消融验证实验 {EXP_NAME}（共 {TOTAL_STEPS} 步 = {TOTAL_STEPS * TOTAL_BATCH_SIZE / 1e9:.3f}B tokens）...", flush=True)
 
 last_val_line = f"Step {val_records[-1][0]:05d} | Validation bpb: {val_records[-1][1]:.6f}" if val_records else "尚无验证记录"
 last_ckpt_line = ckpts[-1] if ckpts else "尚无已保存断点"

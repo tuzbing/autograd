@@ -1950,6 +1950,183 @@ __global__ __launch_bounds__(256, 2) void rope_qk_inplace_kernel(
     k[k_base + half_D + j] = fmaf(-k0, s, k1 * c);
 }
 
+__global__ __launch_bounds__(256, 4) void qk_rmsnorm_kernel(
+    void* __restrict__ q_or_dq,
+    void* __restrict__ k_or_dk,
+    const void* __restrict__ q_hat,
+    const void* __restrict__ k_hat,
+    float* __restrict__ r_buf,
+    uint32_t B, uint32_t H, uint32_t T, uint32_t D, uint32_t eps_bits, uint32_t flags
+) {
+    const uint32_t M   = B * H * T;
+    const uint32_t idx = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (D == 0u || H == 0u || T == 0u || idx >= M) return;
+
+    const uint32_t lane = threadIdx.x & 31u;
+    const bool is_k     = (blockIdx.y != 0u);
+    const uint32_t dt   = flags & 3u;
+    constexpr float kGain      = 1.25f;
+    constexpr float kInvGainSq = 0.64f;
+
+    if ((flags & 4u) == 0u) {
+        void* base = is_k ? k_or_dk : q_or_dq;
+        const size_t off = size_t(idx) * D;
+        const float eps  = __uint_as_float(eps_bits);
+        if (D == 64u) {
+            const uint32_t d = lane << 1;
+            float v0 = 0.0f, v1 = 0.0f;
+            if (dt == 1u) {
+                uint16_t* p = static_cast<uint16_t*>(base) + off + d;
+                if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+                    const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
+                    v0 = bf16_to_float(uint16_t(u & 0xffffu));
+                    v1 = bf16_to_float(uint16_t(u >> 16));
+                } else {
+                    v0 = bf16_to_float(p[0]); v1 = bf16_to_float(p[1]);
+                }
+            } else if (dt == 2u) {
+                __half* p = static_cast<__half*>(base) + off + d;
+                if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+                    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(p));
+                    v0 = f2.x; v1 = f2.y;
+                } else {
+                    v0 = __half2float(p[0]); v1 = __half2float(p[1]);
+                }
+            } else {
+                float* p = static_cast<float*>(base) + off + d;
+                if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
+                    const float2 f2 = *reinterpret_cast<const float2*>(p);
+                    v0 = f2.x; v1 = f2.y;
+                } else {
+                    v0 = p[0]; v1 = p[1];
+                }
+            }
+            float ss = fmaf(v0, v0, v1 * v1);
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+            const float r  = kGain * rsqrtf(fmaf(ss, 1.0f / 64.0f, eps));
+            const float o0 = v0 * r, o1 = v1 * r;
+            if (dt == 1u) {
+                uint16_t* p = static_cast<uint16_t*>(base) + off + d;
+                if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) *reinterpret_cast<uint32_t*>(p) = pack_bf16x2(o0, o1);
+                else { p[0] = float_to_bf16_rne(o0); p[1] = float_to_bf16_rne(o1); }
+            } else if (dt == 2u) {
+                __half* p = static_cast<__half*>(base) + off + d;
+                if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) *reinterpret_cast<__half2*>(p) = __floats2half2_rn(o0, o1);
+                else { p[0] = __float2half_rn(o0); p[1] = __float2half_rn(o1); }
+            } else {
+                float* p = static_cast<float*>(base) + off + d;
+                if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) *reinterpret_cast<float2*>(p) = make_float2(o0, o1);
+                else { p[0] = o0; p[1] = o1; }
+            }
+            if (r_buf != nullptr && lane == 0u) r_buf[size_t(is_k ? M : 0u) + idx] = r;
+            return;
+        }
+        float ss = 0.0f;
+        for (uint32_t d = lane; d < D; d += 32u) {
+            float v = 0.0f;
+            if (dt == 1u) v = bf16_to_float(static_cast<const uint16_t*>(base)[off + d]);
+            else if (dt == 2u) v = __half2float(static_cast<const __half*>(base)[off + d]);
+            else v = static_cast<const float*>(base)[off + d];
+            ss = fmaf(v, v, ss);
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+        const float r = kGain * rsqrtf(ss / float(D) + eps);
+        for (uint32_t d = lane; d < D; d += 32u) {
+            if (dt == 1u) {
+                uint16_t* p = static_cast<uint16_t*>(base) + off + d;
+                *p = float_to_bf16_rne(bf16_to_float(*p) * r);
+            } else if (dt == 2u) {
+                __half* p = static_cast<__half*>(base) + off + d;
+                *p = __float2half_rn(__half2float(*p) * r);
+            } else {
+                static_cast<float*>(base)[off + d] *= r;
+            }
+        }
+        if (r_buf != nullptr && lane == 0u) r_buf[size_t(is_k ? M : 0u) + idx] = r;
+        return;
+    }
+
+    const uint32_t h     = idx % H;
+    const uint32_t bt    = idx / H;
+    const uint32_t t     = bt % T;
+    const uint32_t b     = bt / T;
+    const size_t idx_bht = (size_t(b) * H + h) * T + t;
+    void* d_base         = is_k ? k_or_dk : q_or_dq;
+    const void* u_base   = is_k ? k_hat   : q_hat;
+    const size_t d_off   = size_t(idx) * D;
+    const size_t u_off   = idx_bht * D;
+    const float r        = __ldg(&r_buf[size_t(is_k ? M : 0u) + idx_bht]);
+
+    if (D == 64u) {
+        const uint32_t d = lane << 1;
+        float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+        if (dt == 1u) {
+            const uint16_t* gp = static_cast<const uint16_t*>(d_base) + d_off + d;
+            const uint16_t* up = static_cast<const uint16_t*>(u_base) + u_off + d;
+            if ((reinterpret_cast<uintptr_t>(gp) & 3u) == 0u) {
+                const uint32_t gu = __ldg(reinterpret_cast<const uint32_t*>(gp));
+                g0 = bf16_to_float(uint16_t(gu & 0xffffu)); g1 = bf16_to_float(uint16_t(gu >> 16));
+            } else {
+                g0 = bf16_to_float(__ldg(&gp[0])); g1 = bf16_to_float(__ldg(&gp[1]));
+            }
+            if ((reinterpret_cast<uintptr_t>(up) & 3u) == 0u) {
+                const uint32_t uu = __ldg(reinterpret_cast<const uint32_t*>(up));
+                u0 = bf16_to_float(uint16_t(uu & 0xffffu)); u1 = bf16_to_float(uint16_t(uu >> 16));
+            } else {
+                u0 = bf16_to_float(__ldg(&up[0])); u1 = bf16_to_float(__ldg(&up[1]));
+            }
+        } else {
+            const float* gp = static_cast<const float*>(d_base) + d_off + d;
+            const float* up = static_cast<const float*>(u_base) + u_off + d;
+            if ((reinterpret_cast<uintptr_t>(gp) & 7u) == 0u) {
+                const float2 gf = __ldg(reinterpret_cast<const float2*>(gp)); g0 = gf.x; g1 = gf.y;
+            } else { g0 = __ldg(&gp[0]); g1 = __ldg(&gp[1]); }
+            if ((reinterpret_cast<uintptr_t>(up) & 7u) == 0u) {
+                const float2 uf = __ldg(reinterpret_cast<const float2*>(up)); u0 = uf.x; u1 = uf.y;
+            } else { u0 = __ldg(&up[0]); u1 = __ldg(&up[1]); }
+        }
+        float dot = fmaf(g0, u0, g1 * u1);
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
+        const float c  = dot * (kInvGainSq * (1.0f / 64.0f));
+        const float o0 = r * fmaf(-u0, c, g0);
+        const float o1 = r * fmaf(-u1, c, g1);
+        if (dt == 1u) {
+            uint16_t* gp = static_cast<uint16_t*>(d_base) + d_off + d;
+            if ((reinterpret_cast<uintptr_t>(gp) & 3u) == 0u) *reinterpret_cast<uint32_t*>(gp) = pack_bf16x2(o0, o1);
+            else { gp[0] = float_to_bf16_rne(o0); gp[1] = float_to_bf16_rne(o1); }
+        } else {
+            float* gp = static_cast<float*>(d_base) + d_off + d;
+            if ((reinterpret_cast<uintptr_t>(gp) & 7u) == 0u) *reinterpret_cast<float2*>(gp) = make_float2(o0, o1);
+            else { gp[0] = o0; gp[1] = o1; }
+        }
+        return;
+    }
+
+    float dot = 0.0f;
+    for (uint32_t d = lane; d < D; d += 32u) {
+        const float gv = (dt == 1u) ? bf16_to_float(__ldg(&static_cast<const uint16_t*>(d_base)[d_off + d])) : __ldg(&static_cast<const float*>(d_base)[d_off + d]);
+        const float uv = (dt == 1u) ? bf16_to_float(__ldg(&static_cast<const uint16_t*>(u_base)[u_off + d])) : __ldg(&static_cast<const float*>(u_base)[u_off + d]);
+        dot = fmaf(gv, uv, dot);
+    }
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
+    const float c = dot * (kInvGainSq / float(D));
+    for (uint32_t d = lane; d < D; d += 32u) {
+        if (dt == 1u) {
+            uint16_t* gp = static_cast<uint16_t*>(d_base) + d_off + d;
+            const float uv = bf16_to_float(__ldg(&static_cast<const uint16_t*>(u_base)[u_off + d]));
+            *gp = float_to_bf16_rne(r * fmaf(-uv, c, bf16_to_float(*gp)));
+        } else {
+            float* gp = static_cast<float*>(d_base) + d_off + d;
+            const float uv = __ldg(&static_cast<const float*>(u_base)[u_off + d]);
+            *gp = r * fmaf(-uv, c, *gp);
+        }
+    }
+}
+
 __device__ __forceinline__ float4 fa_load_f4(const float* p) {
     if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
         return *reinterpret_cast<const float4*>(p);

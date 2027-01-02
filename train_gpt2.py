@@ -185,6 +185,8 @@ def parse_args():
     p.add_argument("--head-dim", type=int, default=64)
     p.add_argument("--max-seq-len", type=int, default=1024)
     p.add_argument("--window-pattern", type=str, default="L")
+    p.add_argument("--attn-bias", type=int, choices=[0, 1], default=0)
+    p.add_argument("--qk-norm", type=int, choices=[0, 1], default=1)
 
     # Hardware & memory efficiency options
     p.add_argument("--use-gemm", choices=["fp32", "fp16", "fp8"], default="fp32")
@@ -261,6 +263,92 @@ def approximate_allocated_bytes(runtime, model, optimizer, input_ids, labels):
                 add_storage(item[4])
     return sum(storages.values())
 
+def build_gnorm_probe(runtime, backend, model):
+    n_layer = len(model.blocks)
+    raw_groups = [
+        [model.tok_emb.weight],
+        [model.lm_head.weight, model.final_norm_weight] if model.lm_head.weight is not model.tok_emb.weight else [model.final_norm_weight],
+    ]
+    for blk in model.blocks:
+        raw_groups.append([blk.attn.q_proj.weight, getattr(blk.attn.q_proj, "bias", None), blk.attn.k_proj.weight, getattr(blk.attn.k_proj, "bias", None)])
+        raw_groups.append([blk.attn.v_proj.weight, getattr(blk.attn.v_proj, "bias", None), blk.attn.proj.weight, getattr(blk.attn.proj, "bias", None)])
+        raw_groups.append([blk.mlp.fc1.weight, blk.mlp.fc2.weight])
+
+    clean_groups = []
+    seen = set()
+    for grp in raw_groups:
+        items = []
+        for p in grp:
+            if p is not None and p.grad is not None and p.grad.storage is not None and id(p) not in seen and int(p.numel) > 0:
+                seen.add(id(p))
+                items.append((p.grad.storage, int(p.numel)))
+        clean_groups.append(items)
+
+    cuda_jobs = None
+    partial_buf = None
+    group_slices = []
+    if runtime.allocator.device == "cuda":
+        spans = []
+        cur = 0
+        for items in clean_groups:
+            g_start = cur
+            merged = []
+            for gs, n in sorted(items, key=lambda x: (x[0].ptr.buffer_id, np.dtype(x[0].dtype).str, x[0].ptr.offset)):
+                dt = np.dtype(gs.dtype)
+                if merged and merged[-1][0] == gs.ptr.buffer_id and merged[-1][1] == dt and gs.ptr.offset == merged[-1][2] + merged[-1][4] * dt.itemsize:
+                    merged[-1][4] += n
+                else:
+                    merged.append([gs.ptr.buffer_id, dt, gs.ptr.offset, gs, n])
+            for _, dt, _, gs, n in merged:
+                nb = max(1, min(64, (n + 1023) // 1024))
+                spans.append((runtime.allocator.view(gs, 0, (n,), dt), n, cur, nb))
+                cur += nb
+            group_slices.append((g_start, cur))
+        if cur > 0:
+            partial_buf = runtime.allocator.empty((cur,), np.float32)
+            cuda_jobs = tuple((gv, n, runtime.allocator.view(partial_buf, off * 4, (nb,), np.float32)) for gv, n, off, nb in spans)
+
+    def probe():
+        if cuda_jobs is not None:
+            backend.begin_pass()
+            for gv, n, pv in cuda_jobs:
+                backend.grad_norm_sq(gv, pv, n)
+            raw = backend.ctx.copy_bytes_to_host(partial_buf.ptr.buffer_id, partial_buf.ptr.offset, partial_buf.nbytes)
+            part = np.frombuffer(raw, dtype=np.float32)
+            sq = [float(np.sum(part[s:e], dtype=np.float64)) if e > s else 0.0 for s, e in group_slices]
+        else:
+            sq = []
+            for items in clean_groups:
+                acc = 0.0
+                for gs, _ in items:
+                    t = Tensor(gs.shape, gs.dtype, device=gs.device, requires_grad=False)
+                    t.storage = gs
+                    arr = np.asarray(backend.numpy_view(t) if gs.device == "mps" else backend.copy_to_host(t), dtype=np.float32).reshape(-1)
+                    acc += float(np.dot(arr, arr))
+                sq.append(acc)
+        emb_sq, head_sq = sq[0], sq[1]
+        qk_sq = sum(sq[2 + 3 * i] for i in range(n_layer))
+        vo_sq = sum(sq[3 + 3 * i] for i in range(n_layer))
+        mlp_sq = sum(sq[4 + 3 * i] for i in range(n_layer))
+        blk_sq = [sq[2 + 3 * i] + sq[3 + 3 * i] + sq[4 + 3 * i] for i in range(n_layer)]
+        t1, t2 = max(1, n_layer // 3), max(1, (2 * n_layer) // 3)
+        max_i = int(np.argmax(blk_sq)) if blk_sq else 0
+        return {
+            "qk": math.sqrt(max(0.0, qk_sq)),
+            "vo": math.sqrt(max(0.0, vo_sq)),
+            "mlp": math.sqrt(max(0.0, mlp_sq)),
+            "emb": math.sqrt(max(0.0, emb_sq)),
+            "head": math.sqrt(max(0.0, head_sq)),
+            "early": math.sqrt(max(0.0, sum(blk_sq[:t1]))),
+            "mid": math.sqrt(max(0.0, sum(blk_sq[t1:t2]))),
+            "late": math.sqrt(max(0.0, sum(blk_sq[t2:]))),
+            "max_layer": max_i,
+            "max_layer_norm": math.sqrt(max(0.0, blk_sq[max_i])) if blk_sq else 0.0,
+            "spans": (0, t1 - 1, t1, t2 - 1, t2, max(0, n_layer - 1)),
+        }
+
+    return probe
+
 
 def main():
     args = parse_args()
@@ -299,6 +387,12 @@ def main():
             f"(consider depth divisible by 3, e.g. 12, 15, 18, for optimal FP16 GEMM alignment)"
         )
 
+    use_attn_bias = bool(args.attn_bias)
+    use_qk_norm = bool(args.qk_norm)
+    if use_qk_norm and device != "cuda":
+        print(f"WARNING: --qk-norm=1 is currently only supported on CUDA (got device={device!r}); falling back to qk_norm=0")
+        use_qk_norm = False
+
     model_config = {
         "sequence_len": args.max_seq_len,
         "vocab_size": vocab_size,
@@ -308,6 +402,10 @@ def main():
         "n_embd": model_dim,
         "window_pattern": args.window_pattern,
     }
+    if not use_attn_bias:
+        model_config["attn_bias"] = False
+    if use_qk_norm:
+        model_config["qk_norm"] = True
     print("Model config:\n" + json.dumps(model_config, indent=2))
 
     B = args.device_batch_size
@@ -331,6 +429,8 @@ def main():
         np.float32,
         device,
         z_loss=args.z_loss,
+        attn_bias=use_attn_bias,
+        qk_norm=use_qk_norm,
     )
     param_grad_dtype = {"fp32": np.float32, "bf16": "bf16"}[args.grad_dtype]
     for param in model.parameters():
@@ -414,6 +514,7 @@ def main():
         param_config=param_config,
     )
     clip_grad_norm = optimizer.build_grad_clip() if args.max_norm > 0 else None
+    gnorm_probe = build_gnorm_probe(runtime, backend, model)
 
     resume_state = None
     if args.model_in and args.load_optimizer:
@@ -513,8 +614,6 @@ def main():
     step = start_step
     base_prog = None
     smooth_train_loss = 0.0
-    smooth_gnorm = 0.0
-    gnorm_steps = 0
     total_training_time = 0.0
     val_bpb = None
     min_val_bpb = float("inf")
@@ -561,24 +660,16 @@ def main():
 
             clip_coef = 1.0
             grad_norm = 0.0
-            freeze_m = False
             if clip_grad_norm is not None:
                 grad_norm, clip_coef = clip_grad_norm(args.max_norm)
                 if not math.isfinite(grad_norm):
                     print(f"[GRAD-SKIP] step={step + 1} non-finite grad_norm={grad_norm}", flush=True)
                     step += 1
                     continue
-                if gnorm_steps >= 20:
-                    ref_gnorm = smooth_gnorm / (1.0 - 0.95 ** gnorm_steps)
-                    spike_thresh = max(args.max_norm * 1.5, 3.0 * ref_gnorm)
-                    if grad_norm > spike_thresh:
-                        freeze_m = True
-                        print(f"[MOMENTUM-PROTECT] step={step + 1} gnorm={grad_norm:.2f} > {spike_thresh:.2f}, freeze m", flush=True)
-                    obs_gnorm = min(grad_norm, spike_thresh)
-                else:
-                    obs_gnorm = grad_norm
-                gnorm_steps += 1
-                smooth_gnorm = 0.95 * smooth_gnorm + 0.05 * obs_gnorm
+
+            probe_stats = None
+            if step % 50 == 0 or (args.max_norm > 0 and grad_norm > 5.0 * args.max_norm):
+                probe_stats = gnorm_probe()
 
             progress = (
                 min(1.0, (step + 1) / num_iterations)
@@ -588,7 +679,7 @@ def main():
             lrm = get_lr_multiplier(step, progress)
             optimizer.lr = effective_lr * lrm
             optimizer.weight_decay = get_weight_decay(progress)
-            optimizer.step(grad_scale=clip_coef, freeze_m=freeze_m)
+            optimizer.step(grad_scale=clip_coef)
             backend.synchronize()
             dt = time.perf_counter() - t0
 
@@ -617,6 +708,19 @@ def main():
             )
             norm_str = f" | gnorm: {grad_norm:.2f}" if clip_grad_norm is not None else ""
             step_str = f"{step:06d}/{num_iterations:06d}" if num_iterations > 0 else f"{step:06d}"
+            if probe_stats is not None:
+                s0, e0, s1, e1, s2, e2 = probe_stats["spans"]
+                print(
+                    f"[GNORM-PROBE] step {step:06d} | "
+                    f"qk: {probe_stats['qk']:.2f} vo: {probe_stats['vo']:.2f} "
+                    f"mlp: {probe_stats['mlp']:.2f} emb: {probe_stats['emb']:.2f} "
+                    f"head: {probe_stats['head']:.2f} | "
+                    f"L{s0}-{e0}: {probe_stats['early']:.2f} "
+                    f"L{s1}-{e1}: {probe_stats['mid']:.2f} "
+                    f"L{s2}-{e2}: {probe_stats['late']:.2f} "
+                    f"(max L{probe_stats['max_layer']:02d}: {probe_stats['max_layer_norm']:.2f})",
+                    flush=True,
+                )
             print(
                 f"step {step_str} ({100.0 * progress:.2f}%) | "
                 f"loss: {debiased_loss:.6f}{norm_str} | lrm: {lrm:.2f} | "
@@ -627,7 +731,7 @@ def main():
             )
 
             if step % 50 == 0:
-                wandb_run.log({
+                log_payload = {
                     "step": step,
                     "total_training_flops": flops_so_far,
                     "total_training_time": total_training_time,
@@ -637,8 +741,19 @@ def main():
                     "train/dt": dt,
                     "train/tok_per_sec": tok_per_sec,
                     "train/mfu": mfu,
-                })
-
+                }
+                if probe_stats is not None:
+                    log_payload.update({
+                        "gnorm/qk": probe_stats["qk"],
+                        "gnorm/vo": probe_stats["vo"],
+                        "gnorm/mlp": probe_stats["mlp"],
+                        "gnorm/emb": probe_stats["emb"],
+                        "gnorm/head": probe_stats["head"],
+                        "gnorm/early": probe_stats["early"],
+                        "gnorm/mid": probe_stats["mid"],
+                        "gnorm/late": probe_stats["late"],
+                    })
+                wandb_run.log(log_payload)
             first_step = step == start_step
             step += 1
 

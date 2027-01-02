@@ -68,23 +68,30 @@ class Embedding(Module):
 		return indices.gather(self.weight)
 
 class CausalSelfAttention(Module):
-	def __init__(self, C, n_head, max_T, batch_size, dtype, device):
+	def __init__(self, C, n_head, max_T, batch_size, dtype, device, bias=True, qk_norm=False):
 		self.n_head = n_head
 		self.head_dim = C // n_head 
 		self.max_T = max_T
 		self.batch_size = batch_size
+		self.has_bias = bool(bias)
+		self.qk_norm = bool(qk_norm)
 
-		self.q_proj = Linear(C, C, dtype, device)
-		self.k_proj = Linear(C, C, dtype, device)
-		self.v_proj = Linear(C, C, dtype, device)
-		self.proj = Linear(C, C, dtype, device)
+		self.q_proj = Linear(C, C, dtype, device, bias=self.has_bias)
+		self.k_proj = Linear(C, C, dtype, device, bias=self.has_bias)
+		self.v_proj = Linear(C, C, dtype, device, bias=self.has_bias)
+		self.proj = Linear(C, C, dtype, device, bias=self.has_bias)
+		if not self.has_bias:
+			self.zero_bias = Tensor(shape=(C,), dtype=dtype, device=device, requires_grad=False, init_val=0.0, name="zero_bias")
 
 	def forward(self, x):
 		B, T, C = x.shape 
+		bq = self.q_proj.bias if self.has_bias else self.zero_bias
+		bk = self.k_proj.bias if self.has_bias else self.zero_bias
+		bv = self.v_proj.bias if self.has_bias else self.zero_bias
 		ctx = FlashAttentionOp(n_head=self.n_head, is_causal=True)(
-			x, self.q_proj.weight, self.q_proj.bias,
-			self.k_proj.weight, self.k_proj.bias,
-			self.v_proj.weight, self.v_proj.bias)
+			x, self.q_proj.weight, bq,
+			self.k_proj.weight, bk,
+			self.v_proj.weight, bv)
 		return self.proj(ctx)
 
 class MLP(Module):
@@ -98,29 +105,33 @@ class MLP(Module):
 		return FusedMLPOp()(x, self.fc1.weight, self.fc2.weight)
 
 class GPT2Block(Module):
-	def __init__(self, C, n_head, max_T, batch_size, dtype, device, eps=1e-5, layer_idx=-1):
+	def __init__(self, C, n_head, max_T, batch_size, dtype, device, eps=1e-5, layer_idx=-1, attn_bias=True, qk_norm=False):
 		self.norm_eps = eps
 		self.layer_idx = layer_idx
-		self.attn = CausalSelfAttention(C, n_head, max_T, batch_size, dtype, device)
+		self.attn = CausalSelfAttention(C, n_head, max_T, batch_size, dtype, device, bias=attn_bias, qk_norm=qk_norm)
 		self.mlp = MLP(C, dtype, device)
 
 	def forward(self, x, rope_cos, rope_sin, mode="train", kv_cache=None, position=None):
+		bq = self.attn.q_proj.bias if self.attn.has_bias else self.attn.zero_bias
+		bk = self.attn.k_proj.bias if self.attn.has_bias else self.attn.zero_bias
+		bv = self.attn.v_proj.bias if self.attn.has_bias else self.attn.zero_bias
+		bp = self.attn.proj.bias if self.attn.has_bias else self.attn.zero_bias
 		if mode == "train":
-			attn_out = FusedRMSNormFlashAttentionOp(n_head=self.attn.n_head, eps=self.norm_eps, is_causal=True)(
-				x, self.attn.q_proj.weight, self.attn.q_proj.bias,
-				self.attn.k_proj.weight, self.attn.k_proj.bias,
-				self.attn.v_proj.weight, self.attn.v_proj.bias,
+			attn_out = FusedRMSNormFlashAttentionOp(n_head=self.attn.n_head, eps=self.norm_eps, is_causal=True, qk_norm=self.attn.qk_norm)(
+				x, self.attn.q_proj.weight, bq,
+				self.attn.k_proj.weight, bk,
+				self.attn.v_proj.weight, bv,
 				rope_cos, rope_sin)
 		elif mode in ("prefill", "decode"):
 			k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
 			attn_out = KVCacheAttentionOp(n_head=self.attn.n_head, layer_idx=self.layer_idx, eps=self.norm_eps, mode=mode)(
-				x, self.attn.q_proj.weight, self.attn.q_proj.bias,
-				self.attn.k_proj.weight, self.attn.k_proj.bias,
-				self.attn.v_proj.weight, self.attn.v_proj.bias,
+				x, self.attn.q_proj.weight, bq,
+				self.attn.k_proj.weight, bk,
+				self.attn.v_proj.weight, bv,
 				k_cache, v_cache, position, rope_cos, rope_sin)
 		else:
 			raise ValueError(f"unsupported block mode: {mode}")
-		x = FusedLinearAddOp()(x, attn_out, self.attn.proj.weight, self.attn.proj.bias)
+		x = FusedLinearAddOp()(x, attn_out, self.attn.proj.weight, bp)
 
 		mlp_out = FusedRMSNormMLPOp(eps=self.norm_eps)(x, self.mlp.fc1.weight, self.mlp.fc2.weight)
 		x = x + mlp_out
@@ -140,7 +151,7 @@ class LMHead(Module):
 		return LMHeadOp()(x, self.weight)
 
 class GPT2(Module):
-	def __init__(self, V, C, max_T, n_head, batch_size, n_layer, dtype, device, rollout_max_topk=64, z_loss=0.0):
+	def __init__(self, V, C, max_T, n_head, batch_size, n_layer, dtype, device, rollout_max_topk=64, z_loss=0.0, attn_bias=True, qk_norm=False):
 		self.tok_emb = Embedding(V, C, dtype, device)
 		self.rollout_max_topk = rollout_max_topk
 		self.z_loss = float(z_loss)
@@ -156,7 +167,7 @@ class GPT2(Module):
 		self.rope_sin = Tensor(shape=freqs.shape, dtype=dtype, device=device, requires_grad=False,
 			init_val=np.sin(freqs).astype(dtype), name="rope_sin")
 
-		self.blocks = [GPT2Block(C, n_head, max_T, batch_size, dtype, device, 1e-6, layer_idx=i)
+		self.blocks = [GPT2Block(C, n_head, max_T, batch_size, dtype, device, 1e-6, layer_idx=i, attn_bias=attn_bias, qk_norm=qk_norm)
 			for i in range(n_layer)]
 		self.final_norm_weight = Tensor(shape=(C,), dtype=dtype, device=device, requires_grad=True,
 			init_val=1.0, name="norm.weight")

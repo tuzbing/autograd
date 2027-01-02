@@ -462,10 +462,11 @@ class FusedRMSNormFlashAttentionOp(Op):
 	op_name = "FusedRMSNormFlashAttention"
 	recompute_output = True
 
-	def __init__(self, n_head, eps=1e-6, is_causal=True):
+	def __init__(self, n_head, eps=1e-6, is_causal=True, qk_norm=False):
 		self.n_head = n_head
 		self.eps = eps
 		self.is_causal = is_causal
+		self.qk_norm = qk_norm
 
 	def infer_shape(self, x, wq, bq, wk, bk, wv, bv):
 		B, T, C = x.shape

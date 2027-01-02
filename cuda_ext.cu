@@ -122,6 +122,7 @@ class CudaContext {
                 {"fused_linear_add_128x64_kernel",            (const void*)&fused_linear_add_128x64_kernel},
                 {"fused_linear_add_64x128_kernel",            (const void*)&fused_linear_add_64x128_kernel},
                 {"splitk_reduce_accum_kernel",                (const void*)&splitk_reduce_accum_kernel},
+                {"qk_rmsnorm_kernel",                         (const void*)&qk_rmsnorm_kernel},
 	        };
 	    }
 

@@ -744,12 +744,14 @@ class CudaBackend(Backend):
 					k_buf = fa_qkv
 					v_buf = (fa_qkv[0], fa_qkv[1] + qkv_step)
 					q_buf = (fa_qkv[0], fa_qkv[1] + 2 * qkv_step)
+					r_buf = (fa_qkv[0], fa_qkv[1] + 3 * qkv_step) if getattr(attn_out.op.op, "qk_norm", False) else None
 				else:
 					k_buf = (gu.ptr.buffer_id, gu.ptr.offset)
 					v_buf = (gu.ptr.buffer_id, gu.ptr.offset + N * C * 4)
 					q_buf = None
+					r_buf = None
 				self.cuda_recompute_fused_rms_fa(attn_out,
-					k_buf, v_buf, (fa_out_id, fa_out_off), (hidden.ptr.buffer_id, hidden.ptr.offset), fa_lse, q_buf)
+					k_buf, v_buf, (fa_out_id, fa_out_off), (hidden.ptr.buffer_id, hidden.ptr.offset), fa_lse, q_buf, r_buf)
 				if fa_qkv is not None:
 					self._recomputed_fa_qkv.add(id(attn_out))
 				b_id = proj_b.storage.ptr.buffer_id if proj_b is not None else 0
@@ -1091,7 +1093,7 @@ class CudaBackend(Backend):
 					[x_off, work_off, gu.ptr.offset, norm_weight.grad.storage.ptr.offset],
 					[N, C, accum_g, dg_bf16], (C + 7) // 8, 1, 1, 256)
 
-	def cuda_recompute_fused_rms_fa(self, act, k_buf, v_buf, out_buf, xnorm_buf=None, lse_buf=None, q_buf=None):
+	def cuda_recompute_fused_rms_fa(self, act, k_buf, v_buf, out_buf, xnorm_buf=None, lse_buf=None, q_buf=None, r_buf=None):
 		self._recomputed_fa_stats.discard(id(act))
 		self._recomputed_fa_qkv.discard(id(act))
 		x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin = act.op.inputs
@@ -1101,6 +1103,8 @@ class CudaBackend(Backend):
 		N = B * T
 		is_causal = int(bool(act.op.op.is_causal))
 		eps_bits = f32_bits(act.op.op.eps)
+		qk_norm = bool(getattr(act.op.op, "qk_norm", False))
+		r_id, r_off = r_buf if (qk_norm and r_buf is not None) else (0, 0)
 		total_pairs = N*H*(D // 2)
 		out_id, out_off = out_buf if isinstance(out_buf, tuple) else (out_buf.ptr.buffer_id, out_buf.ptr.offset)
 		k_id, k_off = k_buf if isinstance(k_buf, tuple) else (k_buf.ptr.buffer_id, k_buf.ptr.offset)
@@ -1114,6 +1118,10 @@ class CudaBackend(Backend):
 				x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin,
 				xn_id, xn_off, q_id, q_off, k_id, k_off, v_id, v_off,
 				B, T, C, H, eps_bits, 2, True, is_bf16=True)
+			if qk_norm:
+				self.ctx.dispatch("qk_rmsnorm_kernel",
+					[q_id, k_id, 0, 0, r_id], [q_off, k_off, 0, 0, r_off],
+					[B, H, T, D, eps_bits, 1], (N * H + 7) // 8, 2, 1, 256)
 			self.ctx.dispatch("flash_attn_fwd_tc_kernel",
 				[q_id, k_id, v_id, out_id, lse_id],
 				[q_off, k_off, v_off, out_off, lse_off],
@@ -1151,6 +1159,10 @@ class CudaBackend(Backend):
 				[out_id, k_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
 				[out_off, k_off, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 				[B, H, T, D, 2], (total_pairs + 255) // 256, 1, 1, 256)
+		if qk_norm:
+			self.ctx.dispatch("qk_rmsnorm_kernel",
+				[q_id, k_id, 0, 0, r_id], [q_off, k_off, 0, 0, r_off],
+				[B, H, T, D, eps_bits, 2 if qkv_fp16 else 0], (N * H + 7) // 8, 2, 1, 256)
 
 		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[q_id, k_id, v_id, out_id, lse_id],
@@ -1170,6 +1182,7 @@ class CudaBackend(Backend):
 		N = B * T
 		is_causal = int(bool(out.op.op.is_causal))
 		eps_bits = f32_bits(out.op.op.eps)
+		qk_norm = bool(getattr(out.op.op, "qk_norm", False))
 		total_pairs = N*H*(D//2)
 		q, k, v = scratch["q"], scratch["k"], scratch["v"]
 
@@ -1181,6 +1194,11 @@ class CudaBackend(Backend):
 				q_buf.ptr.buffer_id, q_buf.ptr.offset,
 				q.ptr.buffer_id, q.ptr.offset, k.ptr.buffer_id, k.ptr.offset, v.ptr.buffer_id, v.ptr.offset,
 				B, T, C, H, eps_bits, 2, True, is_bf16=True)
+			if qk_norm:
+				self.ctx.dispatch("qk_rmsnorm_kernel",
+					[q.ptr.buffer_id, k.ptr.buffer_id, 0, 0, 0],
+					[q.ptr.offset, k.ptr.offset, 0, 0, 0],
+					[B, H, T, D, eps_bits, 1], (N * H + 7) // 8, 2, 1, 256)
 			self.ctx.dispatch("flash_attn_fwd_tc_kernel",
 				[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.storage.ptr.buffer_id, 0],
 				[q.ptr.offset, k.ptr.offset, v.ptr.offset, out.storage.ptr.offset, 0],
@@ -1217,6 +1235,11 @@ class CudaBackend(Backend):
 				[q.ptr.buffer_id, k.ptr.buffer_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
 				[q.ptr.offset, k.ptr.offset, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 				[B, H, T, D, 0], (total_pairs + 255) // 256, 1, 1, 256)
+		if qk_norm:
+			self.ctx.dispatch("qk_rmsnorm_kernel",
+				[q.ptr.buffer_id, k.ptr.buffer_id, 0, 0, 0],
+				[q.ptr.offset, k.ptr.offset, 0, 0, 0],
+				[B, H, T, D, eps_bits, 2 if q_flag == 2 else 0], (N * H + 7) // 8, 2, 1, 256)
 
 		self.ctx.dispatch("flash_attn_fwd_tc_kernel" if use_tc_fa else "flash_attn_fwd_kernel",
 			[q.ptr.buffer_id, k.ptr.buffer_id, v.ptr.buffer_id, out.storage.ptr.buffer_id, 0],
@@ -1259,6 +1282,7 @@ class CudaBackend(Backend):
 		fp8_qkv = (use_gemm == "fp8") and (C & 127) == 0 and (
 			((N * C + 15) & ~15) + (((C >> 7) * ((N + 3) & ~3) * 4 + 15) & ~15)
 			+ 3 * (((C * C + 15) & ~15) + ((((C >> 7) * (C >> 7)) * 4 + 15) & ~15)) <= 8 * N * C)
+		qk_norm = bool(getattr(out.op.op, "qk_norm", False))
 		if bool(getattr(self, "use_bf16", False)) and D == 64:
 			qkv_step = (N * C * 2 + 63) & ~63
 			xn_id, xn_off = dq.ptr.buffer_id, dq.ptr.offset + qkv_step
@@ -1266,15 +1290,21 @@ class CudaBackend(Backend):
 				k_id, k_off = fa_qkv
 				v_id, v_off = k_id, k_off + qkv_step
 				q_id, q_off = k_id, k_off + 2 * qkv_step
+				r_id, r_off = (k_id, k_off + 3 * qkv_step) if qk_norm else (0, 0)
 			else:
 				q_id, q_off = q.ptr.buffer_id, q.ptr.offset
 				k_id, k_off = k.ptr.buffer_id, k.ptr.offset
 				v_id, v_off = v.ptr.buffer_id, v.ptr.offset
+				r_id, r_off = (q.ptr.buffer_id, q.ptr.offset + qkv_step) if qk_norm else (0, 0)
 				self._dispatch_fused_rms_fa_qkv_tc(
 					x, wq, bq, wk, bk, wv, bv, rope_cos, rope_sin,
 					dq.ptr.buffer_id, dq.ptr.offset if fp8_qkv else xn_off,
 					q_id, q_off, k_id, k_off, v_id, v_off,
 					B, T, C, H, eps_bits, 2, True, is_bf16=True)
+				if qk_norm:
+					self.ctx.dispatch("qk_rmsnorm_kernel",
+						[q_id, k_id, 0, 0, r_id], [q_off, k_off, 0, 0, r_off],
+						[B, H, T, D, eps_bits, 1], (N * H + 7) // 8, 2, 1, 256)
 			do_id, do_off = out.grad.storage.ptr.buffer_id, out.grad.storage.ptr.offset
 			if has_fa_stats:
 				bwd_lse_id, bwd_lse_off = lse_id, lse_off
@@ -1310,6 +1340,11 @@ class CudaBackend(Backend):
 				[q_off, k_off, v_off, do_off,
 				 dq_bwd_off, dk.ptr.offset, dv.ptr.offset, bwd_lse_off, bwd_dval_off],
 				[B, H, T, C, is_causal | 2], (T + 63) // 64, B * H, 2, 128)
+			if qk_norm:
+				self.ctx.dispatch("qk_rmsnorm_kernel",
+					[dq.ptr.buffer_id, dk.ptr.buffer_id, q_id, k_id, r_id],
+					[dq_bwd_off, dk.ptr.offset, q_off, k_off, r_off],
+					[B, H, T, D, eps_bits, 1 | 4], (N * H + 7) // 8, 2, 1, 256)
 
 			need_db = any(b.requires_grad for b in (bq, bk, bv))
 			need_dw = any(w.requires_grad for w in (wq, wk, wv))
@@ -1423,6 +1458,12 @@ class CudaBackend(Backend):
 				[q.ptr.buffer_id, k.ptr.buffer_id, rope_cos.storage.ptr.buffer_id, rope_sin.storage.ptr.buffer_id],
 				[q.ptr.offset, k.ptr.offset, rope_cos.storage.ptr.offset, rope_sin.storage.ptr.offset],
 				[B, H, T, D, 0], (total_pairs + 255) // 256, 1, 1, 256)
+		if qk_norm:
+			qk_r = scratch["qk_r"]
+			self.ctx.dispatch("qk_rmsnorm_kernel",
+				[q.ptr.buffer_id, k.ptr.buffer_id, 0, 0, qk_r.ptr.buffer_id],
+				[q.ptr.offset, k.ptr.offset, 0, 0, qk_r.ptr.offset],
+				[B, H, T, D, eps_bits, 0], (N * H + 7) // 8, 2, 1, 256)
 
 		# 2. 重算 O（复用 dk）与 LSE，计算 d_val = sum(O * dO)
 		use_tc_fa = (use_gemm in ("fp16", "fp8")) and self._device_info[3] >= 75 and D == 64
@@ -1466,6 +1507,11 @@ class CudaBackend(Backend):
 			 dq.ptr.offset, dk.ptr.offset, dv.ptr.offset, bwd_lse_off, bwd_dval_off],
 			[B, H, T, C, is_causal], 
 			(T + 63) // 64 if use_tc_fa else (T + 31) // 32, B * H, bwd_gz, 128 if use_tc_fa else 256)
+		if qk_norm:
+			self.ctx.dispatch("qk_rmsnorm_kernel",
+				[dq.ptr.buffer_id, dk.ptr.buffer_id, q.ptr.buffer_id, k.ptr.buffer_id, qk_r.ptr.buffer_id],
+				[dq.ptr.offset, dk.ptr.offset, q.ptr.offset, k.ptr.offset, qk_r.ptr.offset],
+				[B, H, T, D, eps_bits, 4], (N * H + 7) // 8, 2, 1, 256)
 
 		if use_tc_fa:
 			need_db = any(b.requires_grad for b in (bq, bk, bv))

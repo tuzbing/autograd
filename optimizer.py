@@ -455,11 +455,9 @@ class AdamW:
 		    f"{total_state_bytes / param_bytes if param_bytes else 0.0:.6f}", flush=True
 		)
 
-	def step(self, grad_scale=1.0, freeze_m=False):
+	def step(self, grad_scale=1.0):
 		self.t += 1
 		b1, b2 = self.betas
-		protect_m = bool(freeze_m and self.t > 1)
-		b1_step = 1.0 if protect_m else b1
 		lr_t = self.lr * math.sqrt(1.0 - b2**self.t) / (1.0 - b1**self.t)
 
 		self.backend.begin_pass()
@@ -473,11 +471,10 @@ class AdamW:
 					_, p, g, m, meta, v, n, apply_decay, block_elems, cols, head_cols, stochastic, transpose_m, quantized = item
 					wd = self.weight_decay * wd_s if apply_decay else 0.0
 					self.backend.mini_update_v(g, v, b2, n, block_elems, cols=cols, head_cols=head_cols, first_step=first_step, grad_scale=grad_scale)
-					sr = stochastic and not protect_m
-					seed = random.getrandbits(32) if sr and quantized else 0
-					self.backend.adamw_mini8bit_step(p, g, m, meta, v, self.lr * lr_s, lr_bc1 * lr_s, inv_sqrt_bc2, b1_step, self.eps, wd, n,
+					seed = random.getrandbits(32) if stochastic and quantized else 0
+					self.backend.adamw_mini8bit_step(p, g, m, meta, v, self.lr * lr_s, lr_bc1 * lr_s, inv_sqrt_bc2, b1, self.eps, wd, n,
 							n if apply_decay else 0, block_elems, cols=cols, head_cols=head_cols, 
-							first_step=first_step, seed=seed, stochastic_round=sr,
+							first_step=first_step, seed=seed, stochastic_round=stochastic,
 							transpose_m=transpose_m, quantized=quantized, grad_scale=grad_scale)
 			elif self.state_mode == "8bit":
 				lr_bc1 = self.lr / (1.0 - b1**self.t)
@@ -486,21 +483,21 @@ class AdamW:
 					if item[0] == "fp32":
 						_, p, g, m, v, numel, apply_decay = item
 						wd = self.weight_decay * wd_s if apply_decay else 0.0
-						self.backend.adamw_step(p, g, m, v, None, self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, wd, 
+						self.backend.adamw_step(p, g, m, v, None, self.lr * lr_s, lr_t * lr_s, b1, b2, self.eps, wd, 
 							numel=numel, decay_numel=numel if apply_decay else 0, grad_scale=grad_scale,
 							lr_bc1=lr_bc1 * lr_s, inv_sqrt_bc2=inv_sqrt_bc2)
 					else:
 						_, p, g, qm, qv, absmax_m, absmax_v, numel, apply_decay = item
 						wd = self.weight_decay * wd_s if apply_decay else 0.0
 						self.backend.adamw8bit_step(p, g, qm, qv, absmax_m, absmax_v, self.qmap_m, self.qmap_v,
-							self.lr * lr_s, lr_bc1 * lr_s, inv_sqrt_bc2, b1_step, b2, self.eps, wd,
+							self.lr * lr_s, lr_bc1 * lr_s, inv_sqrt_bc2, b1, b2, self.eps, wd,
 							numel, numel if apply_decay else 0, first_step=(self.t == 1), grad_scale=grad_scale)
 			else:
 				lr_bc1 = self.lr / (1.0 - b1**self.t)
 				inv_sqrt_bc2 = 1.0 / math.sqrt(1.0 - b2**self.t)
 				for (p_storage, g_storage, m_storage, v_storage, numel, decay_numel), (lr_s, wd_s) in zip(self.dispatches, self.dispatch_scales):
 					self.backend.adamw_step(p_storage, g_storage, m_storage, v_storage, None,
-						self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, self.weight_decay * wd_s, 
+						self.lr * lr_s, lr_t * lr_s, b1, b2, self.eps, self.weight_decay * wd_s, 
 						numel=numel, decay_numel=decay_numel, grad_scale=grad_scale, lr_bc1=lr_bc1 * lr_s, inv_sqrt_bc2=inv_sqrt_bc2)
 		else:
 			for i,p in enumerate(self.params):
@@ -515,11 +512,11 @@ class AdamW:
 				if hasattr(self.backend, "ctx"):
 					self.backend.adamw_step(p.storage, p.grad.storage,
 						self.m[i], self.v[i], tmp_view,
-						self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, apply_wd, grad_scale=grad_scale)
+						self.lr * lr_s, lr_t * lr_s, b1, b2, self.eps, apply_wd, grad_scale=grad_scale)
 				else:
 					self.backend.adamw_step(p.storage, p.grad.storage,
 						self.m[i], self.v[i], tmp_view,
-						self.lr * lr_s, lr_t * lr_s, b1_step, b2, self.eps, apply_wd)
+						self.lr * lr_s, lr_t * lr_s, b1, b2, self.eps, apply_wd)
 
 		self.backend.end_pass()
 

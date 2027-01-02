@@ -793,7 +793,9 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 				if hid_need != hid_bytes:
 					bwd_slots[1] = ('hidden', (hid_need // 4,), np.float32)
 				if fa_stats_bytes > 0 and (C // fla_node.inputs[1].op.op.n_head) == 64:
-					bwd_configs["fa_qkv_bytes"] = 3 * xn_bytes
+					fa_op = fla_node.inputs[1].op.op
+					r_bytes = (2 * align_up(N * fa_op.n_head * 4, 64)) if getattr(fa_op, "qk_norm", False) else 0
+					bwd_configs["fa_qkv_bytes"] = 3 * xn_bytes + r_bytes
 			elif use_fp16_gemm:
 				def _bal_tile(raw_t, full_v):
 					if raw_t < full_v and raw_t >= 128:
@@ -976,6 +978,8 @@ def plan_node_scratch(node, use_gemm="fp32", device_info=1, use_bf16=False):
 							bwd_slots.insert(2, ('dqkv_pad', (align_up(dqkv_qb - kv_span, 64),), np.uint8))
 				elif fp8_qb > ((N_tok * C * 4) & ~15):
 					fwd_slots.append(('gemm_quant', (align_up(fp8_qb, 64),), np.uint8))
+				if getattr(op, "qk_norm", False) and not bf16_fa:
+					bwd_slots.append(('qk_r', (2 * B * H * T,), np.float32))
 			fwd = pack_slots(fwd_slots)
 			bwd = pack_slots(bwd_slots)
 			if x.device == "cuda":
