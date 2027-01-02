@@ -11,10 +11,10 @@ os.chdir("/content/drive/MyDrive/colab_workspace/autograd")
 
 # ==================== 两版对比实验只需改这两行 ====================
 # EXP_NAME = "v1_base21"            # 跑第二版时改为 "v2_expanded"
-EXP_NAME = "v2_expanded"          # 第一版为 "v1_base21"，第二版改为 "v2_expanded"
-TRAIN_DATA_DIR = "../datasets"    # 跑第二版时改为扩充后的数据目录，如 "../datasets_v2"
+EXP_NAME = "v3_base37"            # 第三版新基座：37集datasets2 + 65k词表 + Stage1优化
+TRAIN_DATA_DIR = "/content/drive/MyDrive/colab_workspace/datasets2"
 # ================================================================
-FIXED_VAL_DATA_DIR = "../datasets"
+FIXED_VAL_DATA_DIR = "/content/drive/MyDrive/colab_workspace/datasets2"
 
 TOTAL_STEPS = 20000               # 20,000 步 × 65,536 = 1.31B tokens（单张 L4 约 25 小时）
 TOTAL_BATCH_SIZE = 65536
@@ -92,9 +92,12 @@ cmd = [
     "--optimizer-state", "mini",
     "--grad-dtype", "bf16",
     "--matrix-lr", "0.0016",
+    "--weight-decay", "0.1",
     "--warmup-steps", str(WARMUP_STEPS),
     "--warmdown-ratio", str(WARMDOWN_RATIO),
+    "--final-lr-frac", "0.0",
     "--max-norm", "1.0",
+    "--z-loss", "1e-4",
     "--eval-every", "500",
     "--eval-tokens", "524288",
     "--num-iterations", str(TOTAL_STEPS),
