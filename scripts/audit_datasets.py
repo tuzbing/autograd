@@ -578,13 +578,15 @@ def analyze_single_document(text, tokens, is_code_or_symbolic):
     else:
         minhash_sig = None
 
-    # 13-gram 精确指纹（用于 Train-Val 污染检测）
+    # 13-gram 密集无偏移指纹（步长=1 向量化多项式哈希，消除跨篇长变步长偏移假阳性）
     grams13 = set()
     if len(alpha_num_words) >= 13:
-        step = max(1, (len(alpha_num_words) - 12) // 64)
-        for i in range(0, min(len(alpha_num_words) - 12, 2048), step):
-            g13 = " ".join(alpha_num_words[i:i + 13]).encode("utf-8")
-            grams13.add(hashlib.blake2b(g13, digest_size=8).digest())
+        w13 = wh[:2048]
+        with np.errstate(over="ignore"):
+            h13 = np.zeros(w13.size - 12, dtype=np.uint64)
+            for k in range(13):
+                h13 = h13 * _SM_C0 + w13[k:w13.size - 12 + k]
+        grams13 = set(map(int, h13))
 
     norm_flat = " ".join(alpha_num_words[:2048]).encode("utf-8")
     exact_hash = hashlib.blake2b(norm_flat, digest_size=16).hexdigest() if alpha_num_words else ""
@@ -1027,25 +1029,30 @@ def main():
 
         per_ds_train_docs[ds_name] = analyzed_train
 
-        # Val 13-gram 集合用于检测 Train -> Val 污染泄漏
+        # Val 13-gram 集合用于检测 Train -> Val 污染泄漏（步长=1 密集对齐）
         val_13grams = set()
         for vd in val_docs:
-            v_words = [w for w in WORD_RE.findall(vd["text"][:32768].lower()) if w[0].isalnum()]
+            v_words = [w for w in WORD_RE.findall(vd["text"][:32768].lower()) if w[0].isalnum()][:2048]
             if len(v_words) >= 13:
-                step = max(1, (len(v_words) - 12) // 64)
-                for i in range(0, min(len(v_words) - 12, 2048), step):
-                    g13 = " ".join(v_words[i:i + 13]).encode("utf-8")
-                    val_13grams.add(hashlib.blake2b(g13, digest_size=8).digest())
+                for w in set(v_words):
+                    if w not in _WORD_HASH_CACHE:
+                        _WORD_HASH_CACHE[w] = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), digest_size=8).digest(), "little")
+                vw = np.fromiter((_WORD_HASH_CACHE[w] for w in v_words), dtype=np.uint64, count=len(v_words))
+                with np.errstate(over="ignore"):
+                    vh13 = np.zeros(vw.size - 12, dtype=np.uint64)
+                    for k in range(13):
+                        vh13 = vh13 * _SM_C0 + vw[k:vw.size - 12 + k]
+                val_13grams.update(map(int, vh13))
 
         val_leaked_docs = 0
         if val_13grams and analyzed_train:
             train_g13_freq = Counter()
             for rec in analyzed_train:
                 train_g13_freq.update(rec["grams13"])
-            ubiq_cutoff = max(3, math.ceil(0.02 * len(analyzed_train)))
+            ubiq_cutoff = max(3, math.ceil(0.015 * len(analyzed_train)))
             effective_val_13grams = {g for g in val_13grams if train_g13_freq[g] < ubiq_cutoff}
             for rec in analyzed_train:
-                if rec["grams13"] and (rec["grams13"] & effective_val_13grams):
+                if rec["grams13"] and len(rec["grams13"] & effective_val_13grams) >= 4:
                     val_leaked_docs += 1
         val_leak_rate = (val_leaked_docs / len(analyzed_train)) if analyzed_train else 0.0
 

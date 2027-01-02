@@ -18,16 +18,16 @@ import re
 BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f\ufffd\ue000-\uf8ff]+")
 PAGEINDEX_RE = re.compile(r"\\\(\s*\\PageIndex\{[^}]*\}\s*\\\)|\\PageIndex\{[^}]*\}")
 CRS_BOILERPLATE_RE = re.compile(
-    r"(?im)^[ \t]*(?:Congressional Research Service|https?://crsreports\.congress\.gov\S*|CRS Report [A-Z0-9-]+)[ \t]*$"
+    r"(?im)^[ \t]*(?:Congressional Research Service(?:[ \t,]+\d+)?|https?://(?:crsreports\.|www\.)?congress\.gov\S*|CRS (?:Report|In Focus|Insight|Legal Sidebar) [A-Z0-9-]+.*)[ \t]*$"
 )
 CRS_DISCLAIMER_RE = re.compile(
-    r"(?is)(?:\n[ \t]*Disclaimer[ \t]*\n|\bThis document was prepared by the Congressional Research Service \(CRS\)\.).*?if you wish to copy or otherwise use copyrighted material\."
+    r"(?is)(?:\n[ \t]*Disclaimer\b[ \t:]*\n?)?(?:This\s+document\s+was\s+prepared\s+by\s+the\s+Congressional\s+Research\s+Service|CRS\s+Reports?,\s+as\s+a\s+work\s+of\s+the\s+United\s+States\s+Government|Any\s+CRS\s+Report\s+may\s+be\s+reproduced\s+and\s+distributed)\b.{0,1200}?use\s+copyrighted\s+material\.?"
 )
 OSR2_PROMPT_RE = re.compile(
     r"(?is)^(\s*Problem:\s*)Solve\s+the\s+following\s+problem\.\s*Make\s+sure\s+to\s+put\s+the\s+answer\s*\(and\s+only\s+answer\)\s*inside\s*\\boxed\{\}\.\s*"
 )
 PEP_COPYRIGHT_RE = re.compile(
-    r"(?is)\n[ \t]*Copyright[ \t]*\n[=\-~`]{3,}\s*This document (?:is|has been) placed in the public domain.*?(?:whichever is more permissive\.|CC0-1\.0-Universal[^\n]*)"
+    r"(?is)(?:^|\n)[ \t#*]*Copyright[ \t.:]*\n?(?:[=\-~`]{3,}[ \t]*\n)?\s*This\s+document\s+(?:is|has\s+been)\s+placed\s+in\s+the\s+public\s+domain(?:\s+or\s+under\s+the\s+CC0[\s\-]*1\.0[\s\-]*Universal\s+license,?\s+whichever\s+is\s+more\s+permissive)?\.?"
 )
 LIBRETEXTS_ALLOWED_DOMAINS = (
     "://math.libretexts.org",
@@ -102,7 +102,6 @@ ROW_SPLIT_DATASETS = {
     "Mixture-of-Thoughts",
     "gsm8k",
     "hendrycks_math",
-    "OpenCodeInstruct",
     "OpenThoughts3-1.2M",
     "OpenScienceReasoning-2",
     "natural_reasoning",
@@ -110,15 +109,21 @@ ROW_SPLIT_DATASETS = {
 }
 
 def is_row_split_val(text):
-    """按归一化题干/定理头部做确定性 1/64 验证集哈希切分，防止一题多解跨 train/val 泄漏。"""
-    head = text[:2048]
+    """按归一化题干/定理/文档字符串头部做确定性 1/32 验证集哈希切分，防止一题多解跨 train/val 泄漏。"""
+    head = text[:4096]
     cut = len(head)
-    for sep in ("\n\nSolution:\n", "\n\nProof:\n", "\n\nReasoning:\n", "\n\nAnswer:", "<think>"):
+    for sep in ("\n\nSolution:\n", "\n\nProof:\n", "\n\nReasoning:\n", "\nAnswer:", "\nCorrect Answer:", "<think>"):
         pos = head.find(sep)
         if 12 <= pos < cut:
             cut = pos
-    stem = " ".join(head[:cut].lower().split())[:512]
-    return (hashlib.blake2b(stem.encode("utf-8"), digest_size=1).digest()[0] & 63) == 0
+    for q_tok in ('"""', "'''"):
+        q1 = head.find(q_tok)
+        if 0 <= q1 < cut:
+            q2 = head.find(q_tok, q1 + 3)
+            if q1 < q2 and (q2 + 3) < cut:
+                cut = q2 + 3
+    stem = " ".join(head[:cut].lower().split())[:1024]
+    return (hashlib.blake2b(stem.encode("utf-8"), digest_size=1).digest()[0] & 31) == 0
 
 def _discover_files(root_path):
     root = Path(root_path).expanduser().resolve()

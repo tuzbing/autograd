@@ -53,7 +53,10 @@ COSMO_BAD_TOPICS = (
 ULTRA_TEXTBOOK_SOURCES = (
     "textbook_quality_programming", "clean_notebooks_filtered", "libre_chem_textbooks",
 )
-OPENSTAX_SKIP_SECTIONS = ("preface", "index", "answer key", "appendix")
+OPENSTAX_SKIP_SECTIONS = (
+    "preface", "index", "answer key", "appendix", "table of ",
+    "glossary", "bibliography", "references", "review exercises", "practice test",
+)
 OPENSTAX_BOILER_RE = re.compile(r"(?i)Access\s+for\s+free\s+at\s+openstax\.org\.?")
 OSR2_SHELL_RE = re.compile(
     r"(?is)^\s*Solve\s+the\s+following\s+problem\.\s*Make\s+sure\s+to\s+put\s+the\s+answer\s*\(and\s+only\s+answer\)\s*inside\s*\\boxed\{\}\.\s*"
@@ -694,6 +697,7 @@ def download_one(
                         ) as in_f, (
                             gzip.open(filt_tmp, "wb", compresslevel=6) if is_gz else filt_tmp.open("wb")
                         ) as out_f:
+                            seen_openstax_paras: set[bytes] = set()
                             for raw_line in in_f:
                                 raw_line = raw_line.strip()
                                 if not raw_line:
@@ -721,25 +725,58 @@ def download_one(
                                     lg_s = str(obj.get("language") or "en").strip().lower()
                                     if (lg_s and lg_s != "en") or any(b in bt_s.lower() for b in COSMO_BAD_TOPICS):
                                         continue
-                                    for ch_obj in (obj.get("chapters") or ()):
+                                    ch_queue = list(obj.get("chapters") or ())
+                                    q_idx = 0
+                                    while q_idx < len(ch_queue):
+                                        ch_obj = ch_queue[q_idx]
+                                        q_idx += 1
                                         if not isinstance(ch_obj, dict):
                                             continue
                                         ch_title = BAD_CHARS_RE.sub("", str(ch_obj.get("title") or "")).strip()
                                         if any(sk in ch_title.lower() for sk in OPENSTAX_SKIP_SECTIONS):
                                             continue
-                                        sec_blocks = []
-                                        if ch_obj.get("abstract"):
-                                            sec_blocks.append(OPENSTAX_BOILER_RE.sub("", BAD_CHARS_RE.sub("", str(ch_obj["abstract"]))).strip())
+                                        if ch_obj.get("chapters"):
+                                            ch_queue.extend(ch_obj["chapters"])
+                                        if not ch_obj.get("sections"):
+                                            continue
+                                        sec_blocks, ch_hashes = [], []
+                                        dup_paras = 0
+                                        abs_raw = ch_obj.get("abstract")
+                                        if abs_raw and str(abs_raw).strip().lower() != "none":
+                                            abs_s = OPENSTAX_BOILER_RE.sub("", BAD_CHARS_RE.sub("", str(abs_raw))).strip()
+                                            if abs_s:
+                                                sec_blocks.append(abs_s)
                                         for sec_obj in (ch_obj.get("sections") or ()):
                                             if not isinstance(sec_obj, dict):
                                                 continue
-                                            p_txt = OPENSTAX_BOILER_RE.sub("", BAD_CHARS_RE.sub("", str(sec_obj.get("paragraph") or ""))).strip()
+                                            s_title = BAD_CHARS_RE.sub("", str(sec_obj.get("title") or "")).strip()
+                                            if any(sk in s_title.lower() for sk in OPENSTAX_SKIP_SECTIONS):
+                                                continue
+                                            p_raw = sec_obj.get("paragraph")
+                                            if not p_raw or str(p_raw).strip().lower() == "none":
+                                                continue
+                                            p_txt = OPENSTAX_BOILER_RE.sub("", BAD_CHARS_RE.sub("", str(p_raw))).strip()
                                             if not p_txt:
                                                 continue
-                                            s_title = BAD_CHARS_RE.sub("", str(sec_obj.get("title") or "")).strip()
+                                            if len(p_txt) >= 120:
+                                                ph = hashlib.blake2b(" ".join(p_txt.lower().split()).encode("utf-8"), digest_size=8).digest()
+                                                ch_hashes.append(ph)
+                                                if ph in seen_openstax_paras:
+                                                    dup_paras += 1
                                             sec_blocks.append(f"## {s_title}\n{p_txt}" if s_title else p_txt)
+                                        if ch_hashes and (dup_paras / len(ch_hashes)) >= 0.40:
+                                            continue
                                         body_s = "\n\n".join(b for b in sec_blocks if b)
-                                        if len(body_s) >= 1200:
+                                        smp = body_s[:8192]
+                                        toks = smp.split()
+                                        low_smp = " " + smp.lower().replace("\n", " ") + " "
+                                        if (
+                                            len(body_s) >= 1200
+                                            and len(toks) >= 120
+                                            and sum(any(ch.isalpha() for ch in w) for w in toks) / len(toks) >= 0.65
+                                            and sum(sw in low_smp for sw in EN_STOPWORDS) >= 2
+                                        ):
+                                            seen_openstax_paras.update(ch_hashes)
                                             hdr = f"# {bt_s} — {ch_title}" if (bt_s and ch_title) else (f"# {bt_s}" if bt_s else "")
                                             ch_text = f"{hdr}\n\n{body_s}".strip()
                                             out_f.write((json.dumps({"text": ch_text}, ensure_ascii=False) + "\n").encode("utf-8"))
